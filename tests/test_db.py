@@ -1,0 +1,137 @@
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from aion2_ag_izleyici.db import SCHEMA_VERSION, Database, MeasurementRow
+
+DAY_MS = 86_400_000
+
+
+def _row(ts_ms, target_id, **kw):
+    base = dict(ts_ms=ts_ms, target_id=target_id, ok=True, rtt_ms=10.0,
+                jitter_ms=1.0, loss_pct=0.0, warp="disconnected", tier="ok")
+    base.update(kw)
+    return MeasurementRow(**base)
+
+
+class DatabaseTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.db = Database(Path(self._tmp.name) / "izleyici.db")
+        self.addCleanup(self.db.close)
+
+    def _target(self, source="manual", host="1.2.3.4"):
+        return self.db.upsert_target("tcp", host, 443, "A", source)
+
+    def test_schema_version(self):
+        self.assertEqual(SCHEMA_VERSION, 1)
+        self.assertEqual(self.db.conn.execute("PRAGMA user_version").fetchone()[0], 1)
+
+    def test_wal_mode(self):
+        self.assertEqual(self.db.conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+
+    def test_creates_missing_parent_directory(self):
+        path = Path(self._tmp.name) / "yok" / "alt" / "izleyici.db"
+        db = Database(path)
+        self.addCleanup(db.close)
+        self.assertTrue(path.exists())
+
+    def test_upsert_target_is_idempotent(self):
+        a = self.db.upsert_target("tcp", "1.2.3.4", 443, "A", "manual")
+        b = self.db.upsert_target("tcp", "1.2.3.4", 443, "B", "manual")
+        self.assertEqual(a, b)
+        targets = self.db.list_targets()
+        self.assertEqual(len(targets), 1)
+        self.assertEqual(targets[0]["name"], "B")
+        self.assertEqual(
+            set(targets[0]),
+            {"id", "kind", "name", "host", "port", "source", "enabled", "last_seen_ms"},
+        )
+
+    def test_delete_only_manual(self):
+        default_id = self._target("default", "9.9.9.9")
+        manual_id = self._target("manual", "1.1.1.1")
+        self.db.insert_measurements([_row(1000, manual_id), _row(1000, default_id)])
+        self.assertFalse(self.db.delete_target(default_id))
+        self.assertTrue(self.db.delete_target(manual_id))
+        self.assertEqual([t["id"] for t in self.db.list_targets()], [default_id])
+        remaining = self.db.conn.execute(
+            "SELECT target_id FROM measurements").fetchall()
+        self.assertEqual([r[0] for r in remaining], [default_id])
+
+    def test_insert_and_series_since(self):
+        tid = self._target()
+        self.db.insert_measurements(
+            [_row(3000, tid), _row(1000, tid), _row(2000, tid, ok=False, rtt_ms=None)])
+        series = self.db.series_since(1500)
+        self.assertEqual([r.ts_ms for r in series[tid]], [2000, 3000])
+        self.assertIsInstance(series[tid][0], MeasurementRow)
+        self.assertIs(series[tid][0].ok, False)
+        self.assertIsNone(series[tid][0].rtt_ms)
+
+    def test_view_local_time(self):
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "Europe/Istanbul"
+        time.tzset()
+        try:
+            tid = self._target()
+            self.db.insert_measurements([_row(1795038963000, tid)])
+            row = self.db.conn.execute(
+                "SELECT local_time FROM v_measurements").fetchone()
+            self.assertEqual(row[0], "2026-11-19 00:56:03")
+        finally:
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+
+    def test_event_open_update_close(self):
+        tid = self._target()
+        eid = self.db.open_event(tid, "latency_ms", "red", 1000, 250.0, 200.0, "")
+        self.db.update_event_worst(eid, 900.0)
+        self.db.close_event(eid, 5000)
+        e = self.db.events_between(0, 10_000)[0]
+        self.assertEqual((e["worst_value"], e["end_ms"]), (900.0, 5000))
+        self.assertIsNotNone(e["end_local"])
+        self.assertIsNotNone(e["start_local"])
+        self.assertEqual(e["target_name"], "A")
+
+    def test_events_between_overlap(self):
+        tid = self._target()
+        eid = self.db.open_event(tid, "latency_ms", "red", 1000, 250.0, 200.0, "")
+        self.db.close_event(eid, 5000)
+        self.assertEqual(len(self.db.events_between(4000, 9000)), 1)
+        self.assertEqual(len(self.db.events_between(6000, 9000)), 0)
+
+    def test_close_dangling_events(self):
+        tid = self._target()
+        eid = self.db.open_event(tid, "connection", "red", 1000, None, None, "")
+        self.db.insert_measurements([_row(7000, tid)])
+        self.assertEqual(self.db.close_dangling_events(), 1)
+        e = self.db.events_between(0, 10_000)[0]
+        self.assertEqual(e["id"], eid)
+        self.assertEqual(e["end_ms"], 7000)
+
+    def test_settings_blob_roundtrip(self):
+        self.assertEqual(self.db.get_setting_blob(), {})
+        self.db.save_setting_blob({"interval_s": 5})
+        self.assertEqual(self.db.get_setting_blob(), {"interval_s": 5})
+
+    def test_purge_old(self):
+        tid = self._target()
+        now = 10 * DAY_MS
+        self.db.insert_measurements(
+            [_row(now - 1 * DAY_MS, tid), _row(now - 9 * DAY_MS, tid)])
+        old = self.db.open_event(tid, "latency_ms", "red", now - 100 * DAY_MS, 1.0, 1.0, "")
+        self.db.close_event(old, now - 100 * DAY_MS + 1000)
+        recent = self.db.open_event(tid, "latency_ms", "red", now - 1 * DAY_MS, 1.0, 1.0, "")
+        self.db.close_event(recent, now - 1 * DAY_MS + 1000)
+        self.assertEqual(self.db.purge_old(now, 7, 90), (1, 1))
+
+
+if __name__ == "__main__":
+    unittest.main()
