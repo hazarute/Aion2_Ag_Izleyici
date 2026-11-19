@@ -163,6 +163,7 @@ def _run(port: int, open_browser: bool, pid_path: Path) -> int:
         return 1
     db = Database(db_path())
     app: Optional[_App] = None
+    previous: dict = {}
     try:
         monitor = Monitor(db)
         app = _App(db, monitor, pid_path)
@@ -177,19 +178,17 @@ def _run(port: int, open_browser: bool, pid_path: Path) -> int:
             return 1
         bound_port = server.server_address[1]
         pid_path.write_text(str(os.getpid()), encoding="utf-8")
+        # İşleyiciler kapanış bitene (app.close) dek yerinde kalır: kapanış sırasında gelen
+        # ikinci sinyal süreci öldürmemeli.
         previous = {sig: signal.signal(sig, app.request_shutdown_async)
                     for sig in (signal.SIGTERM, signal.SIGINT)}
-        try:
-            start_measuring(monitor)
-            log.info("Ağ İzleyici başladı: http://127.0.0.1:%d (pid %d)", bound_port, os.getpid())
-            if open_browser:
-                threading.Thread(target=_open_browser, args=(f"http://127.0.0.1:{bound_port}",),
-                                 daemon=True, name="ag-izleyici-tarayici").start()
-            if app.attach(server):
-                server.serve_forever()
-        finally:
-            for sig, old in previous.items():
-                signal.signal(sig, old)
+        start_measuring(monitor)
+        log.info("Ağ İzleyici başladı: http://127.0.0.1:%d (pid %d)", bound_port, os.getpid())
+        if open_browser:
+            threading.Thread(target=_open_browser, args=(f"http://127.0.0.1:{bound_port}",),
+                             daemon=True, name="ag-izleyici-tarayici").start()
+        if app.attach(server):
+            server.serve_forever()
         log.info("Ağ İzleyici kapanıyor")
         return 0
     finally:
@@ -197,6 +196,8 @@ def _run(port: int, open_browser: bool, pid_path: Path) -> int:
             app.close()
         else:
             db.close()
+        for sig, old in previous.items():
+            signal.signal(sig, old)
 
 
 # --- komut satırı -----------------------------------------------------------------

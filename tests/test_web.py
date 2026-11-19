@@ -12,6 +12,7 @@ import io
 import json
 import logging.handlers
 import os
+import select
 import signal
 import socket
 import subprocess
@@ -807,6 +808,38 @@ class RunCommandTest(unittest.TestCase):
         proc.send_signal(signal.SIGINT)
         proc.send_signal(signal.SIGTERM)
         self.assert_clean_exit(proc)
+
+    def test_run_signal_during_cleanup_is_still_safe(self):
+        # Kapanış sırasında (db.close yavaşlatılmış) gelen ikinci sinyal süreci öldürmemeli.
+        script = self.tmp / "slow_close.py"
+        script.write_text(
+            "import sys, time\n"
+            "from aion2_ag_izleyici import __main__ as cli\n"
+            "from aion2_ag_izleyici.db import Database\n"
+            "original = Database.close\n"
+            "def slow_close(self):\n"
+            "    print('closing', flush=True)\n"
+            "    time.sleep(1.5)\n"
+            "    original(self)\n"
+            "Database.close = slow_close\n"
+            "sys.exit(cli.main(sys.argv[1:]))\n", encoding="utf-8")
+        proc = subprocess.Popen(
+            [sys.executable, "-W", "error", str(script), "run", "--port", str(self.port),
+             "--no-browser"],
+            cwd=PROJECT_ROOT, env=self.env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(self._reap, proc)
+        self.wait_healthy(proc)
+        proc.send_signal(signal.SIGTERM)
+        ready, _w, _x = select.select([proc.stdout], [], [], 10)
+        self.assertTrue(ready, "kapanış başlamadı")
+        self.assertEqual(proc.stdout.readline().strip(), "closing")
+        proc.send_signal(signal.SIGTERM)
+        proc.send_signal(signal.SIGINT)
+        out, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0, (out, err))
+        self.assertFalse((self.state / "izleyici.pid").exists())
+        self.assertEqual(err, "")
 
     def test_run_api_shutdown_cleanup(self):
         proc = self.start()
