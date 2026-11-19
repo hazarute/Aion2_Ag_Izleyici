@@ -248,6 +248,20 @@ class Monitor:
         label = name.strip() or (f"{host}:{port}" if port is not None else host)
         return self._target_id(kind, host, port, label, "manual")
 
+    def remove_manual_target(self, target_id: int) -> bool:
+        """Elle eklenen hedefi siler ve kimliğini önbellekten düşürür.
+
+        Tur kilidi de alınır: süren bir tur silinen kimlik için öksüz ölçüm yazamaz.
+        Kilit sırası (önce tur, sonra durum) turdakiyle aynıdır.
+        """
+        with self._tick_lock, self._state_lock:
+            deleted = self._db.delete_target(target_id)
+            if deleted:
+                for key in [k for k, v in self._target_ids.items() if v == target_id]:
+                    del self._target_ids[key]
+                self._active_state.pop(target_id, None)
+            return deleted
+
     def _resolve(self, host: str) -> Optional[str]:
         try:
             ip = self._readers.resolver.resolve(host)

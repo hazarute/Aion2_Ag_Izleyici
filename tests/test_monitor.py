@@ -328,6 +328,28 @@ class MonitorTargetsTest(MonitorTestBase):
         self.assertIn("9.9.9.9", self.calls["dns"])
 
 
+class MonitorRemoveTargetTest(MonitorTestBase):
+    def test_remove_manual_target_evicts_cache_and_stops_measuring(self):
+        tid = self.mon.add_manual_target("tcp", "192.0.2.10", 80, "Elle")
+        self.assertIn(tid, {r.target_id for r in self.tick()})
+        self.assertTrue(self.mon.remove_manual_target(tid))
+        self.assertNotIn(tid, {t["id"] for t in self.db.list_targets(include_disabled=True)})
+        # Silinen hedef için artık satır (öksüz kayıt) yazılmaz.
+        self.assertNotIn(tid, {r.target_id for r in self.tick()})
+        self.assertNotIn(tid, self.db.series_since(0))
+        # Aynı hedef yeniden eklenince önbellekte eski kimlik kalmadığı için yeniden yaratılır.
+        new_id = self.mon.add_manual_target("tcp", "192.0.2.10", 80, "Elle")
+        self.assertNotEqual(new_id, tid)
+        self.assertIn(new_id, {r.target_id for r in self.tick()})
+        self.assertIn(new_id, {t["id"] for t in self.db.list_targets()})
+
+    def test_remove_refuses_non_manual_and_unknown_targets(self):
+        default_id = self.tid("1.1.1.1")
+        self.assertFalse(self.mon.remove_manual_target(default_id))
+        self.assertFalse(self.mon.remove_manual_target(99999))
+        self.assertIn(default_id, {r.target_id for r in self.tick()})
+
+
 class MonitorSettingsTest(MonitorTestBase):
     def test_settings_default_and_update_roundtrip(self):
         self.assertEqual(self.mon.settings(), merge_settings({}))
