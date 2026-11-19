@@ -695,34 +695,48 @@ def test_install_script_writes_desktop_files(self):
 
 ---
 
-### Task 12 (İSTEĞE BAĞLI): Bilgisayar açılınca otomatik başlatma
+### Task 12: Bilgisayar açılınca otomatik başlatma ve arayüzden aç/kapat
 
-> **Kullanıcı açıkça onaylamadan kurulmaz.** Bu görev, Görev 11 bittikten sonra kullanıcıya sade dille sorulur: "Bilgisayar her açıldığında Ağ İzleyici arka planda kendiliğinden çalışmaya başlasın mı? Sürekli ölçüm ve kayıt yapar, biraz disk alanı kullanır; istediğin zaman kapatılabilir." Cevap "evet" değilse bu görev atlanır ve atlandığı not edilir. Betikler yazılıp commit edilebilir, ancak `enable-autostart.sh` yalnızca onaydan sonra çalıştırılır.
+> **Kullanıcı kararı (2026-11-19, bu oturumda soruldu):** "Otomatik başlayabilir, fakat uygulamayı istediğim zaman arayüzden başlangıçta başlayıp başlamayacağını ayarlayabileceğim yapı ekle." Yani otomatik başlatma onaylandı ve KAPSAM GENİŞLEDİ: ayarın arayüzden (Ayarlar paneli) açılıp kapatılabilmesi gerekir. Kurulum ve kapatma yalnızca kullanıcının kendi oturumunda yapılır, `sudo` yoktur.
+
+**Tasarım kararları (controller, Ruling 16):**
+- Mekanizma, planın baştan beri öngördüğü systemd **kullanıcı** servisidir: `~/.config/systemd/user/aion2-ag-izleyici.service` (`${XDG_CONFIG_HOME:-~/.config}/systemd/user`; test için `AG_IZLEYICI_SYSTEMD_DIR` ortam değişkeni bu klasörü ve "systemctl çağrılmaz" kipini seçer).
+- Tek bir uygulama (tek gerçek kaynak): `aion2_ag_izleyici/autostart.py`. Betikler, CLI alt komutu ve web API'si hepsi bunu çağırır.
+- Servis dosyası: `[Unit] Description=Aion 2 Ağ İzleyici` (**`After=network-online.target` YOK**: kullanıcı yöneticisi sistem hedeflerine karşı sıralama yapamaz; WARP yarışı kullanıcı girişinden sonra oluşmaz), `[Service] ExecStart="<proje>/bin/ag-izleyici" run --no-browser`, `Restart=on-failure`, `RestartSec=10`, `[Install] WantedBy=default.target`. Temiz çıkış (kodu 0, "Uygulamayı kapat") yeniden başlatmayı tetiklemez.
+- `enable`: dosyayı yazar, `systemctl --user daemon-reload`, `systemctl --user enable aion2-ag-izleyici.service` — **`--now` YOK** (uygulama zaten çalışıyor olabilir; ikinci kopya başlatılmaz). `disable`: `systemctl --user disable aion2-ag-izleyici.service`, dosyayı siler, `daemon-reload`; çalışan uygulamayı DURDURMAZ. Başka hiçbir komut çağrılmaz (kaynak tarama testi: `sudo`, `systemctl --system`, `loginctl`, `warp-cli`, `ip` yok).
+- Servis çalışırken masaüstündeki `Ağ İzleyici` simgesi yalnızca sayfayı açar (Görev 11'deki `health == "ours"` yolu).
 
 **Files:**
-- Create: `scripts/enable-autostart.sh`, `scripts/disable-autostart.sh`
-- Modify: `README.md` (bölüm: *Açılışta otomatik başlatma*)
-- Test: `tests/test_autostart.py`
+- Create: `aion2_ag_izleyici/autostart.py`, `scripts/enable-autostart.sh`, `scripts/disable-autostart.sh` (ikisi `python3 -m aion2_ag_izleyici autostart enable|disable` çağıran ince sarmalayıcılar; proje yolu `readlink -f` ile, tırnaklı)
+- Modify: `aion2_ag_izleyici/__main__.py` (alt komut `autostart {enable,disable,status}`), `aion2_ag_izleyici/web.py` (uç noktalar), `aion2_ag_izleyici/static/index.html`, `static/app.js`, `static/style.css` (Ayarlar panelinde bölüm), `README.md` (bölüm: *Açılışta otomatik başlatma*)
+- Test: `tests/test_autostart.py` (+ gerekli yerlerde `tests/test_web.py`, `tests/test_static.py`, `tests/test_cli.py` eklemeleri)
 
 **Interfaces:**
-- Consumes: `bin/ag-izleyici run --no-browser`
+- Produces (`autostart.py`): `UNIT_NAME = "aion2-ag-izleyici.service"`; `class AutostartError(Exception)` (mesajı Türkçe, arayüzde olduğu gibi gösterilir); `unit_dir() -> Path`; `render_unit(project_root: Path) -> str`; `status(runner=subprocess.run) -> dict` = `{"enabled": bool, "available": bool, "message": str | None}` (`available`: `systemctl` bulunur ya da test kipi; `enabled`: dosya var VE `systemctl --user is-enabled` `enabled` döner; test kipinde yalnızca dosya var mı); `enable(runner=subprocess.run) -> dict`; `disable(runner=subprocess.run) -> dict` (ikisi güncel `status()` sözlüğünü döner; `systemctl` yoksa/başarısızsa `AutostartError`, dosya yarım kalmaz).
+- Produces (`web.py`): `GET /api/autostart` → `status()` sözlüğü; `POST /api/autostart` gövde `{"enabled": true|false}` (bool dışı → 400 `{"error": "Geçersiz istek gövdesi."}`) → güncel sözlük; `AutostartError` → 400 `{"error": mesaj}`. Diğer uçlarla aynı korumalar (Host, `Content-Type: application/json`, `Sec-Fetch-Site`, 64 KB sınırı, güvenlik başlıkları). `/api/state` `systemctl` ÇAĞIRMAZ (yavaş olabilir); arayüz bu ucu yalnızca Ayarlar paneli açılınca ve değiştirince çağırır. Web katmanı `systemctl`'i yalnızca `autostart.py` üzerinden çağırır; testler için `make_server`'a enjekte edilebilir bir `autostart` nesnesi/işlevi verilir (gerçek `systemctl` testte asla çağrılmaz).
+- Arayüz (Ayarlar paneli, "Açılış" bölümü, bütün metin Türkçe): onay kutusu `Bilgisayara girişte Ağ İzleyici kendiliğinden başlasın`, altında sade not `Açıkken bilgisayarına giriş yaptığında arka planda çalışmaya başlar. İstediğin zaman buradan kapatabilirsin; çalışan uygulama durmaz.`; durum satırı (`Açık` / `Kapalı`), hata kutusu (sunucu metni olduğu gibi), `available=false` ise kutu devre dışı ve `Bu bilgisayarda otomatik başlatma kullanılamıyor (systemd bulunamadı).`; çift tıklama koruması; `innerHTML` yok, göreli URL (`api/autostart`), POST `Content-Type: application/json`.
 
-`enable-autostart.sh`: `~/.config/systemd/user/aion2-ag-izleyici.service` dosyasını yazar (`[Unit] Description=Aion 2 Ağ İzleyici`, `After=network-online.target`; `[Service] ExecStart="<proje>/bin/ag-izleyici" run --no-browser`, `Restart=on-failure`, `RestartSec=10`; `[Install] WantedBy=default.target`), ardından `systemctl --user daemon-reload` ve `systemctl --user enable --now aion2-ag-izleyici.service`. Yalnızca kullanıcı oturumu düzeyindedir, `sudo` yoktur. Servis çalışırken masaüstündeki `Ağ İzleyici` simgesi yalnızca sayfayı açar (Görev 11'deki `health == "ours"` yolu). `disable-autostart.sh`: `systemctl --user disable --now aion2-ag-izleyici.service` ve dosyayı siler. Ortam değişkeni `AG_IZLEYICI_SYSTEMD_DIR` verilirse dosya oraya yazılır ve `systemctl` çağrılmaz (test için).
-
-- [ ] **Step 1: Başarısız test yaz**
+- [ ] **Step 1: Başarısız testleri yaz** — `tests/test_autostart.py` (geçici `AG_IZLEYICI_SYSTEMD_DIR`, sahte `runner`):
 
 ```python
-def test_enable_writes_unit_without_systemctl(self):
-    # AG_IZLEYICI_SYSTEMD_DIR=<tmp> ile çalıştır → <tmp>/aion2-ag-izleyici.service var,
-    # 'ExecStart="' + proje + '/bin/ag-izleyici" run --no-browser' ve 'WantedBy=default.target' içerir
-def test_disable_removes_unit(self):
+def test_render_unit_has_required_lines(self):   # ExecStart="<proje>/bin/ag-izleyici" run --no-browser, Restart=on-failure, RestartSec=10, WantedBy=default.target; "After=" ve "network-online" YOK; proje yolu "ü" içerir ve tırnaklıdır
+def test_enable_writes_unit_and_calls_only_expected_systemctl(self):   # runner çağrıları tam olarak [["systemctl","--user","daemon-reload"],["systemctl","--user","enable",UNIT_NAME]]; "--now" YOK
+def test_enable_is_idempotent(self):
+def test_disable_removes_unit_and_does_not_stop_service(self):   # çağrılar: ["systemctl","--user","disable",UNIT_NAME], daemon-reload; "stop" ve "--now" YOK
+def test_status_reports_enabled_only_when_file_and_systemctl_agree(self):
+def test_status_unavailable_without_systemctl(self):   # runner FileNotFoundError → available False, enable/disable AutostartError (Türkçe)
+def test_systemctl_failure_raises_and_leaves_no_half_written_unit(self):
+def test_test_mode_env_var_never_calls_runner(self):
+def test_source_scan_no_forbidden_commands(self):   # autostart.py ve scripts/*-autostart.sh: sudo, loginctl, warp-cli, "ip ", nft, iptables, resolvectl, "--system", "--now" geçmez
+def test_scripts_are_thin_wrappers_and_work_in_test_mode(self):   # AG_IZLEYICI_SYSTEMD_DIR=<tmp> ile enable/disable betikleri dosyayı yazar/siler; gerçek ~/.config'e dokunmaz
 ```
 
-- [ ] **Step 2: Çalıştır** — `python3 -m unittest tests.test_autostart -v` → FAIL
-- [ ] **Step 3: İki betiği ve README bölümünü yaz** (README: nasıl açılır `bash scripts/enable-autostart.sh`, nasıl kapatılır `bash scripts/disable-autostart.sh`).
-- [ ] **Step 4: Çalıştır** → 2 test OK
-- [ ] **Step 5: Commit** — `git commit -m "feat: isteğe bağlı açılışta otomatik başlatma betikleri"`
-- [ ] **Step 6: Yalnızca kullanıcı onay verdiyse** — Run: `bash scripts/enable-autostart.sh`; doğrula: `systemctl --user is-enabled aion2-ag-izleyici.service` → `enabled`, `systemctl --user is-active aion2-ag-izleyici.service` → `active`, `python3 -m aion2_ag_izleyici status` → `Ağ İzleyici çalışıyor`.
+ve `tests/test_web.py` içinde: `GET/POST /api/autostart` (sahte autostart nesnesiyle; bool olmayan gövde 400; `AutostartError` 400 Türkçe metin; yanlış Host 403; JSON olmayan 415; cross-site 403; güvenlik başlıkları var; `/api/state` autostart çağırmaz), `tests/test_static.py` içinde: index/app.js etiketleri, göreli URL, `innerHTML` yok, bölümün onay kutusu ve notu; `tests/test_cli.py` içinde: `autostart status|enable|disable` alt komutu test kipinde çalışır.
+- [ ] **Step 2: Çalıştır, başarısız olduğunu gör**
+- [ ] **Step 3: `autostart.py`, betikler, CLI alt komutu, web uçları, arayüz bölümü, README bölümünü yaz.**
+- [ ] **Step 4: Çalıştır** — `python3 -W error -m unittest discover -s tests` hepsi OK
+- [ ] **Step 5: Commit** — `git commit -m "feat: açılışta otomatik başlatma ve arayüzden aç/kapat"`
+- [ ] **Step 6 (controller, gerçek makine):** arayüzden açma → `systemctl --user is-enabled aion2-ag-izleyici.service` → `enabled`; kapatma → `disabled`/dosya yok; kullanıcı kararına göre son durumda **açık** bırakılır. Tarayıcıda görsel doğrulama.
 
 ---
 
