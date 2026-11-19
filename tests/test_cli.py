@@ -1007,7 +1007,8 @@ class ReadmeTest(unittest.TestCase):
     def test_sections_in_order(self):
         headings = [line[3:] for line in self.text.splitlines() if line.startswith("## ")]
         self.assertEqual(headings, [
-            "Ne işe yarar", "Kurulum", "Açma", "Kapama", "Ölçmeyi duraklatma",
+            "Ne işe yarar", "Kurulum", "Açma", "Kapama", "Açılışta otomatik başlatma",
+            "Ölçmeyi duraklatma",
             "Ekranda ne görürüm", "Kayıtlar nerede", "Uygulama neye dokunmaz",
             "Bilinen sınırlar", "Kaldırma"])
 
@@ -1055,6 +1056,45 @@ class ReadmeTest(unittest.TestCase):
             self.assertTrue((PROJECT_ROOT / path).is_file(), path)
         self.assertIn("~/.local/share/aion2-ag-izleyici/izleyici.db", self.text)
         self.assertIn("~/.local/state/aion2-ag-izleyici/", self.text)
+
+    def autostart_section(self):
+        start = self.text.index("## Açılışta otomatik başlatma")
+        end = self.text.index("\n## ", start + 1)
+        return self.text[start:end]
+
+    def test_autostart_section_matches_the_code(self):
+        from aion2_ag_izleyici import autostart
+        section = self.autostart_section()
+        index = (PROJECT_ROOT / "aion2_ag_izleyici" / "static" / "index.html").read_text(
+            encoding="utf-8")
+        label = "Bilgisayara girişte Ağ İzleyici kendiliğinden başlasın"
+        self.assertIn(label, index)
+        self.assertIn(f"**Ayarlar** → **Açılış**", section)
+        self.assertIn(f"\"{label}\"", section)
+        for command in ("bash scripts/enable-autostart.sh", "bash scripts/disable-autostart.sh",
+                        "bin/ag-izleyici autostart status"):
+            self.assertIn(command, section)
+        self.assertTrue((PROJECT_ROOT / "scripts" / "enable-autostart.sh").is_file())
+        self.assertTrue((PROJECT_ROOT / "scripts" / "disable-autostart.sh").is_file())
+        self.assertEqual(autostart.UNIT_NAME, "aion2-ag-izleyici.service")
+        self.assertIn("`~/.config/systemd/user/aion2-ag-izleyici.service`", section)
+        unit = autostart.render_unit(PROJECT_ROOT)
+        self.assertIn("run --no-browser", unit)          # "tarayıcı kendiliğinden açılmaz"
+        self.assertIn("Restart=on-failure", unit)        # hatayla durursa yeniden açılır
+        self.assertIn("RestartSec=10", unit)             # 10 saniye sonra
+        self.assertNotIn("--now", Path(autostart.__file__).read_text(encoding="utf-8"))
+        for phrase in (
+                "systemd (Linux'un arka plan programlarını başlatıp yöneten bölümü)",
+                "yönetici şifresi istemez",
+                "çalışan uygulamayı durdurmaz",
+                "10 saniye sonra",
+                "Bu bilgisayarda otomatik başlatma kullanılamıyor (systemd bulunamadı).",
+        ):
+            self.assertIn(phrase, section)
+
+    def test_removal_section_warns_about_autostart(self):
+        removal = self.text[self.text.index("## Kaldırma"):]
+        self.assertIn("scripts/disable-autostart.sh", removal)
 
 
 if __name__ == "__main__":

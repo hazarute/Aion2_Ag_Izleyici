@@ -42,6 +42,31 @@ Terminalden de kullanabilirsin: `bin/ag-izleyici start` açar, `bin/ag-izleyici 
 
 Tarayıcı sekmesini kapatmak uygulamayı kapatmaz; ölçüm ve kayıt arka planda devam eder. Sekmeyi yeniden açmak için **Ağ İzleyici** simgesine tıklaman yeter. Uygulama kapalıyken açık kalmış bir sayfada "Uygulamaya ulaşılamıyor" uyarısı görünür.
 
+## Açılışta otomatik başlatma
+
+İstersen Ağ İzleyici, bilgisayarına her giriş yaptığında kendiliğinden başlar. Bu özellik varsayılan olarak **kapalıdır**; sen açmadıkça hiçbir şey değişmez.
+
+Açıkken, giriş yaptıktan kısa süre sonra uygulama arka planda çalışmaya başlar ve ölçüme devam eder; tarayıcı kendiliğinden açılmaz. Ekranı görmek için her zamanki gibi masaüstündeki **Ağ İzleyici** simgesine tıkla: uygulama zaten çalıştığı için ikinci bir kopya başlatılmaz, yalnızca sayfa açılır.
+
+**Sayfadan açıp kapatma:** Sayfanın üstündeki **Ayarlar** → **Açılış** bölümündeki "Bilgisayara girişte Ağ İzleyici kendiliğinden başlasın" kutusunu işaretle ya da işaretini kaldır. Kutunun altında durum (**Açık** veya **Kapalı**) görünür. Değişiklik hemen uygulanır; **Kaydet** düğmesine basman gerekmez.
+
+**Komutla açıp kapatma** (aynı işi yapar):
+
+```
+bash scripts/enable-autostart.sh
+bash scripts/disable-autostart.sh
+```
+
+Durumu terminalden görmek için: `bin/ag-izleyici autostart status`
+
+Bilmen gerekenler:
+
+- **Kapatmak çalışan uygulamayı durdurmaz.** Yalnızca bir sonraki girişte kendiliğinden başlamasını engeller. Açmak da uygulamayı o an başlatmaz; ilk başlangıç bir sonraki girişte olur.
+- **Uygulamayı kapat** düğmesi veya **Ağ İzleyiciyi Kapat** simgesi ile kapattığında sistem uygulamayı yeniden başlatmaz. Uygulama beklenmedik bir hatayla durursa 10 saniye sonra kendiliğinden yeniden açılır.
+- Açmak yönetici şifresi istemez. Özellik systemd (Linux'un arka plan programlarını başlatıp yöneten bölümü) üzerinden, yalnızca senin kullanıcı hesabına ait kısmıyla çalışır ve başka kullanıcıları etkilemez.
+- Uygulama bunun için tek bir dosya yazar: `~/.config/systemd/user/aion2-ag-izleyici.service` (servis dosyası; hangi programın giriş sırasında başlayacağını söyler). Kapatınca bu dosya silinir. Dosya, bu proje klasörünün yolunu içerir: klasörü başka bir yere taşırsan özelliği bir kez kapatıp yeniden aç.
+- Bilgisayarında systemd yoksa kutu devre dışı kalır ve "Bu bilgisayarda otomatik başlatma kullanılamıyor (systemd bulunamadı)." yazar.
+
 ## Ölçmeyi duraklatma
 
 Sayfanın üstündeki **Durdur** düğmesi ölçümü duraklatır; uygulama ve sayfa açık kalır, o ana kadarki kayıtlar silinmez. Aynı düğme bu sırada **Başlat** olur ve ölçümü sürdürür. Uygulamayı kapatıp yeniden açarsan ölçüm yine kendiliğinden başlar.
@@ -90,7 +115,7 @@ Kendisinin aktif olarak ölçtüğü yalnızca şu hedefler vardır: ev router'�
 
 ## Kaldırma
 
-Önce açıksa **Ağ İzleyiciyi Kapat** simgesiyle kapat, sonra bu klasörde şunu çalıştır:
+Açılışta otomatik başlatmayı açtıysan önce onu kapat (**Ayarlar** → **Açılış** kutusunun işaretini kaldır ya da `bash scripts/disable-autostart.sh` çalıştır); yoksa sistem, silinmiş bir programı her girişte başlatmaya çalışır. Sonra açıksa **Ağ İzleyiciyi Kapat** simgesiyle kapat ve bu klasörde şunu çalıştır:
 
 ```
 bash scripts/uninstall.sh
