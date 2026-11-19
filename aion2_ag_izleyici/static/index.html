@@ -75,6 +75,16 @@
   </div>
   <ul id="manual-targets" class="manual-targets"></ul>
 
+  <h3>Açılış</h3>
+  <div id="autostart-error" class="error-box" role="alert" hidden></div>
+  <label class="check">
+    <input type="checkbox" id="autostart-toggle" disabled>
+    <span>Bilgisayara girişte Ağ İzleyici kendiliğinden başlasın</span>
+  </label>
+  <p class="muted note">Açıkken bilgisayarına giriş yaptığında arka planda çalışmaya başlar. İstediğin zaman buradan kapatabilirsin; çalışan uygulama durmaz.</p>
+  <p id="autostart-state-line" class="muted note" hidden>Durum: <span id="autostart-state"></span></p>
+  <p id="autostart-unavailable" class="muted note" hidden>Bu bilgisayarda otomatik başlatma kullanılamıyor (systemd bulunamadı).</p>
+
   <p class="muted">Veritabanı yolu: <span id="db-path"></span></p>
 </section>
 

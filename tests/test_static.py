@@ -21,6 +21,7 @@ from tests.test_web import fake_readers
 STATIC = Path(__file__).resolve().parent.parent / "aion2_ag_izleyici" / "static"
 VENDOR = STATIC / "vendor"
 JS_PURE_TEST = Path(__file__).resolve().parent / "js" / "pure_functions_check.js"
+JS_AUTOSTART_TEST = Path(__file__).resolve().parent / "js" / "autostart_ui_check.js"
 
 
 def own_files():
@@ -120,7 +121,7 @@ class StaticFilesTest(unittest.TestCase):
         self.assertNotIn("localhost", js)
         self.assertNotIn("http", js.lower())
         for endpoint in ("api/state", "api/series", "api/events", "api/control",
-                         "api/settings", "api/targets", "api/shutdown",
+                         "api/settings", "api/targets", "api/shutdown", "api/autostart",
                          "api/export/events.csv", "api/export/measurements.csv"):
             self.assertIn(endpoint, js)
 
@@ -166,9 +167,55 @@ class StaticFilesTest(unittest.TestCase):
             "Bağlantı", "Ölçü", "En kötü değer", "Eşik", "Ayrıntı",
             "sürüyor", "Gecikme", "Paket kaybı", "Titreme", "WARP",
             "Uygulamaya ulaşılamıyor. Kapatılmış olabilir.",
+            "Bilgisayara girişte Ağ İzleyici kendiliğinden başlasın",
+            "Açıkken bilgisayarına giriş yaptığında arka planda çalışmaya başlar. "
+            "İstediğin zaman buradan kapatabilirsin; çalışan uygulama durmaz.",
+            "Bu bilgisayarda otomatik başlatma kullanılamıyor (systemd bulunamadı).",
+            "Açılış", "Açık", "Kapalı",
         ]
         for label in labels:
             self.assertIn(label, text, label)
+
+    def settings_panel_html(self):
+        html = read("index.html")
+        start = html.index('<section id="settings-panel"')
+        return html[start:html.index("</section>", start)]
+
+    def test_autostart_section_lives_in_settings_panel(self):
+        panel = self.settings_panel_html()
+        self.assertIn("<h3>Açılış</h3>", panel)
+        self.assertRegex(panel, r'<input type="checkbox" id="autostart-toggle"[^>]*\bdisabled\b')
+        self.assertIn("Bilgisayara girişte Ağ İzleyici kendiliğinden başlasın", panel)
+        self.assertIn("Açıkken bilgisayarına giriş yaptığında arka planda çalışmaya başlar. "
+                      "İstediğin zaman buradan kapatabilirsin; çalışan uygulama durmaz.", panel)
+        self.assertIn('id="autostart-state"', panel)
+        self.assertRegex(panel, r'<p id="autostart-unavailable"[^>]*\bhidden\b[^>]*>Bu bilgisayarda '
+                                r'otomatik başlatma kullanılamıyor \(systemd bulunamadı\)\.</p>')
+        self.assertRegex(panel, r'<div id="autostart-error" class="error-box" role="alert" hidden>')
+        ids = [attrs.get("id") for _tag, attrs in index_tags() if attrs.get("id")]
+        self.assertEqual(len(ids), len(set(ids)), "yinelenen id var")
+
+    def test_autostart_checkbox_has_a_label_and_style_rules(self):
+        panel = self.settings_panel_html()
+        self.assertRegex(panel, r'<label class="check">\s*<input type="checkbox" id="autostart-toggle"')
+        css = read("style.css")
+        self.assertIn(".check", css)
+        self.assertIn('input[type="checkbox"]', css)
+
+    def test_autostart_api_is_used_only_from_the_panel_not_from_polling(self):
+        js = read("app.js")
+        for name in ("applyState", "pollOnce", "runPoll", "applyTopbar"):
+            start = js.index(f"function {name}(")
+            end = js.index("\n    }\n", start)
+            self.assertNotIn("utostart", js[start:end], name)
+        self.assertEqual(js.count('"api/autostart"'), 2)    # GET (panel açılınca) ve POST (değişince)
+        open_start = js.index("function toggleSettingsPanel")
+        self.assertIn("loadAutostart()", js[open_start:js.index("\n    }\n", open_start)])
+        change = js[js.index("async function onAutostartChange"):]
+        change = change[:change.index("\n    }\n")]
+        self.assertIn("autostartBusy", change)
+        self.assertIn("{ enabled: wanted }", change)
+        self.assertIn('"POST", "api/autostart"', change)
 
     def test_stylesheet_has_light_and_dark_theme(self):
         css = read("style.css")
@@ -268,6 +315,11 @@ class JavaScriptTest(unittest.TestCase):
     def test_pure_functions(self):
         result = self.run_node(str(JS_PURE_TEST), str(STATIC / "app.js"))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_autostart_ui_behaviour_with_fake_dom(self):
+        result = self.run_node(str(JS_AUTOSTART_TEST), str(STATIC / "app.js"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("otomatik başlatma arayüzü: tamam", result.stdout)
 
 
 if __name__ == "__main__":

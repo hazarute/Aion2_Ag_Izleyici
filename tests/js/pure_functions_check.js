@@ -165,4 +165,33 @@ assert.equal(app.addressText({ host: "::1", port: 22 }), "[::1]:22");
 // elle eklenen hedef imzası yalnızca elle eklenenlere bağlıdır
 assert.equal(app.manualSignature(targets), JSON.stringify([[9, "Elle", "127.0.0.1", 22]]));
 
+// otomatik başlatma görünümü
+assert.deepEqual(app.autostartView(null, false),
+  { checked: false, disabled: true, statusText: "", unavailable: false });
+assert.deepEqual(app.autostartView(undefined, false),
+  { checked: false, disabled: true, statusText: "", unavailable: false });
+assert.deepEqual(app.autostartView({ enabled: true, available: true, message: null }, false),
+  { checked: true, disabled: false, statusText: "Açık", unavailable: false });
+assert.deepEqual(app.autostartView({ enabled: false, available: true, message: null }, false),
+  { checked: false, disabled: false, statusText: "Kapalı", unavailable: false });
+assert.deepEqual(app.autostartView({ enabled: false, available: false, message: "x" }, false),
+  { checked: false, disabled: true, statusText: "", unavailable: true });
+assert.deepEqual(app.autostartView({ enabled: true, available: false, message: "x" }, false),
+  { checked: false, disabled: true, statusText: "", unavailable: true });
+// istek sürerken kutu kapalıdır ama işaret korunur
+assert.deepEqual(app.autostartView({ enabled: true, available: true, message: null }, true),
+  { checked: true, disabled: true, statusText: "Açık", unavailable: false });
+// bozuk sunucu yanıtı güvenli tarafa düşer: bilinmeyen durum, kutu kapalı
+for (const bad of ["x", 5, [], { enabled: "true", available: true }, { available: true },
+                   { enabled: 1, available: true }]) {
+  assert.deepEqual(app.autostartView(bad, false),
+    { checked: false, disabled: true, statusText: "", unavailable: false }, JSON.stringify(bad));
+}
+assert.equal(app.autostartNotice({ enabled: false, available: true, message: "Yanıt gelmedi." }),
+  "Yanıt gelmedi.");
+assert.equal(app.autostartNotice({ enabled: false, available: true, message: null }), "");
+assert.equal(app.autostartNotice({ enabled: false, available: false, message: "x" }), "");
+assert.equal(app.autostartNotice({ enabled: false, available: true, message: 5 }), "");
+assert.equal(app.autostartNotice(null), "");
+
 console.log("saf işlevler: tamam");

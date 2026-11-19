@@ -294,12 +294,44 @@ function manualSignature(targets) {
   );
 }
 
+// "Açılış" bölümünün görünümü. Sunucu yanıtı bozuksa ya da henüz gelmediyse kutu kapalı kalır;
+// systemd yoksa kutu kapalıdır ve açıklama notu görünür; istek sürerken kutu kapalıdır
+// (çift tıklama koruması) ama işareti korunur.
+function autostartView(status, busy) {
+  const unknown = { checked: false, disabled: true, statusText: "", unavailable: false };
+  if (!status || typeof status !== "object") {
+    return unknown;
+  }
+  if (status.available === false) {
+    return { checked: false, disabled: true, statusText: "", unavailable: true };
+  }
+  if (status.available !== true || typeof status.enabled !== "boolean") {
+    return unknown;
+  }
+  return {
+    checked: status.enabled,
+    disabled: busy === true,
+    statusText: status.enabled ? "Açık" : "Kapalı",
+    unavailable: false,
+  };
+}
+
+// Sunucunun durum yanıtındaki uyarı metni (örn. systemd zamanında yanıt vermedi); yoksa "".
+function autostartNotice(status) {
+  if (status && typeof status === "object" && status.available === true &&
+      typeof status.message === "string") {
+    return status.message;
+  }
+  return "";
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     tierClass, levelClass, warpInfo, fmtNum, fmtMs, fmtPct, fmtEventValue, metricLabel,
     eventTimeText, formatLocalMinute, defaultRange, minuteValue, buildQuery,
     parseWholeNumber, parseThreshold, targetRank, sortTargets, mergeRows, trimRows,
     buildChartData, redTimes, stripView, addressText, manualSignature, staleThresholdSeconds, formatClockLabel, xAxisLabels,
+    autostartView, autostartNotice,
   };
 }
 
@@ -346,6 +378,9 @@ if (typeof document !== "undefined") {
       thresholdsBuilt: false,
       manualSig: "",
       errorSource: "",
+      autostart: null,          // son bilinen otomatik başlatma durumu (yalnızca panel kullanır)
+      autostartBusy: false,     // değişiklik isteği sürüyor; yoklama bunu sıfırlamaz
+      autostartSeq: 0,          // eski bir durum yanıtının yenisini ezmesini önler
     };
 
     function $(id) {
@@ -1066,6 +1101,65 @@ if (typeof document !== "undefined") {
       }
     }
 
+    /* ---------- açılışta otomatik başlatma ---------- */
+
+    function renderAutostart() {
+      const view = autostartView(app.autostart, app.autostartBusy);
+      const box = $("autostart-toggle");
+      box.checked = view.checked;
+      box.disabled = view.disabled || app.closed;
+      setText($("autostart-state"), view.statusText);
+      show($("autostart-state-line"), view.statusText !== "");
+      show($("autostart-unavailable"), view.unavailable);
+    }
+
+    // Yalnızca Ayarlar paneli açılınca çağrılır (systemctl yavaş olabilir; yoklama çağırmaz).
+    async function loadAutostart() {
+      if (app.autostartBusy) {
+        return;
+      }
+      app.autostartSeq += 1;
+      const seq = app.autostartSeq;
+      try {
+        const status = await api("GET", "api/autostart");
+        if (seq !== app.autostartSeq) {
+          return;
+        }
+        setOnline(true);
+        app.autostart = status;
+        renderAutostart();
+        showBox("autostart-error", autostartNotice(status));
+      } catch (error) {
+        if (seq !== app.autostartSeq) {
+          return;
+        }
+        reportFailure(error, function (message) { showBox("autostart-error", message); });
+      }
+    }
+
+    async function onAutostartChange() {
+      if (app.autostartBusy) {
+        return;
+      }
+      const box = $("autostart-toggle");
+      const wanted = box.checked;
+      app.autostartBusy = true;
+      app.autostartSeq += 1;
+      renderAutostart();
+      box.checked = wanted;   // istek sürerken seçilen değer görünür
+      showBox("autostart-error", "");
+      try {
+        app.autostart = await api("POST", "api/autostart", { enabled: wanted }, ACTION_TIMEOUT_MS);
+        setOnline(true);
+        showBox("autostart-error", autostartNotice(app.autostart));
+      } catch (error) {
+        reportFailure(error, function (message) { showBox("autostart-error", message); });
+      } finally {
+        app.autostartBusy = false;
+        renderAutostart();   // kutu sunucunun bildirdiği gerçek duruma döner
+      }
+    }
+
     function updateKindFields() {
       show($("new-port-field"), $("new-kind").value === "tcp");
     }
@@ -1079,6 +1173,7 @@ if (typeof document !== "undefined") {
         settingsMessage("", "");
         fillSettingsForm();
         renderManualTargets(true);
+        loadAutostart();
       }
     }
 
@@ -1159,7 +1254,8 @@ if (typeof document !== "undefined") {
       }
       show($("offline-banner"), false);
       show($("closed-note"), true);
-      ["toggle-btn", "interval-input", "window-select", "settings-btn", "quit-btn"].forEach(function (id) {
+      ["toggle-btn", "interval-input", "window-select", "settings-btn", "quit-btn",
+        "autostart-toggle"].forEach(function (id) {
         $(id).disabled = true;
       });
     }
@@ -1276,6 +1372,7 @@ if (typeof document !== "undefined") {
       $("error-close").addEventListener("click", function () { clearError(); });
       $("settings-save").addEventListener("click", saveSettings);
       $("target-add").addEventListener("click", addTarget);
+      $("autostart-toggle").addEventListener("change", onAutostartChange);
       $("new-kind").addEventListener("change", updateKindFields);
       $("range-from").addEventListener("input", markRangeCustom);
       $("range-to").addEventListener("input", markRangeCustom);

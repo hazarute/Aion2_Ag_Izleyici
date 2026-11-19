@@ -246,6 +246,19 @@ input[type="text"] { width: 190px; }
 .threshold-grid .metric { font-weight: 600; }
 .threshold-cell { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; color: var(--muted); }
 
+.check { display: flex; align-items: flex-start; gap: 10px; }
+.check span { min-width: 0; overflow-wrap: anywhere; }
+input[type="checkbox"] {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin: 2px 0 0;
+  padding: 0;
+  accent-color: var(--accent);
+}
+input[type="checkbox"]:disabled { opacity: 0.55; }
+.note { margin: 6px 0 0; }
+
 .manual-targets { list-style: none; margin: 10px 0 0; padding: 0; }
 .manual-targets li {
   display: flex;
