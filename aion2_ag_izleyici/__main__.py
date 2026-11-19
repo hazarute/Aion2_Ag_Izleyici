@@ -34,6 +34,7 @@ log = logging.getLogger("aion2_ag_izleyici")
 
 PID_FILE_NAME = "izleyici.pid"
 LOG_FILE_NAME = "izleyici.log"
+STARTUP_LOG_NAME = "izleyici-baslatma.log"   # start: arka plandaki kopyanın stderr çıktısı
 LOG_MAX_BYTES = 5 * 1024 * 1024
 LOG_BACKUPS = 2
 
@@ -167,13 +168,22 @@ def _cmd_run(args: argparse.Namespace) -> int:
     handler = setup_logging(state / LOG_FILE_NAME)
     try:
         return _run(args.port, not args.no_browser, state / PID_FILE_NAME)
+    except Exception:
+        log.exception("Ağ İzleyici beklenmedik bir hatayla durdu")
+        raise   # hata terminale/başlatma günlüğüne de düşer; çıkış kodu eskisi gibi
     finally:
         teardown_logging(handler)
 
 
+def _report_start_error(message: str) -> None:
+    """Başlatma hatası hem terminale hem günlüğe yazılır (arka planda stderr kimsenin gözünde değil)."""
+    print(message, file=sys.stderr)
+    log.error("%s", message)
+
+
 def _run(port: int, open_browser: bool, pid_path: Path) -> int:
     if not _port_is_free(port):
-        print(_port_in_use_message(port), file=sys.stderr)
+        _report_start_error(_port_in_use_message(port))
         return 1
     db = Database(db_path())
     app: Optional[_App] = None
@@ -185,10 +195,10 @@ def _run(port: int, open_browser: bool, pid_path: Path) -> int:
             server = make_server(monitor, db, port, on_shutdown=app.request_shutdown)
         except OSError as exc:   # boş görünen port arada alındı (yarış) ya da izin yok
             if exc.errno == errno.EADDRINUSE:
-                print(_port_in_use_message(port), file=sys.stderr)
+                _report_start_error(_port_in_use_message(port))
             else:
-                print(f"{port} portuna bağlanılamadı ({exc.strerror}). Ağ İzleyici açılamadı.",
-                      file=sys.stderr)
+                _report_start_error(
+                    f"{port} portuna bağlanılamadı ({exc.strerror}). Ağ İzleyici açılamadı.")
             return 1
         bound_port = server.server_address[1]
         pid_path.write_text(str(os.getpid()), encoding="utf-8")
@@ -247,9 +257,12 @@ def health(port: int, timeout_s: float = 1.0) -> str:
         conn.close()
 
 
-def _notify_failure(message: str) -> None:
-    """Hata mesajı stderr'e yazılır; `notify-send` varsa masaüstü bildirimi de gösterilir."""
+def _notify_failure(message: str, detail: Optional[str] = None) -> None:
+    """Hata mesajı stderr'e yazılır (varsa nedeni de bir satır olarak); `notify-send` varsa
+    yalnızca kısa mesaj masaüstü bildirimi olarak da gösterilir."""
     print(message, file=sys.stderr)
+    if detail:
+        print(detail, file=sys.stderr)
     if shutil.which("notify-send") is None:
         return
     try:
@@ -278,16 +291,21 @@ def _cmd_start(args: argparse.Namespace) -> int:
     if state == "other":
         _notify_failure(_port_in_use_message(port))
         return 1
-    log_path = state_dir() / LOG_FILE_NAME
-    failure = f"Ağ İzleyici başlatılamadı. Ayrıntı: {log_path}"
+    state_path = state_dir()
+    startup_log = state_path / STARTUP_LOG_NAME
+    proc = None
     try:
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "aion2_ag_izleyici", "run", "--no-browser",
-             "--port", str(port)],
-            start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, cwd=PROJECT_ROOT)
+        # Çocuğun stderr'i başlatma günlüğüne gider (her start'ta sıfırlanır, yalnızca bize açık).
+        with open(startup_log, "w", encoding="utf-8",
+                  opener=lambda path, flags: os.open(path, flags, 0o600)) as startup_file:
+            os.fchmod(startup_file.fileno(), 0o600)
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "aion2_ag_izleyici", "run", "--no-browser",
+                 "--port", str(port)],
+                start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=startup_file, cwd=PROJECT_ROOT)
     except OSError:
-        _notify_failure(failure)
+        _fail_start(state_path)
         return 1
     deadline = time.monotonic() + START_WAIT_S
     while True:
@@ -303,8 +321,28 @@ def _cmd_start(args: argparse.Namespace) -> int:
     if state == "ours":
         _open_browser(url)
         return 0
-    _notify_failure(failure)
+    _fail_start(state_path)
     return 1
+
+
+def _last_line(path: Path) -> Optional[str]:
+    """Dosyanın son boş olmayan satırı; dosya yok/boşsa None."""
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        if line.strip():
+            return line.strip()
+    return None
+
+
+def _fail_start(state_path: Path) -> None:
+    """Ayrıntıyı gerçekten içeren dosyayı gösterir: başlatma günlüğü doluysa o, değilse normal günlük."""
+    startup_log = state_path / STARTUP_LOG_NAME
+    cause = _last_line(startup_log)
+    cited = startup_log if cause else state_path / LOG_FILE_NAME
+    _notify_failure(f"Ağ İzleyici başlatılamadı. Ayrıntı: {cited}", cause)
 
 
 def _post_shutdown(port: int) -> bool:

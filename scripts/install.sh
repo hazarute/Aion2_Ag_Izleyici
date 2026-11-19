@@ -68,16 +68,12 @@ APPS_DIR="$(applications_dir)"
 write_both "$APPS_DIR"
 echo "Uygulama menüsüne yazıldı: $APPS_DIR"
 
-DESKTOP_DIR="$(find_desktop_dir)"
+resolve_desktop_dir
 if [ -n "$DESKTOP_DIR" ]; then
   write_both "$DESKTOP_DIR"
   echo "Masaüstüne yazıldı: $DESKTOP_DIR"
 else
   echo "Masaüstü klasörü bulunamadı; masaüstü simgeleri atlandı (uygulama menüsündeki kısayollar kuruldu)."
-fi
-
-if command -v update-desktop-database >/dev/null 2>&1; then
-  update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
 fi
 
 echo "Kısayollar: 'Ağ İzleyici' (açar) ve 'Ağ İzleyiciyi Kapat' (kapatır)."

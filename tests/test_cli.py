@@ -145,6 +145,23 @@ class CliTestBase(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
+    started_pid = None
+
+    def kill_started_instance(self):
+        """start'ın arka planda bıraktığı kopyayı öldürür ve toplar (test başarısız olsa bile
+        süreç sızmaz). Yalnızca cmdline'ı hâlâ Ağ İzleyici'ye ait olan süreç öldürülür."""
+        pid = self.started_pid
+        if pid is None:
+            try:
+                pid = int(self.pid_file.read_text())
+            except (OSError, ValueError):
+                return
+        if cli._is_ours(cli._cmdline(pid)):
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        with contextlib.suppress(ChildProcessError):
+            os.waitpid(pid, 0)   # zombiyi topla
+
     def foreign_http(self, **kwargs):
         server = _ForeignHttp(**kwargs)
         self.addCleanup(server.close)
@@ -271,23 +288,6 @@ class RunAndStopTest(CliTestBase):
         self.assertEqual(run_cli("status", "--port", str(self.port)),
                          (0, "Ağ İzleyici kapalı.\n", ""))
 
-    started_pid = None
-
-    def kill_started_instance(self):
-        """start'ın arka planda bıraktığı kopyayı öldürür ve toplar (test başarısız olsa bile
-        süreç sızmaz). Yalnızca cmdline'ı hâlâ Ağ İzleyici'ye ait olan süreç öldürülür."""
-        pid = self.started_pid
-        if pid is None:
-            try:
-                pid = int(self.pid_file.read_text())
-            except (OSError, ValueError):
-                return
-        if cli._is_ours(cli._cmdline(pid)):
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(pid, signal.SIGKILL)
-        with contextlib.suppress(ChildProcessError):
-            os.waitpid(pid, 0)   # zombiyi topla
-
     def test_start_launches_detached_background_process_and_stop_ends_it(self):
         self.addCleanup(self.kill_started_instance)
         with mock.patch.object(cli.webbrowser, "open") as browser_open:
@@ -307,10 +307,17 @@ class RunAndStopTest(CliTestBase):
 
 class StartTest(CliTestBase):
     def start(self, health_results, poll_result=None, which="/usr/bin/notify-send",
-              popen_error=None):
-        """start'ı health/Popen/tarayıcı/notify-send taklitleriyle çalıştırır."""
+              popen_error=None, popen_hook=None):
+        """start'ı health/Popen/tarayıcı/notify-send taklitleriyle çalıştırır.
+
+        `popen_hook(kwargs)`, sahte Popen çağrıldığında çalışır (çocuğun yazdıklarını taklit eder).
+        """
         fake_proc = mock.Mock()
         fake_proc.poll.return_value = poll_result
+        if popen_hook is not None:
+            def popen_error(*_args, **kwargs):   # noqa: F811
+                popen_hook(kwargs)
+                return fake_proc
         with mock.patch.object(cli, "health", side_effect=health_results) as health, \
                 mock.patch.object(cli.subprocess, "Popen", return_value=fake_proc,
                                   side_effect=popen_error) as popen, \
@@ -369,8 +376,9 @@ class StartTest(CliTestBase):
              "--port", str(self.port)])
         kwargs = popen.call_args.kwargs
         self.assertIs(kwargs["start_new_session"], True)
-        self.assertEqual((kwargs["stdin"], kwargs["stdout"], kwargs["stderr"]),
-                         (subprocess.DEVNULL,) * 3)
+        self.assertEqual((kwargs["stdin"], kwargs["stdout"]), (subprocess.DEVNULL,) * 2)
+        self.assertEqual(Path(kwargs["stderr"].name), self.state / "izleyici-baslatma.log")
+        self.assertTrue(kwargs["stderr"].closed)   # üst sürecin kopyası Popen'den sonra kapanır
         self.assertEqual(Path(kwargs["cwd"]), PROJECT_ROOT)
         self.assertFalse(kwargs.get("shell"))
         browser_open.assert_called_once_with(f"http://127.0.0.1:{self.port}")
@@ -387,6 +395,64 @@ class StartTest(CliTestBase):
         browser_open.assert_not_called()
         run.assert_called_once()
         self.assertEqual(run.call_args.args[0], ["notify-send", "Ağ İzleyici", expected])
+
+    def test_start_captures_child_stderr_in_startup_log_with_private_mode(self):
+        seen = {}
+
+        def hook(kwargs):
+            seen["mode"] = os.stat(kwargs["stderr"].name).st_mode & 0o777
+            seen["before"] = Path(kwargs["stderr"].name).read_text(encoding="utf-8")
+
+        startup = self.state / "izleyici-baslatma.log"
+        self.state.mkdir(parents=True, exist_ok=True)
+        startup.write_text("ESKI BASLATMA CIKTISI\n", encoding="utf-8")   # her start'ta kesilir
+        self.start(["none", "none", "ours"], popen_hook=hook)
+        self.assertEqual(seen["before"], "")
+        self.assertEqual(seen["mode"], 0o600)
+
+    def test_start_failure_cites_startup_log_and_shows_its_last_line(self):
+        def hook(kwargs):
+            kwargs["stderr"].write("Traceback (most recent call last):\n"
+                                   "sqlite3.OperationalError: unable to open database file\n\n")
+            kwargs["stderr"].flush()
+
+        (code, _out, err), _health, _popen, _browser, run = self.start(
+            ["none"] * 1000, poll_result=1, popen_hook=hook)
+        startup = self.state / "izleyici-baslatma.log"
+        prefix = f"Ağ İzleyici başlatılamadı. Ayrıntı: {startup}"
+        self.assertEqual(code, 1)
+        self.assertIn(prefix, err)
+        self.assertIn("sqlite3.OperationalError: unable to open database file", err)
+        notified = run.call_args.args[0]
+        self.assertEqual(notified, ["notify-send", "Ağ İzleyici", prefix])   # bildirim kısa kalır
+
+    def test_start_failure_cites_normal_log_when_startup_log_is_empty(self):
+        (code, _out, err), _health, _popen, _browser, _run = self.start(
+            ["none"] * 1000, poll_result=1)
+        self.assertEqual(code, 1)
+        self.assertIn(f"Ayrıntı: {self.state / 'izleyici.log'}", err)
+
+    def test_start_real_child_failure_detail_reaches_the_cited_file(self):
+        # Gözden geçirenin senaryosu: veritabanı yolu bir KLASÖR. Gerçek alt süreç.
+        bad_db = self.tmp / "klasor-db"
+        bad_db.mkdir()
+        with mock.patch.dict(os.environ, {"AG_IZLEYICI_DB": str(bad_db)}), \
+                mock.patch.object(cli.subprocess, "run") as notify, \
+                mock.patch.object(cli.shutil, "which", return_value="/usr/bin/notify-send"), \
+                mock.patch.object(cli.webbrowser, "open") as browser_open:
+            self.addCleanup(self.kill_started_instance)
+            code, _out, err = run_cli("start", "--port", str(self.port))
+        self.assertEqual(code, 1)
+        browser_open.assert_not_called()
+        prefix = "Ağ İzleyici başlatılamadı. Ayrıntı: "
+        line = next(l for l in err.splitlines() if l.startswith(prefix))
+        cited = Path(line[len(prefix):])
+        self.assertEqual(cited.parent, self.state)
+        self.assertGreater(cited.stat().st_size, 0)
+        self.assertIn("unable to open database file", cited.read_text(encoding="utf-8"))
+        self.assertIn("unable to open database file", err)
+        self.assertEqual(notify.call_args.args[0][2], line)
+        self.assertFalse(self.pid_file.exists())
 
     def test_start_fails_fast_when_child_exits_early(self):
         started = time.monotonic()
@@ -413,6 +479,38 @@ class StartTest(CliTestBase):
         self.assertIn("Ağ İzleyici başlatılamadı. Ayrıntı: ", err)
         browser_open.assert_not_called()
         run.assert_called_once()
+
+
+class RunLoggingTest(CliTestBase):
+    def read_log(self):
+        return (self.state / "izleyici.log").read_text(encoding="utf-8")
+
+    def test_uncaught_exception_in_run_is_logged_with_traceback_and_reraised(self):
+        with mock.patch.object(cli, "_run", side_effect=RuntimeError("beklenmeyen patlama")):
+            with self.assertRaises(RuntimeError):
+                cli.main(["run", "--port", str(self.port), "--no-browser"])
+        text = self.read_log()
+        self.assertIn("beklenmeyen patlama", text)
+        self.assertIn("Traceback", text)
+
+    def test_database_open_failure_is_logged(self):
+        bad_db = self.tmp / "klasor-db"
+        bad_db.mkdir()
+        with mock.patch.dict(os.environ, {"AG_IZLEYICI_DB": str(bad_db)}):
+            with self.assertRaises(Exception) as caught:
+                cli.main(["run", "--port", str(self.port), "--no-browser"])
+        self.assertIn("unable to open database file", str(caught.exception))
+        self.assertIn("unable to open database file", self.read_log())
+
+    def test_port_in_use_message_is_logged_and_still_printed_exactly(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as blocker:
+            blocker.bind(("127.0.0.1", 0))
+            blocker.listen()
+            port = blocker.getsockname()[1]
+            code, out, err = run_cli("run", "--port", str(port), "--no-browser")
+        expected = f"{port} portu başka bir program tarafından kullanılıyor. Ağ İzleyici açılamadı."
+        self.assertEqual((code, out, err), (1, "", expected + "\n"))
+        self.assertIn(expected, self.read_log())
 
 
 # --- stop -------------------------------------------------------------------------
@@ -588,8 +686,12 @@ class ScriptTestBase(unittest.TestCase):
         self.apps = self.data / "applications"
         self.stubs = self.tmp / "stubs"
         self.stubs.mkdir()
-        self.stub_log = self.tmp / "stub.log"   # ağacın dışında (karşılaştırmaya girmez)
-        self.write_stub("update-desktop-database", f'echo "$@" >> "{self.stub_log}"')
+        # Sahte update-desktop-database: çağrılırsa işaret dosyası bırakır ve uygulama klasörüne
+        # önbellek dosyaları yazar (gerçek araç gibi). Betikler onu hiç çağırmamalı.
+        self.stub_log = self.stubs / "udd-cagrildi"
+        self.write_stub("update-desktop-database",
+                        f'echo "$@" >> "{self.stub_log}"; echo x > "$1/mimeinfo.cache"; '
+                        'echo x > "$1/intent.cache"')
 
     def write_stub(self, name, body):
         path = self.stubs / name
@@ -658,7 +760,8 @@ class InstallScriptTest(ScriptTestBase):
                  and "stubs" not in p.parts and p.name != "stub.log"}
         self.assertEqual(files, {f"home/Masaüstü/{n}" for n in DESKTOP_FILES}
                          | {f"data/applications/{n}" for n in DESKTOP_FILES})
-        self.assertEqual(self.stub_log.read_text().split(), [str(self.apps)])
+        self.assertFalse(self.stub_log.exists(), "update-desktop-database çağrılmamalı")
+        self.assertEqual(sorted(p.name for p in self.apps.iterdir()), sorted(DESKTOP_FILES))
         after = tree(PROJECT_ROOT) - {p for p in tree(PROJECT_ROOT)
                                       if "__pycache__" in p or p.startswith(".git")
                                       or p.startswith(".superpowers")}
@@ -734,10 +837,43 @@ class InstallScriptTest(ScriptTestBase):
         for name in DESKTOP_FILES:
             self.assertTrue((self.home / ".local/share/applications" / name).is_file())
 
-    def test_install_ignores_update_desktop_database_failure(self):
-        self.write_stub("update-desktop-database", "exit 3")
-        result = self.bash(INSTALL)
+    def test_scripts_never_call_update_desktop_database(self):
+        self.assertEqual(self.bash(INSTALL).returncode, 0)
+        self.assertEqual(self.bash(UNINSTALL).returncode, 0)
+        self.assertFalse(self.stub_log.exists())
+        self.assertEqual(list(self.apps.iterdir()), [])   # önbellek dosyası da oluşmadı
+        for script in (INSTALL, UNINSTALL):
+            self.assertNotIn("update-desktop-database", script.read_text(encoding="utf-8"))
+
+    def test_relative_xdg_desktop_dir_is_ignored_with_a_note(self):
+        cwd = self.tmp / "cwd"
+        cwd.mkdir()
+        self.write_stub("xdg-user-dir", "exit 1")
+        result = self.bash(INSTALL, env=self.env(XDG_DESKTOP_DIR="goreli/masaustu"), cwd=cwd)
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(cwd.rglob("*")), [])   # çalışma klasörüne hiçbir şey yazılmadı
+        self.assertIn("XDG_DESKTOP_DIR", result.stdout)
+        self.assertIn("yok sayıldı", result.stdout)
+        for name in DESKTOP_FILES:
+            self.assertTrue((self.apps / name).is_file())
+
+    def test_xdg_desktop_dir_equal_to_home_is_ignored_and_falls_back(self):
+        self.write_stub("xdg-user-dir", f'echo "{self.home}/Masaüstü"')
+        for value in (str(self.home), str(self.home) + "/"):
+            with self.subTest(value=value):
+                result = self.bash(INSTALL, env=self.env(XDG_DESKTOP_DIR=value))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(list(self.home.glob("*.desktop")), [])   # HOME'a yazılmadı
+                self.assertIn("yok sayıldı", result.stdout)
+                self.assertTrue((self.home / "Masaüstü" / DESKTOP_FILES[0]).is_file())
+
+    def test_uninstall_ignores_invalid_xdg_desktop_dir_too(self):
+        victim = self.home / DESKTOP_FILES[0]
+        victim.write_text("dokunma", encoding="utf-8")   # HOME'da aynı adlı dosya silinmemeli
+        self.write_stub("xdg-user-dir", "exit 1")
+        result = self.bash(UNINSTALL, env=self.env(XDG_DESKTOP_DIR=str(self.home)))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "dokunma")
 
     def test_scripts_use_strict_mode_and_no_sudo(self):
         for script in (INSTALL, UNINSTALL, PROJECT_ROOT / "scripts" / "lib.sh"):
@@ -818,6 +954,28 @@ class ReadmeTest(unittest.TestCase):
         marker = 'README "Bilinen sınırlar" cümlesi (Görev 11\'de kullanılır): "'
         sentence = doc.split(marker, 1)[1].split('"\n', 1)[0]
         self.assertIn(sentence, self.text)
+
+    def test_log_files_are_named_accurately(self):
+        self.assertIn("`izleyici-baslatma.log`", self.text)
+        self.assertIn("`izleyici.log`", self.text)
+        self.assertEqual(cli.STARTUP_LOG_NAME, "izleyici-baslatma.log")
+        self.assertEqual(cli.LOG_FILE_NAME, "izleyici.log")
+        self.assertNotIn("Ayrıntılar günlük dosyasındadır", self.text)   # eski, yanlış cümle
+
+    def test_technical_terms_are_explained_in_plain_language(self):
+        for phrase in (
+                "port (bilgisayarın bir programa ayırdığı numaralı kapı)",
+                "DNS (site adlarını sayılara çeviren sistem)",
+                "CSV (Excel veya LibreOffice'te açılan basit tablo dosyası)",
+                "gecikme (verinin gidip gelmesi için geçen süre)",
+                "titreme (gecikmenin dalgalanması)",
+                "paket kaybı (yolda kaybolan veri parçaları)",
+                "WARP (Cloudflare'in bağlantı hizmeti)",
+                "ping, karşıya küçük bir mesaj gönderip yanıt süresini ölçme yöntemidir",
+                "TCP ve UDP, bilgisayarların veri alışverişinde kullandığı iki ayrı yöntemdir",
+                "günlük dosyası (uygulamanın tuttuğu not defteri)",
+        ):
+            self.assertIn(phrase, self.text)
 
     def test_facts_match_the_code(self):
         self.assertIn(f"http://127.0.0.1:{cli.DEFAULT_PORT}", self.text)

@@ -22,13 +22,9 @@ remove_both() {
 
 APPS_DIR="$(applications_dir)"
 remove_both "$APPS_DIR"
-DESKTOP_DIR="$(find_desktop_dir)"
+resolve_desktop_dir
 if [ -n "$DESKTOP_DIR" ]; then
   remove_both "$DESKTOP_DIR"
-fi
-
-if command -v update-desktop-database >/dev/null 2>&1 && [ -d "$APPS_DIR" ]; then
-  update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
 fi
 
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
