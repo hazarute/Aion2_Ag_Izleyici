@@ -413,7 +413,7 @@ class _Handler(BaseHTTPRequestHandler):
         return {"id": target_id}
 
     def _autostart(self, action: Callable[[], dict]) -> dict:
-        """systemctl yalnızca bu uç noktada (istek iş parçacığında, en çok 5 sn) çalışır."""
+        """Sistem komutu (en çok 5 sn) yalnızca bu uç noktada, istek iş parçacığında çalışır."""
         try:
             return action()
         except AutostartError as exc:
