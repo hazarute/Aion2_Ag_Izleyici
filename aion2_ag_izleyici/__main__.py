@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Optional
 
 from . import APP_ID, autostart
-from .db import Database
+from .db import Database, DatabaseVersionError
 from .monitor import Monitor
 from .paths import db_path, state_dir
 from .web import DEFAULT_PORT, make_server
@@ -186,7 +186,11 @@ def _run(port: int, open_browser: bool, pid_path: Path) -> int:
     if not _port_is_free(port):
         _report_start_error(_port_in_use_message(port))
         return 1
-    db = Database(db_path())
+    try:
+        db = Database(db_path())
+    except DatabaseVersionError as exc:   # daha yeni şemalı veritabanı: açılmaz, dokunulmaz
+        _report_start_error(f"{exc} Ağ İzleyici açılamadı.")
+        return 1
     app: Optional[_App] = None
     previous: dict = {}
     try:

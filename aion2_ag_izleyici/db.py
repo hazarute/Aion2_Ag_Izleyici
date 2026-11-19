@@ -1,6 +1,8 @@
 """SQLite şeması ve kayıt katmanı. Yalnızca standart kütüphane kullanır."""
 
 import json
+import logging
+import os
 import sqlite3
 import threading
 import time
@@ -9,7 +11,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterable, Iterator, Optional, Sequence
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+
+log = logging.getLogger("aion2_ag_izleyici")
+
+EVIDENCE_MAX_BYTES = 4096
+_BACKUP_SUFFIX = ".v1-yedek"
 
 _DAY_MS = 86_400_000
 _PAGE_SIZE = 5000
@@ -37,6 +44,18 @@ CREATE VIEW IF NOT EXISTS v_measurements AS SELECT m.*, datetime(m.ts_ms/1000, '
   t.name AS target_name, t.kind AS target_kind, t.host, t.port FROM measurements m JOIN targets t ON t.id = m.target_id;
 CREATE VIEW IF NOT EXISTS v_events AS SELECT e.*, t.name AS target_name, t.host, t.port FROM events e LEFT JOIN targets t ON t.id = e.target_id;
 """
+
+# Sürüm 2'de eklenenler (yalnızca ekleme; eski tablolara dokunulmaz). Göç bunları tek işlemde çalıştırır.
+_DIAG_STATEMENTS = (
+    "CREATE TABLE IF NOT EXISTS diagnostics (id INTEGER PRIMARY KEY, code TEXT NOT NULL, "
+    "start_ms INTEGER NOT NULL, end_ms INTEGER, start_local TEXT NOT NULL, end_local TEXT, "
+    "warp TEXT NOT NULL, summary TEXT NOT NULL, evidence TEXT NOT NULL DEFAULT '{}', "
+    "worst_value REAL)",
+    "CREATE INDEX IF NOT EXISTS idx_diag_start ON diagnostics (start_ms)",
+    "CREATE VIEW IF NOT EXISTS v_diagnostics AS SELECT d.*, "
+    "CASE WHEN d.end_ms IS NULL THEN NULL ELSE (d.end_ms - d.start_ms) / 1000.0 END AS duration_s "
+    "FROM diagnostics d",
+)
 
 _MEASUREMENT_COLUMNS = (
     "ts_ms, target_id, ok, rtt_ms, jitter_ms, loss_pct, warp, tier, idle, "
@@ -78,18 +97,161 @@ def _dicts(cursor: sqlite3.Cursor) -> list[dict]:
     return [dict(zip(names, row)) for row in cursor.fetchall()]
 
 
+class DatabaseVersionError(RuntimeError):
+    """Veritabanı bu uygulamadan daha yeni bir şemayla yazılmış; açılmaz."""
+
+
+def _shrink(value, list_limit: int, text_limit: int):
+    if isinstance(value, dict):
+        return {k: _shrink(v, list_limit, text_limit) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_shrink(v, list_limit, text_limit) for v in list(value)[:list_limit]]
+    if isinstance(value, str) and len(value) > text_limit:
+        return value[:text_limit]
+    return value
+
+
+def _encode_evidence(evidence) -> str:
+    """Kanıtı JSON metnine çevirir; EVIDENCE_MAX_BYTES'ı aşarsa geçerli kalacak biçimde kısaltır."""
+    def dump(obj) -> str:
+        return json.dumps(obj, ensure_ascii=False, default=str, separators=(",", ":"))
+
+    text = dump({} if evidence is None else evidence)
+    if len(text.encode("utf-8")) <= EVIDENCE_MAX_BYTES:
+        return text
+    base = evidence if isinstance(evidence, dict) else {"kanit": evidence}
+    for list_limit, text_limit in ((50, 120), (20, 80), (10, 60), (5, 40), (2, 30), (0, 20)):
+        shrunk = _shrink(base, list_limit, text_limit)
+        shrunk["kisaltildi"] = True
+        text = dump(shrunk)
+        if len(text.encode("utf-8")) <= EVIDENCE_MAX_BYTES:
+            return text
+    return dump({"kisaltildi": True})
+
+
+def _backup_target(db_path: Path) -> Path:
+    """Var olan bir yedeğin üzerine yazmayan ilk ad: .v1-yedek, .v1-yedek.2, ..."""
+    candidate = db_path.with_name(db_path.name + _BACKUP_SUFFIX)
+    number = 2
+    while candidate.exists():
+        candidate = db_path.with_name(f"{db_path.name}{_BACKUP_SUFFIX}.{number}")
+        number += 1
+    return candidate
+
+
+def _verify_backup(path: Path) -> None:
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        result = conn.execute("PRAGMA integrity_check").fetchone()[0]
+        if result != "ok":
+            raise sqlite3.DatabaseError(f"yedek doğrulanamadı: {result}")
+    finally:
+        conn.close()
+
+
+def _make_backup(source: sqlite3.Connection, db_path: Path) -> Path:
+    """Tutarlı yedeği (WAL ile uyumlu) geçici adla yazar, doğrular, sonra son adına taşır.
+
+    Hata olursa ne yedek ne de yarım dosya kalır.
+    """
+    final = _backup_target(db_path)
+    part = final.with_name(final.name + ".part")
+    part.unlink(missing_ok=True)
+    try:
+        dest = sqlite3.connect(str(part))
+        try:
+            source.backup(dest)
+            dest.execute("PRAGMA journal_mode=DELETE")   # yedek tek, kendi içinde tam dosya olsun
+        finally:
+            dest.close()
+        _verify_backup(part)
+        os.replace(part, final)
+    except BaseException:
+        part.unlink(missing_ok=True)
+        for extra in (part.with_name(part.name + "-wal"), part.with_name(part.name + "-shm"),
+                      part.with_name(part.name + "-journal")):
+            extra.unlink(missing_ok=True)
+        raise
+    return final
+
+
 class Database:
     def __init__(self, path: Path):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
         self._lock = threading.Lock()
+        self.last_purge_diagnostics = 0
+        self.diagnostics_enabled = True
         self.conn = sqlite3.connect(str(path), check_same_thread=False)
+        try:
+            with self._lock:
+                self._prepare()
+        except BaseException:
+            self.conn.close()
+            raise
+
+    def _prepare(self) -> None:
+        """Sürümü okur; gerekirse (yalnızca v1 ise) yedekleyip v2'ye geçirir."""
+        version = self.conn.execute("PRAGMA user_version").fetchone()[0]
+        if version > SCHEMA_VERSION:
+            raise DatabaseVersionError(
+                f"Bu veritabanı (sürüm {version}) uygulamanın bildiği şemadan "
+                f"(sürüm {SCHEMA_VERSION}) daha yeni; veri bozulmasın diye açılmadı. "
+                "Uygulamayı güncelleyin.")
+        has_data = self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'targets'"
+        ).fetchone() is not None
+        if version == 0 and has_data:
+            version = 1          # sürüm yazılmamış ama eski tablolar var: v1 gibi ele alınır
+        backed_up = True
+        if version == 1:
+            # Hiçbir şeyi değiştirmeden önce tutarlı yedek; olmazsa şema değişmez.
+            try:
+                backup = _make_backup(self.conn, self.path)
+                log.info("Veritabanı yedeği alındı: %s", backup)
+            except Exception:
+                backed_up = False
+                log.exception("Veritabanı yedeği alınamadı; tanı günlüğü devre dışı, şema "
+                              "sürüm 1'de bırakıldı")
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA synchronous=NORMAL")
+        if version == 0:
+            self._create_fresh()
+        elif version == 1:
+            if backed_up:
+                self._migrate_v1_to_v2()
+            else:
+                self.diagnostics_enabled = False
+        # version == 2: şema zaten güncel
+
+    def _in_transaction(self, statements: Iterable[str], new_version: int) -> None:
+        """Verilen deyimleri ve user_version'ı tek işlemde uygular; hata olursa geri alır."""
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            for statement in statements:
+                self.conn.execute(statement)
+            self.conn.execute(f"PRAGMA user_version={new_version}")
+        except BaseException:
+            self.conn.rollback()
+            raise
+        self.conn.commit()
+
+    def _create_fresh(self) -> None:
+        statements = [part.strip() for part in _SCHEMA.split(";") if part.strip()]
+        self._in_transaction(statements + list(_DIAG_STATEMENTS), SCHEMA_VERSION)
+
+    def _migrate_v1_to_v2(self) -> None:
+        try:
+            self._in_transaction(_DIAG_STATEMENTS, SCHEMA_VERSION)
+        except Exception:
+            self.diagnostics_enabled = False
+            log.exception("Veritabanı sürüm 2'ye geçirilemedi; sürüm 1'de kaldı, tanı "
+                          "günlüğü devre dışı (ölçüm ve olaylar çalışmaya devam eder)")
+
+    def get_schema_version(self) -> int:
         with self._lock:
-            self.conn.execute("PRAGMA journal_mode=WAL")
-            self.conn.execute("PRAGMA synchronous=NORMAL")
-            self.conn.executescript(_SCHEMA)
-            self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            return self.conn.execute("PRAGMA user_version").fetchone()[0]
 
     # --- hedefler ---------------------------------------------------------
 
@@ -264,6 +426,90 @@ class Database:
             )
             return _dicts(cur)
 
+    # --- tanılar ----------------------------------------------------------
+
+    def _require_diagnostics(self) -> None:
+        if not self.diagnostics_enabled:
+            raise RuntimeError("Tanı günlüğü devre dışı (veritabanı sürüm 2'ye geçirilemedi).")
+
+    def open_diagnostic(self, code: str, start_ms: int, warp: str, summary: str,
+                        evidence: dict, worst_value: Optional[float] = None) -> int:
+        self._require_diagnostics()
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO diagnostics (code, start_ms, start_local, warp, summary, "
+                "evidence, worst_value) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (code, start_ms, _local_iso(start_ms), warp, summary,
+                 _encode_evidence(evidence), worst_value),
+            )
+            return cur.lastrowid
+
+    def update_diagnostic(self, diag_id: int, *, summary: Optional[str] = None,
+                          evidence: Optional[dict] = None,
+                          worst_value: Optional[float] = None) -> bool:
+        """Yalnızca verilen alanları günceller ve yalnızca değer değiştiyse yazar."""
+        self._require_diagnostics()
+        wanted: dict = {}
+        if summary is not None:
+            wanted["summary"] = summary
+        if evidence is not None:
+            wanted["evidence"] = _encode_evidence(evidence)
+        if worst_value is not None:
+            wanted["worst_value"] = worst_value
+        if not wanted:
+            return False
+        with self._lock, self.conn:
+            row = self.conn.execute(
+                "SELECT summary, evidence, worst_value FROM diagnostics WHERE id = ?",
+                (diag_id,)).fetchone()
+            if row is None:
+                return False
+            current = dict(zip(("summary", "evidence", "worst_value"), row))
+            changed = {k: v for k, v in wanted.items() if current[k] != v}
+            if not changed:
+                return False
+            assignments = ", ".join(f"{column} = ?" for column in changed)
+            self.conn.execute(f"UPDATE diagnostics SET {assignments} WHERE id = ?",
+                              (*changed.values(), diag_id))
+            return True
+
+    def close_diagnostic(self, diag_id: int, end_ms: int) -> None:
+        self._require_diagnostics()
+        with self._lock, self.conn:
+            self.conn.execute(
+                "UPDATE diagnostics SET end_ms = ?, end_local = ? WHERE id = ?",
+                (end_ms, _local_iso(end_ms), diag_id),
+            )
+
+    def close_dangling_diagnostics(self) -> int:
+        """Açık kalmış tanıları en son ölçüm zamanıyla (ölçüm yoksa başlangıçla) kapatır."""
+        if not self.diagnostics_enabled:
+            return 0
+        with self._lock, self.conn:
+            last_ts = self.conn.execute("SELECT MAX(ts_ms) FROM measurements").fetchone()[0]
+            open_rows = self.conn.execute(
+                "SELECT id, start_ms FROM diagnostics WHERE end_ms IS NULL").fetchall()
+            for diag_id, start_ms in open_rows:
+                end_ms = start_ms if last_ts is None else max(start_ms, last_ts)
+                self.conn.execute(
+                    "UPDATE diagnostics SET end_ms = ?, end_local = ? WHERE id = ?",
+                    (end_ms, _local_iso(end_ms), diag_id),
+                )
+            return len(open_rows)
+
+    def diagnostics_between(self, from_ms: int, to_ms: int) -> list[dict]:
+        if not self.diagnostics_enabled:
+            return []
+        with self._lock:
+            cur = self.conn.execute(
+                "SELECT id, code, start_ms, end_ms, start_local, end_local, warp, summary, "
+                "evidence, worst_value, duration_s FROM v_diagnostics "
+                "WHERE start_ms <= ? AND (end_ms IS NULL OR end_ms >= ?) "
+                "ORDER BY start_ms DESC, id DESC",
+                (to_ms, from_ms),
+            )
+            return _dicts(cur)
+
     # --- ayarlar ----------------------------------------------------------
 
     def get_setting_blob(self) -> dict:
@@ -293,6 +539,13 @@ class Database:
                 "DELETE FROM events WHERE end_ms IS NOT NULL AND end_ms < ?",
                 (now_ms - event_days * _DAY_MS,),
             ).rowcount
+            # Tanılar olay saklama süresine tabidir; sayıları dönüş çiftine eklenmez.
+            self.last_purge_diagnostics = 0
+            if self.diagnostics_enabled:
+                self.last_purge_diagnostics = self.conn.execute(
+                    "DELETE FROM diagnostics WHERE end_ms IS NOT NULL AND end_ms < ?",
+                    (now_ms - event_days * _DAY_MS,),
+                ).rowcount
         return m, e
 
     def close(self) -> None:

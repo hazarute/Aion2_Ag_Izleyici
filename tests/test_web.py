@@ -15,6 +15,7 @@ import os
 import select
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -993,6 +994,22 @@ class RunCommandTest(unittest.TestCase):
         check = Database(self.db_file)
         self.addCleanup(check.close)
         self.assertEqual(list(check.measurements_between(0, 10**15)), [])   # hiç ölçüm yazılmadı
+
+    def test_run_refuses_newer_database_with_turkish_message(self):
+        newer = self.tmp / "yeni.db"
+        conn = sqlite3.connect(str(newer))
+        conn.execute("PRAGMA user_version=3")
+        conn.commit()
+        conn.close()
+        self.env["AG_IZLEYICI_DB"] = str(newer)
+        proc = self.start()
+        out, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 1, (out, err))
+        self.assertIn("daha yeni", err)
+        self.assertNotIn("Traceback", err)
+        check = sqlite3.connect(str(newer))
+        self.addCleanup(check.close)
+        self.assertEqual(check.execute("PRAGMA user_version").fetchone()[0], 3)
 
     def test_run_sigint_cleanup(self):
         proc = self.start()
