@@ -9,8 +9,8 @@ from unittest import mock
 
 from aion2_ag_izleyici import monitor as monitor_mod
 from aion2_ag_izleyici.db import Database
-from aion2_ag_izleyici.monitor import (ACTIVE_MIN_INTERVAL_S, WARP_REFRESH_S, Monitor,
-                                       Readers)
+from aion2_ag_izleyici.monitor import (ACTIVE_MIN_INTERVAL_S, MIN_EVAL_SEGS,
+                                       WARP_REFRESH_S, Monitor, Readers)
 from aion2_ag_izleyici.probes import ProbeResult, Resolver
 from aion2_ag_izleyici.settings import merge_settings
 
@@ -145,6 +145,8 @@ class MonitorTickTest(MonitorTestBase):
 
     def test_idle_game_socket_not_evaluated(self):
         self.tick()
+        # Ana bağlantı bu turda >= MIN_EVAL_SEGS parça yollar (I1); diğerleri aynı kalır.
+        self.ss_text = FIXTURE.replace("data_segs_out:32614", "data_segs_out:32700")
         second = self.tick()
         idle = self.row_for(second, IDLE_IP)
         self.assertTrue(idle.idle)
@@ -161,7 +163,7 @@ class MonitorTickTest(MonitorTestBase):
 
     def test_idle_socket_with_new_data_is_evaluated(self):
         self.tick()
-        self.ss_text = FIXTURE.replace("data_segs_out:10 ", "data_segs_out:12 ")
+        self.ss_text = FIXTURE.replace("data_segs_out:10 ", "data_segs_out:13 ")
         row = self.row_for(self.tick(), IDLE_IP)
         self.assertFalse(row.idle)
         self.assertNotEqual(row.tier, "idle")
@@ -211,6 +213,65 @@ class MonitorTickTest(MonitorTestBase):
         rows = self.tick(advance=2.0)
         self.assertEqual({r.warp for r in rows}, {"connected"})
         self.assertEqual(self.events("warp"), [])
+
+
+class MonitorSparseTrafficTest(MonitorTestBase):
+    """I1: seyrek trafikli oyun bağlantısı bayat rttvar yüzünden sahte olay açmaz."""
+
+    PEER, PORT = "216.107.254.84", 443
+
+    def _line(self, segs, lastrcv):
+        return _game_line(self.PEER, self.PORT, rtt="127.5/168.2", lastrcv=lastrcv,
+                          segs=segs)
+
+    def test_min_eval_segs_constant(self):
+        self.assertEqual(MIN_EVAL_SEGS, 3)
+
+    def test_heartbeat_of_one_segment_per_tick_is_idle_without_events(self):
+        self.ss_text = self._line(7, 15_000)       # ilk gözlem: sessiz -> boşta
+        self.assertTrue(self.row_for(self.tick(), self.PEER).idle)
+        for segs in (8, 9, 10, 11):                 # her turda 1 parça, lastrcv taze
+            self.ss_text = self._line(segs, 2000)
+            row = self.row_for(self.tick(), self.PEER)
+            self.assertTrue(row.idle, segs)
+            self.assertEqual(row.tier, "idle")
+            self.assertEqual((row.rtt_ms, row.jitter_ms, row.data_segs_out, row.lastrcv_ms),
+                             (127.5, 168.2, segs, 2000))   # ham alanlar aynen saklanır
+        self.assertEqual(self.events(), [])
+
+    def test_two_segments_still_idle_three_evaluated_and_opens_event(self):
+        self.ss_text = self._line(7, 15_000)
+        self.tick()
+        self.ss_text = self._line(9, 2000)          # fark 2 < 3
+        self.assertTrue(self.row_for(self.tick(), self.PEER).idle)
+        self.assertEqual(self.events(), [])
+        self.ss_text = self._line(12, 2000)         # fark 3 -> değerlendirilir
+        row = self.row_for(self.tick(), self.PEER)
+        self.assertFalse(row.idle)
+        self.assertEqual(row.tier, "red")           # rttvar 168.2 >= kırmızı titreme eşiği
+        [event] = self.events("jitter_ms")
+        self.assertEqual(event["target_id"], self.tid(self.PEER))
+        self.assertIsNone(event["end_ms"])
+
+    def test_busy_connection_back_to_heartbeat_closes_event(self):
+        self.ss_text = self._line(7, 15_000)
+        self.tick()
+        self.ss_text = self._line(20, 100)
+        self.tick()
+        [event] = self.events("jitter_ms")
+        self.assertIsNone(event["end_ms"])
+        self.ss_text = self._line(21, 2000)         # tekrar kalp atışı -> boşta
+        self.assertTrue(self.row_for(self.tick(), self.PEER).idle)
+        [event] = self.events("jitter_ms")
+        self.assertEqual(event["end_ms"], int(self.now * 1000))
+
+    def test_first_observation_rule_is_unchanged(self):
+        stale = _game_line(self.PEER, self.PORT, rtt="127.5/168.2", lastrcv=10_001, segs=7)
+        fresh = _game_line("203.0.113.9", 443, rtt="10.0/1.0", lastrcv=500, segs=50)
+        self.ss_text = stale + fresh
+        rows = self.tick()
+        self.assertTrue(self.row_for(rows, self.PEER).idle)           # lastrcv > 10 s
+        self.assertFalse(self.row_for(rows, "203.0.113.9").idle)      # taze ilk gözlem
 
 
 class MonitorActiveTest(MonitorTestBase):

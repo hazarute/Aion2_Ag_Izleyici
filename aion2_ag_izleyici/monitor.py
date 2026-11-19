@@ -30,6 +30,7 @@ log = logging.getLogger("aion2_ag_izleyici")
 
 ACTIVE_MIN_INTERVAL_S = 2.0
 IDLE_LASTRCV_MS = 10_000
+MIN_EVAL_SEGS = 3
 WARP_REFRESH_S = 5.0
 PURGE_EVERY_S = 3600
 
@@ -372,10 +373,14 @@ class Monitor:
             retrans_delta = max(0, sock.retrans_total - state.retrans)
             state.deltas.append((retrans_delta, data_delta))
             state.retrans, state.data_segs = sock.retrans_total, sock.data_segs_out
+        # Bu turda MIN_EVAL_SEGS'ten az veri parçası giden soket boşta sayılır: dakikada bir
+        # parça alışverişi yapan bağlantının bayat rtt/rttvar değerleri sahte olay açmaz.
         # İlk gözlemde fark yoktur (None); o zaman yalnızca lastrcv'ye bakılır, böylece
-        # uzun süredir sessiz bir soketin eski RTT değerleri sahte olay açmaz.
-        idle = (data_delta in (0, None) and sock.lastrcv_ms is not None
-                and sock.lastrcv_ms > IDLE_LASTRCV_MS)
+        # uzun süredir sessiz bir soketin eski RTT değerleri de sahte olay açmaz.
+        if data_delta is None:
+            idle = sock.lastrcv_ms is not None and sock.lastrcv_ms > IDLE_LASTRCV_MS
+        else:
+            idle = data_delta < MIN_EVAL_SEGS
         return _Sample(target_id, True, sock.rtt_ms, sock.rttvar_ms,
                        passive_loss_pct(list(state.deltas)), idle, sock.rttvar_ms,
                        sock.retrans_total, sock.data_segs_out, sock.lastrcv_ms)
