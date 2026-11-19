@@ -404,6 +404,33 @@ class MonitorRemoveTargetTest(MonitorTestBase):
         self.assertIn(new_id, {r.target_id for r in self.tick()})
         self.assertIn(new_id, {t["id"] for t in self.db.list_targets()})
 
+    def test_remove_closes_open_event_and_keeps_target_name(self):
+        tid = self.mon.add_manual_target("tcp", "192.0.2.10", 80, "Elle")
+        self.tcp_rtt = 900.0
+        self.tick()
+        [event] = [e for e in self.events("latency_ms") if e["target_id"] == tid]
+        self.assertIsNone(event["end_ms"])
+        self.now += 3
+        self.assertTrue(self.mon.remove_manual_target(tid))
+        [event] = [e for e in self.events("latency_ms") if e["detail"]]
+        self.assertEqual(event["end_ms"], int(self.now * 1000))
+        self.assertIsNone(event["target_id"])
+        self.assertEqual(event["detail"], "Silinen hedef: Elle (192.0.2.10:80)")
+        # Silinen hedefe yeni ihlal gelmez; bellek de temizdir: yeniden eklenince yeni olay açılır.
+        new_id = self.mon.add_manual_target("tcp", "192.0.2.10", 80, "Elle")
+        self.tick()
+        mine = [e for e in self.events("latency_ms") if e["target_id"] == new_id]
+        self.assertEqual(len(mine), 1)
+        self.assertIsNone(mine[0]["end_ms"])
+
+    def test_remove_refused_target_leaves_its_open_event_open(self):
+        default_id = self.tid("gateway.discord.gg")
+        self.tcp_rtt = 900.0
+        self.tick()
+        self.assertFalse(self.mon.remove_manual_target(default_id))
+        [event] = [e for e in self.events("latency_ms") if e["target_id"] == default_id]
+        self.assertIsNone(event["end_ms"])
+
     def test_remove_refuses_non_manual_and_unknown_targets(self):
         default_id = self.tid("1.1.1.1")
         self.assertFalse(self.mon.remove_manual_target(default_id))
@@ -472,6 +499,29 @@ class MonitorLifecycleTest(MonitorTestBase):
         self.assertIsNone(self.events("latency_ms")[0]["end_ms"])
         Monitor(self.db, self._readers(), clock=lambda: self.now)
         self.assertIsNotNone(self.events("latency_ms")[0]["end_ms"])
+
+    def test_stop_closes_open_events_and_forgets_them(self):
+        self.tcp_rtt = 900.0
+        self.tick()
+        self.assertIsNone(self.events("latency_ms")[0]["end_ms"])
+        self.now += 5
+        self.mon.stop()                              # Durdur: olay duraklamaya yayılmaz
+        [event] = self.events("latency_ms")
+        self.assertEqual(event["end_ms"], int(self.now * 1000))
+        self.tick()                                  # Başlat sonrası ilk ihlal yeni olay açar
+        events = self.events("latency_ms")
+        self.assertEqual(len(events), 2)
+        self.assertIsNone(events[0]["end_ms"])
+
+    def test_stop_forgets_recently_closed_event(self):
+        self.tcp_rtt = 900.0
+        self.tick()
+        self.tcp_rtt = 10.0
+        self.tick()                                  # olay kapandı (hatırlanıyor)
+        self.mon.stop()
+        self.tcp_rtt = 900.0
+        self.tick()                                  # 10 sn içinde ama durdurma araya girdi
+        self.assertEqual(len(self.events("latency_ms")), 2)
 
     def test_shutdown_closes_open_events(self):
         self.tcp_rtt = 900.0

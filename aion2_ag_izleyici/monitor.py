@@ -256,12 +256,19 @@ class Monitor:
         Kilit sırası (önce tur, sonra durum) turdakiyle aynıdır.
         """
         with self._tick_lock, self._state_lock:
+            if self._is_manual(target_id):  # açık olay "sürüyor" kalmasın; silmeden önce kapanır
+                self._safe_events(self._events.close_target, target_id,
+                                  int(self._clock() * 1000))
             deleted = self._db.delete_target(target_id)
             if deleted:
                 for key in [k for k, v in self._target_ids.items() if v == target_id]:
                     del self._target_ids[key]
                 self._active_state.pop(target_id, None)
             return deleted
+
+    def _is_manual(self, target_id: int) -> bool:
+        return any(t["id"] == target_id and t["source"] == "manual"
+                   for t in self._db.list_targets(include_disabled=True))
 
     def _resolve(self, host: str) -> Optional[str]:
         try:
@@ -515,6 +522,8 @@ class Monitor:
             thread = self._thread
             if thread is not None:
                 thread.join(timeout=_STOP_JOIN_S)
+        # Duraklama olayları açık bırakmaz; Başlat sonrası ihlal yeni olay açar.
+        self._safe_events(self._events.close_all, int(self._clock() * 1000))
 
     def is_running(self) -> bool:
         thread = self._thread

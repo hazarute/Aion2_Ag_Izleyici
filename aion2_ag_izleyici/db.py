@@ -128,13 +128,19 @@ class Database:
     def delete_target(self, target_id: int) -> bool:
         with self._lock, self.conn:
             row = self.conn.execute(
-                "SELECT source FROM targets WHERE id = ?", (target_id,)).fetchone()
+                "SELECT source, name, host, port FROM targets WHERE id = ?",
+                (target_id,)).fetchone()
             if not row or row[0] != "manual":
                 return False
+            _source, name, host, port = row
+            address = host if port is None else f"{host}:{port}"
+            note = f"Silinen hedef: {name} ({address})"
             self.conn.execute("DELETE FROM measurements WHERE target_id = ?", (target_id,))
-            # Olay geçmişi korunur; yalnızca silinen hedefe bağı koparılır.
-            self.conn.execute("UPDATE events SET target_id = NULL WHERE target_id = ?",
-                              (target_id,))
+            # Olay geçmişi korunur; hedefe bağ kopar ama adı ayrıntıda kalır.
+            self.conn.execute(
+                "UPDATE events SET target_id = NULL, "
+                "detail = CASE WHEN detail = '' THEN ? ELSE detail || ' | ' || ? END "
+                "WHERE target_id = ?", (note, note, target_id))
             self.conn.execute("DELETE FROM targets WHERE id = ?", (target_id,))
             return True
 

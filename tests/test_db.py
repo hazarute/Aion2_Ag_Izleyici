@@ -63,6 +63,34 @@ class DatabaseTest(unittest.TestCase):
             "SELECT target_id FROM measurements").fetchall()
         self.assertEqual([r[0] for r in remaining], [default_id])
 
+    def test_delete_target_keeps_name_in_event_detail(self):
+        tid = self.db.upsert_target("tcp", "192.0.2.10", 80, "Elle", "manual")
+        empty = self.db.open_event(tid, "latency_ms", "red", 1000, 250.0, 200.0, "")
+        filled = self.db.open_event(tid, "connection", "info", 2000, None, None, "önceki not")
+        icmp = self.db.upsert_target("icmp", "192.0.2.11", None, "Ping", "manual")
+        no_port = self.db.open_event(icmp, "latency_ms", "red", 3000, 250.0, 200.0, "")
+        other = self._target("default", "9.9.9.9")
+        untouched = self.db.open_event(other, "latency_ms", "red", 4000, 250.0, 200.0, "")
+        self.assertTrue(self.db.delete_target(tid))
+        self.assertTrue(self.db.delete_target(icmp))
+        by_id = {e["id"]: e for e in self.db.events_between(0, 10_000)}
+        self.assertEqual(by_id[empty]["detail"], "Silinen hedef: Elle (192.0.2.10:80)")
+        self.assertEqual(by_id[filled]["detail"],
+                         "önceki not | Silinen hedef: Elle (192.0.2.10:80)")
+        self.assertEqual(by_id[no_port]["detail"], "Silinen hedef: Ping (192.0.2.11)")
+        for event_id in (empty, filled, no_port):
+            self.assertIsNone(by_id[event_id]["target_id"])
+            self.assertIsNone(by_id[event_id]["target_name"])
+        self.assertEqual(by_id[untouched]["detail"], "")       # başka hedefin olayı değişmez
+        self.assertEqual(by_id[untouched]["target_id"], other)
+
+    def test_refused_delete_does_not_touch_event_detail(self):
+        default_id = self._target("default", "9.9.9.9")
+        eid = self.db.open_event(default_id, "latency_ms", "red", 1000, 250.0, 200.0, "")
+        self.assertFalse(self.db.delete_target(default_id))
+        e = self.db.events_between(0, 10_000)[0]
+        self.assertEqual((e["id"], e["target_id"], e["detail"]), (eid, default_id, ""))
+
     def test_insert_and_series_since(self):
         tid = self._target()
         self.db.insert_measurements(

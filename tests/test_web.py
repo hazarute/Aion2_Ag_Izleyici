@@ -832,6 +832,23 @@ class WebEventsTest(WebTestBase):
             "GET", "/api/export/events.csv?from=2026-11-19T10:00&to=2026-11-19T11:30")
         self.assertEqual(_parse_csv(data)[1][3], "'-cmd.example.com:80")
 
+    def test_deleted_target_event_is_closed_and_keeps_name_in_list_and_csv(self):
+        target_id = self.mon.add_manual_target("tcp", "192.0.2.10", 80, "Elle")
+        self.mon._events.observe(target_id, int(datetime.now().timestamp() * 1000),
+                                 {"latency_ms": 900.0}, self.mon.settings()["thresholds"])
+        status, _resp, _data = self.request("DELETE", f"/api/targets/{target_id}", None,
+                                            JSON_HEADERS)
+        self.assertEqual(status, 200)
+        status, body = self.get("/api/events")
+        [event] = body
+        self.assertIsNotNone(event["end_local"])
+        self.assertEqual((event["target_name"], event["host"], event["port"]), (None, None, None))
+        self.assertEqual(event["detail"], "Silinen hedef: Elle (192.0.2.10:80)")
+        _status, _resp, data = self.request("GET", "/api/export/events.csv")
+        row = _parse_csv(data)[1]
+        self.assertEqual((row[1] != "", row[2], row[3], row[7]),
+                         (True, "", "", "Silinen hedef: Elle (192.0.2.10:80)"))
+
     def test_events_api_has_host_and_port(self):
         now = datetime.now()
         game = [t for t in self.db.list_targets() if t["port"] is not None][0]
