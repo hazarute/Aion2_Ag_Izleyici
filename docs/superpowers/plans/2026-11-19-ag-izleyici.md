@@ -740,6 +740,57 @@ ve `tests/test_web.py` içinde: `GET/POST /api/autostart` (sahte autostart nesne
 
 ---
 
+### Task 13: Tanı kayıt sistemi (veritabanına uyarı durumu kaydı)
+
+> **Kullanıcı kararı (2026-11-19, bu oturumda):** "Lag yaşandığında sana haber vereceğim, 'şimdi takıldı' düğmesine gerek yok. WARP uyarısı bana (ekranda) verilmesine gerek yok; bunun yerine veritabanına bu gibi uyarı durumlarını kayıt altına alacağın bir log sistemi kurabilirsin." Yani: ekranda/arayüzde/CSV'de hiçbir şey değişmez; yalnızca veritabanında, Claude'un sonradan sorgulayabileceği bir **tanı günlüğü** tutulur.
+
+**Neden:** 2026-11-19'da WARP tünel oturumu bozulunca (WARP "bağlı/sağlıklı" derken) TCP bağlantıları 2-20 sn sürdü, router ve UDP DNS normal kaldı; WARP'ı yenilemek düzeltti ve belirti yaklaşık 30 dk sonra yeniden çıktı. Bu desenin ne zaman başlayıp bittiği, oyun şeritleriyle aynı zamana denk gelip gelmediği ve "takıldı" anılarıyla ilişkisi veritabanında hazır durmalı.
+
+**Tasarım kararları (controller, Ruling 19):**
+- **Ayrı tablo, `events` değil:** `events.metric` CHECK kısıtı yeni bir değeri kabul etmez ve tablo yeniden kurmak gerçek veriyi riske atar; ayrıca olay listesi/CSV/arayüz değişmemeli. Yeni tablo `diagnostics` (şema sürümü 1 → 2, yalnızca ekleme). Arayüz, `/api/*` ve CSV bu tabloyu GÖSTERMEZ.
+- **Göç (migration) güvenli ve yedekli olmalı:** `user_version == 1` ise, hiçbir şeyi değiştirmeden ÖNCE veritabanının tutarlı bir yedeği (`sqlite3.Connection.backup`, WAL ile uyumlu) `<db>.v1-yedek` adıyla aynı klasöre alınır (varsa üzerine yazılmaz, `.v1-yedek.2` …); sonra tek işlemde `diagnostics` tablosu + indeks + görünüm oluşturulur ve `user_version = 2` yapılır. Yeni (boş) veritabanı doğrudan 2 olarak açılır, yedek alınmaz. `user_version > 2` (daha yeni şema) → açmayı reddet, Türkçe hata. Göç başarısız olursa veritabanı sürüm 1'de kalır, uygulama çökmez ama hata günlüğe yazılır ve tanı günlüğü devre dışı kalır (ölçüm ve olaylar çalışmaya devam eder).
+- **Tanı kodları (ilk sürüm, üç adet, hepsi nötr adlı ve olgusal):**
+  1. `tcp_stall_udp_ok` — oyun dışı, özel ağ dışı **TCP** hedeflerinden (varsayılan Discord, elle eklenen TCP hedefleri) en az biri ardışık **3 turdur** "takılı" (`ok=False` ya da `rtt_ms >= 1000`) iken aynı son turda router yanıt veriyor (`ok=True`) ve en az bir **UDP DNS** referansı yanıt veriyor (`ok=True`). Açılır; kapanma: bu koşulu sağlayan hedef kalmaz (hiçbir TCP hedefi takılı değil) ya da router yanıtsız (o zaman `lan_down` konusu) hâlde ardışık **3 tur** geçince. Özet metni: "TCP bağlantıları takılıyor ama router ve UDP DNS normal (WARP durumu: <durum>)." Kanıt (JSON): takılı hedefler (ad, adres, son rtt/ok), router rtt, UDP DNS sonuçları, WARP durumu, en kötü rtt.
+  2. `dns_sinkhole` — adla eklenen bir hedefin (Discord dahil) sistem DNS'iyle çözülen adresi bilinen **engelleme sayfası adresleri** kümesinde (`SINKHOLE_IPS = {"195.175.254.2"}`; kaynak: 2026-11-19 agy raporu, Türk Telekom/BTK engelleme IP'si; modülde bu not yorum olarak yazılır) olduğu sürece açık; çözülen adres kümeden çıkınca ya da hedef çözülemeyince kapanır (tek turluk kesinti için 3 tur histerezis). Kanıt: ad, çözülen adres.
+  3. `lan_down` — router (ağ geçidi ICMP hedefi) ardışık **3 turdur** `ok=False`; geri gelince (3 tur ardışık `ok=True`) kapanır. Router hedefi yoksa hiç değerlendirilmez. Kanıt: son durum, WARP durumu.
+- **Saf ve dokunmasız:** tanı katmanı HİÇBİR ağ erişimi yapmaz, yeni komut çalıştırmaz, yeni hedef eklemez; yalnızca `Monitor.tick()` içinde zaten yapılmış aktif ölçüm sonuçlarını ve WARP/çözümleme bilgisini okur. Oyun bağlantıları ve boşta (idle) satırlar asla girdi olmaz. Bir tanı hatası turu ASLA bozmaz (`try/except` + günlük).
+- **Veri hijyeni:** tanı satırları olay saklama süresine (varsayılan 90 gün) tabidir (`purge_old`); uygulama kapanırken/açılırken açık tanılar kapatılır (`close_dangling_diagnostics`: bitiş = o ana kadarki son ölçüm zamanı, ölçüm yoksa başlangıç); aynı kod için aynı anda en çok bir açık satır; kanıt JSON boyutu sınırlı (en çok 4 KB, aşarsa kısaltılır).
+
+**Files:**
+- Create: `aion2_ag_izleyici/diagnosis.py`, `tests/test_diagnosis.py`
+- Modify: `aion2_ag_izleyici/db.py` (şema v2, göç, yedek, `open_diagnostic`, `update_diagnostic`, `close_diagnostic`, `close_dangling_diagnostics`, `diagnostics_between`, `purge_old` kapsamı), `aion2_ag_izleyici/monitor.py` (tick sonunda tanı beslemesi, açılış/kapanışta kapatma), `docs/veritabani.md` (tablo, sütunlar, tanı kodlarının tanımı ve eşikleri, üç örnek sorgu), `README.md` (*Kayıtlar nerede* bölümüne iki cümle: tanı günlüğü var, arayüzde görünmez, veritabanında `diagnostics` tablosunda), `tests/test_db.py`, `tests/test_monitor.py`
+- Test: `tests/test_diagnosis.py` (+ eklemeler)
+
+**Interfaces:**
+- `db.py`: `SCHEMA_VERSION = 2`; tablo `diagnostics (id INTEGER PRIMARY KEY, code TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER, start_local TEXT NOT NULL, end_local TEXT, warp TEXT NOT NULL, summary TEXT NOT NULL, evidence TEXT NOT NULL DEFAULT '{}', worst_value REAL)`; indeks `idx_diag_start (start_ms)`; görünüm `v_diagnostics` (kolonlar + `duration_s`); `Database.open_diagnostic(code, start_ms, warp, summary, evidence: dict, worst_value: float|None = None) -> int`; `update_diagnostic(diag_id, *, summary=None, evidence=None, worst_value=None)` (yalnızca verilenleri günceller; yalnızca değişince yazar); `close_diagnostic(diag_id, end_ms)`; `close_dangling_diagnostics() -> int`; `diagnostics_between(from_ms, to_ms) -> list[dict]` (olaylarla aynı kesişim kuralı, yeniden eskiye); `purge_old` dönüş değeri `(ölçüm, olay)` ÇİFTİ AYNI KALIR (tanı silmeleri olay sayısına eklenmez; ayrı sayaç `db.last_purge_diagnostics` özniteliği); `get_schema_version() -> int`.
+- `diagnosis.py`: `STALL_RTT_MS = 1000.0`, `OPEN_AFTER_TICKS = 3`, `CLOSE_AFTER_TICKS = 3`, `SINKHOLE_IPS`; `@dataclass(frozen=True) class ProbeView: target_id: int; name: str; host: str; ok: bool; rtt_ms: float | None`; `@dataclass(frozen=True) class TickView: ts_ms: int; warp: str; router: ProbeView | None; tcp: tuple[ProbeView, ...]; dns: tuple[ProbeView, ...]; resolved: dict[str, str | None]` (ad → çözülen adres); `class DiagnosisTracker: __init__(self, db: Database)`; `observe(self, tick: TickView) -> None`; `close_all(self, ts_ms: int) -> None`.
+- `monitor.py`: her `tick()` sonunda, yalnızca aktif (oyun dışı) satırlardan `TickView` kurar ve `DiagnosisTracker.observe` çağırır (hata yutulur+günlüğe); `__init__` `close_dangling_diagnostics()` çağırır; `shutdown()` `close_all` çağırır.
+
+- [ ] **Step 1: Başarısız testleri yaz** — `tests/test_diagnosis.py` (gerçek geçici `Database`, saf `TickView` girdileri):
+
+```python
+def test_tcp_stall_opens_after_three_ticks_and_closes_after_three_clear_ticks(self):
+def test_stall_requires_router_ok_and_udp_dns_ok(self):          # router yanıtsız veya tüm UDP DNS yanıtsız → tcp_stall_udp_ok AÇILMAZ
+def test_rtt_exactly_1000_counts_as_stalled_999_does_not(self):
+def test_private_and_game_targets_never_count(self):             # özel ağ TCP hedefi takılı olsa da sayılmaz (tcp listesine zaten girmez; ProbeView.host özel ise yok sayılır)
+def test_flapping_does_not_open(self):                           # takılı-takılı-OK-takılı-takılı-OK → açılmaz
+def test_dns_sinkhole_opens_and_closes_with_hysteresis(self):
+def test_lan_down_opens_after_three_failed_router_ticks(self):
+def test_one_open_row_per_code_and_worst_value_updates_only_when_worse(self):
+def test_evidence_json_is_bounded_and_valid(self):
+def test_close_all_and_close_dangling_use_last_measurement_time(self):
+def test_tracker_never_touches_network(self):                    # kaynak taraması: socket/subprocess/ssl/urllib içe aktarılmaz
+```
+
+ve `tests/test_db.py` içinde göç testleri: boş veritabanı doğrudan v2; v1 veritabanı (eski şemayı elle kuran fixture, içinde ölçüm+olay) açılınca yedek dosyası oluşur ve yedeğin içeriği eski veriyle aynı, tüm eski veri bozulmadan durur, `user_version == 2`, `diagnostics` var; ikinci açılışta yedek TEKRAR alınmaz; göç yarıda başarısız olursa (ör. sahte hata) v1 kalır ve ölçüm/olay API'leri çalışır; v3 veritabanı açılmaz; `purge_old` tanıları olay saklama süresine göre siler ve eski `(ölçüm, olay)` dönüşünü korur. `tests/test_monitor.py` içinde: tick sonunda tanı beslenir; tanı hatası tick'i bozmaz; oyun/idle satırları girdi olmaz; `/api/events` ve CSV tanı satırı DÖNMEZ (`tests/test_web.py` ekle).
+- [ ] **Step 2: Çalıştır, başarısız olduğunu gör**
+- [ ] **Step 3: `db.py` göçü + yöntemleri, `diagnosis.py`, `monitor.py` bağlantısı, `docs/veritabani.md`, README cümlelerini yaz.**
+- [ ] **Step 4: Çalıştır** — `python3 -W error -m unittest discover -s tests` hepsi OK
+- [ ] **Step 5: Commit** — `git commit -m "feat: tanı günlüğü (diagnostics tablosu, göç ve yedek, üç tanı kodu)"`
+- [ ] **Step 6 (controller, gerçek makine):** gerçek veritabanı yedeklenerek göç eder (uygulama kapalıyken: `~/.local/share/aion2-ag-izleyici/izleyici.db.v1-yedek` oluştu mu, eski ölçümler duruyor mu, `sqlite3 -readonly` ile `PRAGMA user_version` = 2), uygulama yeniden açılır, ölçüm devam eder.
+
+---
+
 ## Self-Review sonuçları
 
 1. **Spec kapsaması:** Ayrı şeritler ve canlı grafik → Görev 10; gerçek bağlantı süresi, titreme, kayıp → Görev 5, 6, 8; ping isteğe bağlı ikinci çizgi → router ve elle eklenen `Ping` türü olarak (Görev 5, 8, 10); eşikler (gecikme/kayıp/titreme, sarı/kırmızı, hazır + özel değer) → Görev 6, 10; olay kuralı (birleşen olay, en kötü değer, yalnızca kırmızı) → Görev 7; SQLite + belgelenmiş şema + yerel saat → Görev 2; saklama ve otomatik temizlik → Görev 2, 8; CSV dışa aktarma ve tarih aralığı filtresi → Görev 9, 10; WARP durumu salt-okuma → Görev 3, 8, 10; oyun adreslerinin otomatik bulunması, pasif okuma, 13328'e deneme yok → Görev 3, 8; oyun dışı hedefler (router, UDP DNS 1.1.1.1/8.8.8.8, Discord, elle) → Görev 5, 8; varsayılan rota, arayüze bağlama yok → Global Constraints + Görev 5 testi; 1-60 sn aralık, internet hedeflerinde 2 sn alt sınır → Görev 6, 8; UDP keşfi ve kullanıcıya sorma → Görev 4; açma/kapama, masaüstü kısayolu → Görev 11; isteğe bağlı kalıcı servis → Görev 12; çevrimdışı grafik → Görev 10; Türkçe arayüz → Görev 6, 10, 11; hafiflik → Global Constraints + Görev 11 Adım 7. Hedef olmayanlar (Docker, traceroute, hız testi, bildirim, bulut) hiçbir görevde yok; Görev 11'deki `notify-send` yalnızca açılış hatasını bildirir, eşik bildirimi değildir.
