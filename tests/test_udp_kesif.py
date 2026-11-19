@@ -10,7 +10,9 @@ from tools.udp_kesif import (
     parse_addr_brief,
     parse_route_dev,
     parse_udp_sockets,
+    tcp_segment_delta,
 )
+from aion2_ag_izleyici.ss_parser import TcpSocketInfo
 
 UDP_TEXT = (
     'UNCONN 0      0      0.0.0.0:34505       0.0.0.0:*   users:(("GameThread",pid=84298,fd=881))\n'
@@ -79,6 +81,52 @@ class RouteAndAddressTest(unittest.TestCase):
             parse_addr_brief(text), ["172.16.0.2", "2606:4700:110:8a1::1", "fe80::1"]
         )
         self.assertEqual(parse_addr_brief(""), [])
+
+
+def _tcp(local_ip, local_port, peer_ip, peer_port, segs_out, segs_in):
+    return TcpSocketInfo(
+        state="ESTAB", local_ip=local_ip, local_port=local_port, peer_ip=peer_ip,
+        peer_port=peer_port, processes=(), rtt_ms=None, rttvar_ms=None, retrans_total=0,
+        data_segs_out=0, segs_out=segs_out, segs_in=segs_in, lastrcv_ms=None,
+    )
+
+
+class TcpSegmentDeltaTest(unittest.TestCase):
+    ADDRS = ["172.16.0.2"]
+
+    def test_closed_long_lived_socket_does_not_inflate_estimate(self):
+        start = [
+            _tcp("172.16.0.2", 1000, "1.1.1.1", 443, 10, 10),
+            _tcp("172.16.0.2", 1001, "2.2.2.2", 443, 200000, 300000),
+        ]
+        end = [_tcp("172.16.0.2", 1000, "1.1.1.1", 443, 610, 610)]
+        delta = tcp_segment_delta(start, end, self.ADDRS)
+        self.assertEqual(delta, (600, 600))
+        self.assertEqual(
+            estimate_udp_packets((1200, 1200), delta, 60.0),
+            {"tx_per_s": 10.0, "rx_per_s": 10.0},
+        )
+
+    def test_socket_only_at_end_counts_fully(self):
+        end = [_tcp("172.16.0.2", 1000, "1.1.1.1", 443, 50, 70)]
+        self.assertEqual(tcp_segment_delta([], end, self.ADDRS), (50, 70))
+
+    def test_socket_only_at_start_counts_nothing(self):
+        start = [_tcp("172.16.0.2", 1000, "1.1.1.1", 443, 50, 70)]
+        self.assertEqual(tcp_segment_delta(start, [], self.ADDRS), (0, 0))
+
+    def test_socket_on_other_local_address_is_ignored(self):
+        start = [_tcp("192.168.1.5", 1000, "1.1.1.1", 443, 10, 10)]
+        end = [
+            _tcp("192.168.1.5", 1000, "1.1.1.1", 443, 900, 900),
+            _tcp("10.0.0.9", 2000, "1.1.1.1", 443, 5, 5),
+        ]
+        self.assertEqual(tcp_segment_delta(start, end, self.ADDRS), (0, 0))
+
+    def test_reset_counter_never_gives_negative(self):
+        start = [_tcp("172.16.0.2", 1000, "1.1.1.1", 443, 500, 500)]
+        end = [_tcp("172.16.0.2", 1000, "1.1.1.1", 443, 20, 20)]
+        self.assertEqual(tcp_segment_delta(start, end, self.ADDRS), (0, 0))
 
 
 class SafetyTest(unittest.TestCase):
@@ -156,6 +204,8 @@ class ReportTest(unittest.TestCase):
         self.assertIn("giden 1.0 paket/sn, gelen 2.5 paket/sn", text)
         self.assertIn("CloudflareWARP", text)
         self.assertIn("yok", text)
+        self.assertNotIn("kapanan TCP bağlantıları da tahmini büyütür", text)
+        self.assertIn("açılan veya kapanan", text)
 
 
 if __name__ == "__main__":

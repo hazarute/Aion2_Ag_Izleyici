@@ -13,14 +13,14 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from aion2_ag_izleyici.ss_parser import find_game_sockets, parse_ss_tinp  # noqa: E402
+from aion2_ag_izleyici.ss_parser import TcpSocketInfo, find_game_sockets, parse_ss_tinp  # noqa: E402
 from aion2_ag_izleyici.system_readers import read_ss  # noqa: E402
 
 GAME_PROCESS_NAMES = {"GameThread"}
@@ -153,15 +153,36 @@ def read_iface_packets(iface: str) -> tuple[int, int] | None:
     return tx, rx
 
 
-def tcp_segment_totals(ss_text: str, addresses: Collection[str]) -> tuple[int, int]:
-    """Yerel adresi verilen adreslerden biri olan TCP soketlerinin (segs_out, segs_in) toplamı."""
+def tcp_segment_delta(
+    start_sockets: Iterable[TcpSocketInfo],
+    end_sockets: Iterable[TcpSocketInfo],
+    addresses: Collection[str],
+) -> tuple[int, int]:
+    """Süre içinde yerel adresi `addresses` içinde olan TCP soketlerinin (giden, gelen) segment farkı.
+
+    Fark soket başına hesaplanır (anahtar: yerel/karşı adres ve port):
+    iki görüntüde de olan soket için son - ilk (negatifse 0), yalnızca sonda olan soket için
+    son değer, yalnızca başta olan (süre içinde kapanan) soket için hiçbir şey.
+    """
     wanted = {ipaddress.ip_address(a) for a in addresses if _valid_address(a)}
+
+    def snapshot(sockets: Iterable[TcpSocketInfo]) -> dict[tuple, TcpSocketInfo]:
+        result = {}
+        for sock in sockets:
+            if not _valid_address(sock.local_ip):
+                continue
+            if ipaddress.ip_address(sock.local_ip) not in wanted:
+                continue
+            result[(sock.local_ip, sock.local_port, sock.peer_ip, sock.peer_port)] = sock
+        return result
+
+    before = snapshot(start_sockets)
     out_total = in_total = 0
-    for sock in parse_ss_tinp(ss_text):
-        if not _valid_address(sock.local_ip) or ipaddress.ip_address(sock.local_ip) not in wanted:
-            continue
-        out_total += sock.segs_out
-        in_total += sock.segs_in
+    for key, sock in snapshot(end_sockets).items():
+        old = before.get(key)
+        old_out, old_in = (old.segs_out, old.segs_in) if old else (0, 0)
+        out_total += max(0, sock.segs_out - old_out)
+        in_total += max(0, sock.segs_in - old_in)
     return out_total, in_total
 
 
@@ -212,10 +233,10 @@ def discover(seconds: float, sleep=time.sleep, clock=time.monotonic) -> dict | N
 
     iface_info = estimate = None
     if iface and start_counters and end_counters and addresses and end_tcp_text:
-        start_seg = tcp_segment_totals(start_tcp_text, addresses)
-        end_seg = tcp_segment_totals(end_tcp_text, addresses)
         iface_delta = (end_counters[0] - start_counters[0], end_counters[1] - start_counters[1])
-        seg_delta = (end_seg[0] - start_seg[0], end_seg[1] - start_seg[1])
+        seg_delta = tcp_segment_delta(
+            parse_ss_tinp(start_tcp_text), parse_ss_tinp(end_tcp_text), addresses
+        )
         estimate = estimate_udp_packets(iface_delta, seg_delta, elapsed)
         iface_info = {"name": iface, "iface_delta": iface_delta, "tcp_delta": seg_delta}
     return {
@@ -277,7 +298,8 @@ def format_report(data: dict | None) -> str:
     lines.append(
         "Tahminin sınırı: arayüzdeki bütün paketlerden TCP segmentleri çıkarıldığı için sonuca "
         "WARP'ın kendi denetim trafiği ve aynı arayüzü kullanan diğer programlar da karışabilir; "
-        "ölçüm sırasında kapanan TCP bağlantıları da tahmini büyütür. Kesin bir UDP ölçümü değildir."
+        "ölçüm sırasında açılan veya kapanan bağlantılar da tahmini biraz şaşırtabilir. "
+        "Kesin bir UDP ölçümü değildir."
     )
     return "\n".join(lines)
 
