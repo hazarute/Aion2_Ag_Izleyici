@@ -101,6 +101,30 @@ class DatabaseTest(unittest.TestCase):
         self.assertIsNotNone(e["start_local"])
         self.assertEqual(e["target_name"], "A")
 
+    def test_reopen_event_clears_end_and_touches_nothing_else(self):
+        tid = self._target()
+        eid = self.db.open_event(tid, "latency_ms", "red", 1000, 250.0, 200.0, "ayrıntı")
+        self.db.close_event(eid, 5000)
+        before = self.db.events_between(0, 10_000)[0]
+        self.assertEqual(before["end_ms"], 5000)
+        self.assertTrue(self.db.reopen_event(eid))
+        after = self.db.events_between(0, 10_000)[0]
+        self.assertIsNone(after["end_ms"])
+        self.assertIsNone(after["end_local"])
+        for key in ("id", "target_id", "metric", "level", "start_ms", "start_local",
+                    "worst_value", "threshold", "detail"):
+            self.assertEqual(after[key], before[key], key)
+        self.db.close_event(eid, 7000)
+        self.assertEqual(self.db.events_between(0, 10_000)[0]["end_ms"], 7000)
+
+    def test_reopen_event_is_noop_when_open_or_missing(self):
+        tid = self._target()
+        eid = self.db.open_event(tid, "latency_ms", "red", 1000, 250.0, 200.0, "")
+        self.assertTrue(self.db.reopen_event(eid))          # zaten açık
+        self.assertIsNone(self.db.events_between(0, 10_000)[0]["end_ms"])
+        self.assertFalse(self.db.reopen_event(424242))      # yok
+        self.assertEqual(len(self.db.events_between(0, 10_000)), 1)
+
     def test_events_between_overlap(self):
         tid = self._target()
         eid = self.db.open_event(tid, "latency_ms", "red", 1000, 250.0, 200.0, "")

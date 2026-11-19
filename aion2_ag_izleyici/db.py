@@ -221,6 +221,17 @@ class Database:
                 (end_ms, _local_iso(end_ms), event_id),
             )
 
+    def reopen_event(self, event_id: int) -> bool:
+        """Kapanmış olayı yeniden açar (bitiş boşaltılır); başka alana dokunmaz.
+
+        Olay yoksa False döner; zaten açıksa değişiklik olmaz.
+        """
+        with self._lock, self.conn:
+            return self.conn.execute(
+                "UPDATE events SET end_ms = NULL, end_local = NULL WHERE id = ?",
+                (event_id,),
+            ).rowcount > 0
+
     def close_dangling_events(self) -> int:
         with self._lock, self.conn:
             open_events = self.conn.execute(
