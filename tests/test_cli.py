@@ -1082,12 +1082,20 @@ class ReadmeTest(unittest.TestCase):
         self.assertIn("run --no-browser", unit)          # "tarayıcı kendiliğinden açılmaz"
         self.assertIn("Restart=on-failure", unit)        # hatayla durursa yeniden açılır
         self.assertIn("RestartSec=10", unit)             # 10 saniye sonra
+        self.assertIn("StartLimitIntervalSec=300", unit)  # 5 dakikada
+        self.assertIn("StartLimitBurst=5", unit)          # en çok 5 deneme
         self.assertNotIn("--now", Path(autostart.__file__).read_text(encoding="utf-8"))
         for phrase in (
                 "systemd (Linux'un arka plan programlarını başlatıp yöneten bölümü)",
                 "yönetici şifresi istemez",
                 "çalışan uygulamayı durdurmaz",
                 "10 saniye sonra",
+                "en çok 5 dakikada 5 kez",
+                "bir sonraki girişte sistem yeniden dener",
+                "Sistemin giriş sırasında kendisinin başlattığı kopya",
+                "Masaüstü simgesiyle açtığın kopya",
+                "`default.target.wants`",
+                "`~/.local/state/aion2-ag-izleyici/izleyici.log`",
                 "Bu bilgisayarda otomatik başlatma kullanılamıyor (systemd bulunamadı).",
         ):
             self.assertIn(phrase, section)
@@ -1095,6 +1103,11 @@ class ReadmeTest(unittest.TestCase):
     def test_removal_section_warns_about_autostart(self):
         removal = self.text[self.text.index("## Kaldırma"):]
         self.assertIn("scripts/disable-autostart.sh", removal)
+        self.assertIn("en çok 5 kez", removal)
+        self.assertNotIn("her girişte başlatmaya çalışır", self.text)
+
+    def test_autostart_section_does_not_claim_a_single_file(self):
+        self.assertNotIn("tek bir dosya", self.autostart_section())
 
 
 if __name__ == "__main__":

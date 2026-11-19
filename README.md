@@ -62,9 +62,10 @@ Durumu terminalden görmek için: `bin/ag-izleyici autostart status`
 Bilmen gerekenler:
 
 - **Kapatmak çalışan uygulamayı durdurmaz.** Yalnızca bir sonraki girişte kendiliğinden başlamasını engeller. Açmak da uygulamayı o an başlatmaz; ilk başlangıç bir sonraki girişte olur.
-- **Uygulamayı kapat** düğmesi veya **Ağ İzleyiciyi Kapat** simgesi ile kapattığında sistem uygulamayı yeniden başlatmaz. Uygulama beklenmedik bir hatayla durursa 10 saniye sonra kendiliğinden yeniden açılır.
+- **Uygulamayı kapat** düğmesi veya **Ağ İzleyiciyi Kapat** simgesi ile kapattığında sistem uygulamayı yeniden başlatmaz. Sistemin giriş sırasında kendisinin başlattığı kopya beklenmedik bir hatayla durursa 10 saniye sonra yeniden açılır; ama en çok 5 dakikada 5 kez dener. Bu denemelerde de başlamazsa (örneğin 8765 portu başka bir program tarafından kullanılıyorsa ya da proje klasörünü taşıdıysan veya sildiysen) sistem vazgeçer ve uygulama kapalı kalır; bir sonraki girişte sistem yeniden dener. Bu arada uygulamayı masaüstündeki **Ağ İzleyici** simgesiyle elle açabilirsin. Masaüstü simgesiyle açtığın kopya hatayla durursa yeniden açılmaz.
+- Başlatma hatalarının nedeni `~/.local/state/aion2-ag-izleyici/izleyici.log` dosyasında yazar (port doluysa orada görürsün). Proje klasörü taşınmış ya da silinmişse uygulama hiç çalışamadığı için bu dosyaya bir şey yazılmaz.
 - Açmak yönetici şifresi istemez. Özellik systemd (Linux'un arka plan programlarını başlatıp yöneten bölümü) üzerinden, yalnızca senin kullanıcı hesabına ait kısmıyla çalışır ve başka kullanıcıları etkilemez.
-- Uygulama bunun için tek bir dosya yazar: `~/.config/systemd/user/aion2-ag-izleyici.service` (servis dosyası; hangi programın giriş sırasında başlayacağını söyler). Kapatınca bu dosya silinir. Dosya, bu proje klasörünün yolunu içerir: klasörü başka bir yere taşırsan özelliği bir kez kapatıp yeniden aç.
+- Uygulama bunun için servis dosyasını yazar: `~/.config/systemd/user/aion2-ag-izleyici.service` (hangi programın giriş sırasında başlayacağını söyler). Açınca aynı `~/.config/systemd/user/` alanında, `default.target.wants` klasöründe küçük bir bağlantı kaydı da oluşur; kapatınca ikisi de silinir. Servis dosyası bu proje klasörünün yolunu içerir: klasörü başka bir yere taşırsan özelliği bir kez kapatıp yeniden aç. Klasör yolunda çift tırnak (`"`) veya ters bölü (`\`) karakteri varsa özellik açılamaz; klasörün adını değiştirmen gerekir.
 - Bilgisayarında systemd yoksa kutu devre dışı kalır ve "Bu bilgisayarda otomatik başlatma kullanılamıyor (systemd bulunamadı)." yazar.
 
 ## Ölçmeyi duraklatma
@@ -115,7 +116,7 @@ Kendisinin aktif olarak ölçtüğü yalnızca şu hedefler vardır: ev router'�
 
 ## Kaldırma
 
-Açılışta otomatik başlatmayı açtıysan önce onu kapat (**Ayarlar** → **Açılış** kutusunun işaretini kaldır ya da `bash scripts/disable-autostart.sh` çalıştır); yoksa sistem, silinmiş bir programı her girişte başlatmaya çalışır. Sonra açıksa **Ağ İzleyiciyi Kapat** simgesiyle kapat ve bu klasörde şunu çalıştır:
+Açılışta otomatik başlatmayı açtıysan önce onu kapat (**Ayarlar** → **Açılış** kutusunun işaretini kaldır ya da `bash scripts/disable-autostart.sh` çalıştır); yoksa sistem her girişte silinmiş programı başlatmayı dener (en çok 5 kez deneyip vazgeçer) ve boşuna hata kaydı bırakır. Sonra açıksa **Ağ İzleyiciyi Kapat** simgesiyle kapat ve bu klasörde şunu çalıştır:
 
 ```
 bash scripts/uninstall.sh

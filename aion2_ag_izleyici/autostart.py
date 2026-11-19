@@ -38,7 +38,8 @@ _WRITE_FAILED = "Servis dosyası yazılamadı."
 _REMOVE_FAILED = "Servis dosyası silinemedi."
 _LAUNCHER_MISSING = ("Başlatıcı bulunamadı ya da çalıştırılabilir değil. "
                      "Önce 'bash scripts/install.sh' komutunu çalıştır.")
-_BAD_PATH = "Proje klasörünün yolunda denetim karakteri (satır sonu gibi) olamaz."
+_BAD_PATH = ("Proje klasörünün yolunda çift tırnak, ters bölü veya denetim karakteri "
+             "(satır sonu gibi) olamaz. Klasörün adını değiştir.")
 
 
 class AutostartError(Exception):
@@ -69,19 +70,12 @@ def _unit_path() -> Path:
 
 
 def _quote_exec_path(path: str) -> str:
-    """systemd çift tırnak kuralları: `\\` ve `"` kaçırılır; `%` ve `$` systemd'de özel
-    olduğu için ikiye katlanır."""
-    if any(ord(char) < 32 or ord(char) == 127 for char in path):
+    """systemd için çift tırnaklı yürütülebilir yol. `%` systemd'de özel olduğu için ikiye
+    katlanır; `$` olduğu gibi kalır. systemd, yürütülebilir yolundaki `"` ve `\\` karakterlerini
+    kabul etmez (birimin tamamını reddeder); denetim karakterleri de olamaz."""
+    if any(ord(char) < 32 or ord(char) == 127 or char in ('"', "\\") for char in path):
         raise AutostartError(_BAD_PATH)
-    out = []
-    for char in path:
-        if char in ('\\', '"'):
-            out.append("\\" + char)
-        elif char in ("%", "$"):
-            out.append(char * 2)
-        else:
-            out.append(char)
-    return '"' + "".join(out) + '"'
+    return '"' + path.replace("%", "%%") + '"'
 
 
 def render_unit(project_root: Path) -> str:
@@ -89,6 +83,8 @@ def render_unit(project_root: Path) -> str:
     return (
         "[Unit]\n"
         "Description=Aion 2 Ağ İzleyici\n"
+        "StartLimitIntervalSec=300\n"   # en çok 5 deneme / 5 dakika: sonsuz yeniden deneme olmaz
+        "StartLimitBurst=5\n"
         "\n"
         "[Service]\n"
         f"ExecStart={launcher} run --no-browser\n"

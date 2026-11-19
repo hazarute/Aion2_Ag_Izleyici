@@ -8,6 +8,7 @@ geçici `XDG_CONFIG_HOME` ile (sahte `runner` kipi) ya da geçici `AG_IZLEYICI_S
 import logging
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -81,6 +82,8 @@ class RenderUnitTest(unittest.TestCase):
         self.assertIn("[Service]", lines)
         self.assertIn("[Install]", lines)
         self.assertIn("Description=Aion 2 Ağ İzleyici", lines)
+        self.assertIn("StartLimitIntervalSec=300", lines)
+        self.assertIn("StartLimitBurst=5", lines)
         self.assertIn('ExecStart="/tmp/proje Masaüstü/Aion 2/bin/ag-izleyici" run --no-browser',
                       lines)
         self.assertIn("Restart=on-failure", lines)
@@ -100,11 +103,66 @@ class RenderUnitTest(unittest.TestCase):
         self.assertLess(text.index("WantedBy="), len(text))
         self.assertGreater(text.index("WantedBy="), text.index("[Install]"))
 
-    def test_render_unit_escapes_systemd_special_characters(self):
-        root = Path('/a b/Masaüstü 100%/q"x\\y$z')
-        text = autostart.render_unit(root)
-        self.assertIn('ExecStart="/a b/Masaüstü 100%%/q\\"x\\\\y$$z/bin/ag-izleyici" '
-                      'run --no-browser', text.splitlines())
+    def test_start_limit_lines_are_in_unit_section_only(self):
+        sections = {}
+        current = None
+        for line in autostart.render_unit(Path("/x")).splitlines():
+            if line.startswith("["):
+                current = line
+                sections[current] = []
+            elif current and line:
+                sections[current].append(line)
+        for line in ("StartLimitIntervalSec=300", "StartLimitBurst=5"):
+            self.assertIn(line, sections["[Unit]"])
+            self.assertNotIn(line, sections["[Service]"])
+            self.assertNotIn(line, sections["[Install]"])
+        self.assertIn("Description=Aion 2 Ağ İzleyici", sections["[Unit]"])
+        self.assertLess(sections["[Unit]"].index("Description=Aion 2 Ağ İzleyici"),
+                        sections["[Unit]"].index("StartLimitIntervalSec=300"))
+        self.assertNotIn("RestartPreventExitStatus", "".join(sections["[Service]"]))
+
+    def test_render_unit_path_escaping_cases(self):
+        cases = {
+            "/a b/Masaüstü": 'ExecStart="/a b/Masaüstü/bin/ag-izleyici" run --no-browser',
+            "/p/100%": 'ExecStart="/p/100%%/bin/ag-izleyici" run --no-browser',
+            "/p/a$b": 'ExecStart="/p/a$b/bin/ag-izleyici" run --no-browser',
+            "/p $%ü": 'ExecStart="/p $%%ü/bin/ag-izleyici" run --no-browser',
+        }
+        for root, expected in cases.items():
+            with self.subTest(root=root):
+                self.assertIn(expected, autostart.render_unit(Path(root)).splitlines())
+
+    def test_render_unit_rejects_double_quote_and_backslash(self):
+        # systemd bu karakterleri yürütülebilir yolunda kabul etmez ("special characters")
+        for bad in ('/a"b', "/a\\b", '/a b/q"x', "/p/\\"):
+            with self.subTest(bad=bad), self.assertRaises(AutostartError) as caught:
+                autostart.render_unit(Path(bad))
+            self.assertIn("klasör", str(caught.exception))
+
+    @unittest.skipUnless(shutil.which("systemd-analyze"), "systemd-analyze kurulu değil")
+    def test_systemd_analyze_accepts_the_rendered_unit_for_safe_paths(self):
+        # `verify` yalnızca dosyayı okur; sistemde hiçbir durum değişmez.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        runtime = Path(tmp.name) / "calisma"   # gerçek çalışma klasörüne dokunulmaz
+        runtime.mkdir(mode=0o700)
+        env = {"PATH": os.environ["PATH"], "HOME": tmp.name, "LC_ALL": "C.UTF-8",
+               "XDG_RUNTIME_DIR": str(runtime)}
+        for index, name in enumerate(("proje Masaüstü", "yüzde%", "dolar$", "a b%c$ü")):
+            with self.subTest(name=name):
+                project = Path(tmp.name) / name
+                (project / "bin").mkdir(parents=True)
+                launcher = project / "bin" / "ag-izleyici"
+                launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                launcher.chmod(0o755)
+                unit = Path(tmp.name) / f"birim{index}" / UNIT_NAME
+                unit.parent.mkdir()
+                unit.write_text(autostart.render_unit(project), encoding="utf-8")
+                result = subprocess.run(["systemd-analyze", "--user", "verify", str(unit)],
+                                        env=env, capture_output=True, text=True, timeout=60,
+                                        stdin=subprocess.DEVNULL)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn("special characters", result.stdout + result.stderr)
 
     def test_render_unit_rejects_control_characters(self):
         for bad in ("/a\nb", "/a\rb", "/a\tb", "/a\x00b"):
@@ -214,6 +272,23 @@ class EnableDisableTest(AutostartTestBase):
             with self.assertRaises(AutostartError) as caught:
                 autostart.disable(FakeRunner())
         self.assertNotIn("gizli", str(caught.exception))
+
+    def test_enable_with_unsupported_project_path_writes_nothing(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        runner = FakeRunner()
+        for name in ('ters"tirnak', "ters\\bol"):
+            with self.subTest(name=name):
+                project = Path(tmp.name) / name
+                (project / "bin").mkdir(parents=True)
+                launcher = project / "bin" / "ag-izleyici"
+                launcher.write_text("#!/bin/sh\n", encoding="utf-8")
+                launcher.chmod(0o755)
+                with mock.patch.object(autostart, "PROJECT_ROOT", project):
+                    with self.assertRaises(AutostartError):
+                        autostart.enable(runner)
+                self.assertEqual(self.listing(), [])
+        self.assertEqual(runner.calls, [])
 
     def test_enable_refuses_when_launcher_is_missing(self):
         empty = self.tmp / "bos-proje"
