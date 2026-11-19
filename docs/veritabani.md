@@ -76,7 +76,7 @@ Uygulama dosyanın yanında `izleyici.db-wal` ve `izleyici.db-shm` dosyalarını
 
 **`tier` değerleri:** `ok` (sorun yok), `yellow` (dikkat eşiği aşıldı), `red` (kötü eşiği aşıldı), `unknown` (kademe belirlenemedi), `idle` (boşta, değerlendirilmedi). Eşikler kullanıcı ayarlarındadır (`settings` tablosu), bu yüzden eşikler sonradan değişirse eski satırların `tier` değeri o günkü eşiğe göredir.
 
-**`idle`:** Oyun bağlantısında trafik durduğunda ya da çok seyrekleştiğinde çekirdeğin RTT değerleri eski kalır ve gerçeği yansıtmaz. Bir turda en az 3 veri parçası gönderilmeyen oyun satırı `idle=1`, `tier='idle'` olarak yazılır (bağlantının ilk görüldüğü turda fark hesaplanamaz; o zaman son paket 10 saniyeden önce alınmışsa boşta sayılır). Boşta satırlar olay üretmez; ortalama alırken `idle = 0` ile filtrelemek doğru sonuç verir.
+**`idle`:** Oyun bağlantısında trafik durduğunda ya da çok seyrekleştiğinde çekirdeğin RTT değerleri eski kalır ve gerçeği yansıtmaz. Ana bağlantı dışındaki oyun satırı, bir turda en az 3 veri parçası gönderilmediyse `idle=1`, `tier='idle'` olarak yazılır; ana bağlantıda ise yalnızca hiç veri gönderilmediyse ve son paket 10 saniyeden önce alınmışsa boşta sayılır (ana bağlantıdaki gerçek donma, az veri ve uzayan sessizlik biçiminde görünür ve değerlendirilmeye devam eder). (Bağlantının ilk görüldüğü turda fark hesaplanamaz; o zaman son paket 10 saniyeden önce alınmışsa boşta sayılır). Boşta satırlar olay üretmez; ortalama alırken `idle = 0` ile filtrelemek doğru sonuç verir.
 
 **Kayıp kademesi:** Bir hedefin `loss_pct` değeri her satıra yazılır, ama kademe ve olaylar için ancak kayıp penceresinde en az 5 örnek birikince dikkate alınır (ölçümün ilk turlarında tek başarısız örnek %100 okunurdu). O zamana kadar kademe yalnızca gecikme ve titremeye bakar.
 
@@ -113,7 +113,7 @@ Görünümler tabloları birleştirir ve okunur sütunlar ekler. Ham tablolar ye
 
 ## Saklama
 
-Ölçümler varsayılan olarak 7 gün, olaylar 90 gün tutulur (ayar panelinden değişir). Eski kayıtları uygulama siler, ama bunu yalnızca ölçüm çalışırken yapar: ölçümün her başlangıcındaki ilk turda ve sonra saatte bir. Bu yüzden çalışan bir uygulamada bu sürelerden yaklaşık bir saate kadar eski kayıt görülebilir; uygulama kapalıyken temizlik yapılmaz, uzun süre kapalı kalmış bir veritabanında sürelerden çok daha eski kayıtlar bulunabilir ve bunlar bir sonraki ölçüm başlangıcında silinir. Olaylardan yalnızca bitmiş olanlar silinir.
+Ölçümler varsayılan olarak 7 gün, olaylar 90 gün tutulur (ayar panelinden değişir). Eski kayıtları uygulama siler, ama bunu yalnızca ölçüm çalışırken yapar: uygulama açıldıktan sonraki ilk turda ve sonra saatte bir (Durdur ile Başlat arasında temizlik yeniden tetiklenmez; saatlik sayaç uygulama açıkken sürer). Bu yüzden çalışan bir uygulamada bu sürelerden yaklaşık bir saate kadar eski kayıt görülebilir; uygulama kapalıyken temizlik yapılmaz, uzun süre kapalı kalmış bir veritabanında sürelerden çok daha eski kayıtlar bulunabilir ve bunlar uygulama bir sonraki açıldığında ilk turda silinir. Olaylardan yalnızca bitmiş olanlar silinir.
 
 ## Şemanın kendisi
 

@@ -1139,6 +1139,15 @@ class DatabaseDocTest(unittest.TestCase):
         self.assertIn("saatte bir", self.text)
         self.assertIn("uygulama kapalıyken temizlik yapılmaz", self.text)
 
+    def test_purge_sentence_matches_the_code(self):
+        # _last_purge_s start()'ta sıfırlanmaz: Durdur->Başlat temizliği yeniden tetiklemez.
+        self.assertNotIn("ölçümün her başlangıcındaki", self.text)
+        self.assertIn("uygulama açıldıktan sonraki ilk turda", self.text)
+        self.assertIn("Durdur ile Başlat arasında", self.text)
+
+    def test_idle_sentence_distinguishes_main_connection(self):
+        self.assertIn("ana bağlantıda ise", self.text)
+
     def test_rate_limit_sentence_matches_the_code(self):
         from aion2_ag_izleyici import monitor
         self.assertEqual(monitor.ACTIVE_MIN_INTERVAL_S, 2.0)
