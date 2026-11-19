@@ -27,7 +27,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
+from aion2_ag_izleyici import autostart as real_autostart
 from aion2_ag_izleyici import web
+from aion2_ag_izleyici.autostart import AutostartError
 from aion2_ag_izleyici.db import Database
 from aion2_ag_izleyici.monitor import Monitor, Readers
 from aion2_ag_izleyici.probes import ProbeResult, Resolver
@@ -50,6 +52,34 @@ def fake_readers(ss_text: str = FIXTURE) -> Readers:
                    resolver=Resolver(resolve_fn=resolve_fn))
 
 
+class FakeAutostart:
+    """Gerçek `systemctl`in yerine geçer: çağrıları kaydeder, istenirse hata fırlatır."""
+
+    def __init__(self):
+        self.calls = []
+        self.state = {"enabled": False, "available": True, "message": None}
+        self.error = None
+
+    def _call(self, name):
+        self.calls.append(name)
+        if self.error is not None:
+            raise self.error
+        return dict(self.state)
+
+    def status(self):
+        return self._call("status")
+
+    def enable(self):
+        self._call("enable")
+        self.state = {"enabled": True, "available": True, "message": None}
+        return dict(self.state)
+
+    def disable(self):
+        self._call("disable")
+        self.state = {"enabled": False, "available": True, "message": None}
+        return dict(self.state)
+
+
 class WebTestBase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -59,8 +89,10 @@ class WebTestBase(unittest.TestCase):
         self.mon = Monitor(self.db, fake_readers())
         self.mon.ensure_default_targets()
         self.shutdown_called = threading.Event()
+        self.autostart = FakeAutostart()   # gerçek systemctl hiçbir testte çalışmaz
         self.server = web.make_server(self.mon, self.db, 0,
-                                      on_shutdown=self.shutdown_called.set)
+                                      on_shutdown=self.shutdown_called.set,
+                                      autostart=self.autostart)
         self.port = self.server.server_address[1]
         self.thread = threading.Thread(target=self.server.serve_forever,
                                        kwargs={"poll_interval": 0.05}, daemon=True)
@@ -584,6 +616,128 @@ def _parse_csv(data: bytes) -> list[list[str]]:
     text = data.decode("utf-8")
     assert text.startswith("\ufeff"), "UTF-8 BOM yok"
     return list(csv.reader(io.StringIO(text[1:], newline="")))
+
+
+class WebAutostartTest(WebTestBase):
+    BODY_ERROR = {"error": "Geçersiz istek gövdesi."}
+
+    def test_get_returns_status_dict(self):
+        status, body = self.get("/api/autostart")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"enabled": False, "available": True, "message": None})
+        self.assertEqual(self.autostart.calls, ["status"])
+
+    def test_post_true_enables_and_false_disables(self):
+        status, body = self.post("/api/autostart", {"enabled": True})
+        self.assertEqual((status, body["enabled"]), (200, True))
+        status, body = self.post("/api/autostart", {"enabled": False})
+        self.assertEqual((status, body["enabled"]), (200, False))
+        self.assertEqual(self.autostart.calls, ["enable", "disable"])
+
+    def test_post_with_non_boolean_enabled_is_400(self):
+        bodies = (b'{"enabled": 1}', b'{"enabled": 0}', b'{"enabled": "true"}',
+                  b'{"enabled": "false"}', b'{"enabled": null}', b'{"enabled": [true]}',
+                  b'{"enabled": {}}', b'{"enabled": 1.0}', b'{}', b'{"baska": true}',
+                  b'[true]', b'true', b'"x"', b'', b'not json', b'\xff\xfe')
+        for raw in bodies:
+            status, _resp, data = self.request("POST", "/api/autostart", raw, JSON_HEADERS)
+            self.assertEqual(status, 400, raw)
+            self.assertEqual(json.loads(data), self.BODY_ERROR, raw)
+        self.assertEqual(self.autostart.calls, [])
+
+    def test_autostart_error_is_400_with_its_turkish_text_verbatim(self):
+        self.autostart.error = AutostartError("Bu bilgisayarda yapılamadı <b>.")
+        for status, body in (self.get("/api/autostart"),
+                             self.post("/api/autostart", {"enabled": True}),
+                             self.post("/api/autostart", {"enabled": False})):
+            self.assertEqual(status, 400)
+            self.assertEqual(body, {"error": "Bu bilgisayarda yapılamadı <b>."})
+
+    def test_unexpected_exception_is_500_without_leaking_text(self):
+        self.autostart.error = RuntimeError("gizli ayrıntı /home/biri")
+        with self.assertLogs("aion2_ag_izleyici", level="ERROR"):
+            status, resp, data = self.request("POST", "/api/autostart",
+                                              b'{"enabled": true}', JSON_HEADERS)
+        self.assertEqual(status, 500)
+        self.assertNotIn(b"gizli", data)
+        self.assertEqual(json.loads(data), {"error": "Sunucu hatası."})
+
+    def test_same_guards_as_other_endpoints(self):
+        for host in ("evil.example", f"127.0.0.1:{self.port + 1}", "localhost"):
+            for method in ("GET", "POST"):
+                status, _resp, _data = self.request(method, "/api/autostart",
+                                                    b'{"enabled": true}', JSON_HEADERS, host=host)
+                self.assertEqual(status, 403, (host, method))
+        for ctype in ("text/plain", "application/x-www-form-urlencoded", "application/jsonx", None):
+            headers = {"Content-Type": ctype} if ctype else {}
+            status, _resp, _data = self.request("POST", "/api/autostart", b'{"enabled": true}',
+                                                headers)
+            self.assertEqual(status, 415, ctype)
+        for value in ("cross-site", "same-site", "", "x"):
+            for method, body, headers in (("GET", None, {}),
+                                          ("POST", b'{"enabled": true}', dict(JSON_HEADERS))):
+                headers["Sec-Fetch-Site"] = value
+                status, _resp, data = self.request(method, "/api/autostart", body, headers)
+                self.assertEqual(status, 403, (value, method))
+                self.assertEqual(json.loads(data), {"error": "İstek reddedildi."})
+        self.assertEqual(self.autostart.calls, [])
+
+    def test_same_origin_none_and_missing_fetch_site_are_accepted(self):
+        for value in ("same-origin", "none", None):
+            headers = {"Sec-Fetch-Site": value} if value else {}
+            status, _resp, _data = self.request("GET", "/api/autostart", None, headers)
+            self.assertEqual(status, 200, value)
+
+    def test_size_and_length_limits_apply(self):
+        status, _body = self.raw_exchange([
+            "POST /api/autostart HTTP/1.1", f"Host: 127.0.0.1:{self.port}",
+            "Content-Type: application/json", f"Content-Length: {web.MAX_BODY_BYTES + 1}"])
+        self.assertEqual(status, 413)
+        status, _body = self.raw_exchange([
+            "POST /api/autostart HTTP/1.1", f"Host: 127.0.0.1:{self.port}",
+            "Content-Type: application/json"])
+        self.assertEqual(status, 411)
+        self.assertEqual(self.autostart.calls, [])
+
+    def test_security_headers_on_success_and_error_responses(self):
+        self.autostart.error = AutostartError("Hata.")
+        cases = (self.request("GET", "/api/autostart"),                      # 400
+                 self.request("POST", "/api/autostart", b'{"enabled": 5}', JSON_HEADERS),
+                 self.request("GET", "/api/autostart", None, {"Sec-Fetch-Site": "cross-site"}))
+        self.autostart.error = None
+        cases += (self.request("GET", "/api/autostart"),)                    # 200
+        self.assertEqual([c[0] for c in cases], [400, 400, 403, 200])
+        for _status, resp, _data in cases:
+            self.assertEqual(resp.getheader("X-Content-Type-Options"), "nosniff")
+            self.assertEqual(resp.getheader("X-Frame-Options"), "DENY")
+            self.assertEqual(resp.getheader("Content-Security-Policy"), "frame-ancestors 'none'")
+            self.assertEqual(resp.getheader("Cache-Control"), "no-store")
+            self.assertEqual(resp.getheader("Content-Type"), "application/json; charset=utf-8")
+            self.assertIsNone(resp.getheader("Access-Control-Allow-Origin"))
+
+    def test_other_methods_are_not_routed(self):
+        for method in ("DELETE", "PUT", "OPTIONS"):
+            status, _resp, _data = self.request(method, "/api/autostart", b"{}", JSON_HEADERS)
+            self.assertIn(status, (404, 405), method)
+        self.assertEqual(self.autostart.calls, [])
+
+    def test_state_and_other_reads_never_touch_autostart(self):
+        self.autostart.error = AssertionError("autostart çağrılmamalıydı")
+        for path in ("/api/state", "/api/series", "/api/health", "/api/events",
+                     "/api/export/events.csv", "/api/export/measurements.csv", "/",
+                     "/static/app.js"):
+            status, _resp, _data = self.request("GET", path)
+            self.assertEqual(status, 200, path)
+        self.post("/api/settings", {"interval_s": 3})
+        self.post("/api/control", {"action": "stop"})
+        self.assertEqual(self.autostart.calls, [])
+        status, body = self.get("/api/state")
+        self.assertNotIn("autostart", body)
+
+    def test_make_server_defaults_to_the_real_module(self):
+        server = web.make_server(self.mon, self.db, 0)
+        self.addCleanup(server.server_close)
+        self.assertIs(server.autostart, real_autostart)
 
 
 class WebEventsTest(WebTestBase):

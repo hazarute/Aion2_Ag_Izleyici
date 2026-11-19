@@ -22,9 +22,10 @@ from datetime import datetime, timedelta
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
-from . import APP_ID, VERSION
+from . import APP_ID, VERSION, autostart as _autostart
+from .autostart import AutostartError
 from .db import Database
 from .monitor import Monitor
 from .settings import PRESETS, WINDOW_OPTIONS, SettingsError
@@ -87,6 +88,7 @@ class _Server(ThreadingHTTPServer):
     monitor: Monitor
     db: Database
     on_shutdown: Callable[[], None]
+    autostart: Any   # status/enable/disable işlevlerini taşıyan nesne (varsayılan: autostart modülü)
 
     def server_bind(self) -> None:
         # HTTPServer.server_bind getfqdn çağırır (ters DNS araması); gereksiz ve ağa dokunur.
@@ -318,6 +320,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send_json(200, {"app": APP_ID, "version": VERSION})
             if path == "/api/state":
                 return self._send_json(200, self._state())
+            if path == "/api/autostart":
+                return self._send_json(200, self._autostart(self.server.autostart.status))
             if path == "/api/series":
                 return self._send_json(200, self._series(query))
             if path == "/api/events":
@@ -334,6 +338,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send_json(200, self._update_settings(_json_object(body)))
             if path == "/api/targets":
                 return self._send_json(200, self._add_target(_json_object(body)))
+            if path == "/api/autostart":
+                return self._send_json(200, self._set_autostart(_json_object(body)))
             if path == "/api/shutdown":
                 self._send_json(200, {"ok": True})
                 threading.Thread(target=self._run_shutdown_callback, daemon=True,
@@ -405,6 +411,20 @@ class _Handler(BaseHTTPRequestHandler):
         except ValueError as exc:
             raise _HttpError(400, str(exc)) from None
         return {"id": target_id}
+
+    def _autostart(self, action: Callable[[], dict]) -> dict:
+        """systemctl yalnızca bu uç noktada (istek iş parçacığında, en çok 5 sn) çalışır."""
+        try:
+            return action()
+        except AutostartError as exc:
+            raise _HttpError(400, str(exc)) from None
+
+    def _set_autostart(self, obj: dict) -> dict:
+        enabled = obj.get("enabled")
+        if type(enabled) is not bool:   # 1, "true", null gibi değerler kabul edilmez
+            raise _HttpError(400, _BODY_MESSAGE)
+        autostart = self.server.autostart
+        return self._autostart(autostart.enable if enabled else autostart.disable)
 
     def _run_shutdown_callback(self) -> None:
         try:
@@ -486,10 +506,14 @@ def _safe_static_file(rel: str) -> Optional[Path]:
 
 
 def make_server(monitor: Monitor, db: Database, port: int = DEFAULT_PORT,
-                on_shutdown: Callable[[], None] = lambda: None) -> ThreadingHTTPServer:
-    """Yalnızca 127.0.0.1'e bağlı sunucuyu kurar (port 0: sistem boş port seçer)."""
+                on_shutdown: Callable[[], None] = lambda: None,
+                autostart: Any = _autostart) -> ThreadingHTTPServer:
+    """Yalnızca 127.0.0.1'e bağlı sunucuyu kurar (port 0: sistem boş port seçer).
+
+    `autostart`: açılışta otomatik başlatma uygulaması; testler sahte bir nesne verir."""
     server = _Server(("127.0.0.1", port), _Handler)
     server.monitor = monitor
     server.db = db
     server.on_shutdown = on_shutdown
+    server.autostart = autostart
     return server
