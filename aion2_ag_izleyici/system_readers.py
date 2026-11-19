@@ -1,0 +1,68 @@
+"""Sistemden yalnızca okuma yapar: `ss`, varsayılan rota ve WARP durumu.
+
+Hiçbir okuyucu istisna fırlatmaz; hata durumunda `""`, `None` veya `"unknown"` döner.
+"""
+
+import re
+import socket
+import struct
+import subprocess
+
+SS_COMMAND = ["ss", "-tinpH"]
+WARP_COMMAND = ["warp-cli", "status"]
+ROUTE_PATH = "/proc/net/route"
+_TIMEOUT_S = 3
+
+_WARP_STATUS_RE = re.compile(r"Status update:\s*([A-Za-z]+)", re.IGNORECASE)
+_WARP_STATES = {"connected", "disconnected", "connecting"}
+
+
+def _run(command, runner) -> str | None:
+    """Komutu çalıştırır; başarısızlıkta None döner."""
+    try:
+        result = runner(command, capture_output=True, text=True, timeout=_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout or ""
+
+
+def read_ss(runner=subprocess.run) -> str:
+    output = _run(SS_COMMAND, runner)
+    return "" if output is None else output
+
+
+def parse_default_gateway(route_text: str) -> str | None:
+    for line in route_text.splitlines()[1:]:
+        fields = line.split()
+        if len(fields) < 4 or fields[1] != "00000000":
+            continue
+        try:
+            if not int(fields[3], 16) & 0x2:
+                continue
+            return socket.inet_ntoa(struct.pack("<L", int(fields[2], 16)))
+        except (ValueError, struct.error):
+            continue
+    return None
+
+
+def read_default_gateway(path: str = ROUTE_PATH) -> str | None:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return parse_default_gateway(handle.read())
+    except OSError:
+        return None
+
+
+def parse_warp_status(text: str) -> str:
+    match = _WARP_STATUS_RE.search(text)
+    if match is None:
+        return "unknown"
+    state = match.group(1).lower()
+    return state if state in _WARP_STATES else "unknown"
+
+
+def read_warp_status(runner=subprocess.run) -> str:
+    output = _run(WARP_COMMAND, runner)
+    return "unknown" if output is None else parse_warp_status(output)
