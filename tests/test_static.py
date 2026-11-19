@@ -2,6 +2,7 @@
 
 import hashlib
 import http.client
+import os
 import re
 import shutil
 import subprocess
@@ -123,6 +124,16 @@ class StaticFilesTest(unittest.TestCase):
                          "api/export/events.csv", "api/export/measurements.csv"):
             self.assertIn(endpoint, js)
 
+    def test_chart_x_axis_uses_explicit_24_hour_labels(self):
+        js = read("app.js")
+        start = js.index("function createPlot")
+        plot_code = js[start:js.index("function updateChart")]
+        self.assertIn("values: function", plot_code)
+        self.assertIn("xAxisLabels(", plot_code)
+        # uPlot'un varsayılan (12 saatlik, ABD tarihli) şablonları kullanılmaz.
+        for template in ("{aa}", "{AA}", "{h}:", "{M}/{D}", "fmtDate"):
+            self.assertNotIn(template, js)
+
     def test_app_js_sends_json_content_type(self):
         js = read("app.js")
         self.assertIn('"Content-Type": "application/json"', js)
@@ -238,7 +249,9 @@ class StaticServedTest(unittest.TestCase):
 @unittest.skipUnless(shutil.which("node"), "node kurulu değil")
 class JavaScriptTest(unittest.TestCase):
     def run_node(self, *args):
-        return subprocess.run(["node", *args], capture_output=True, text=True, timeout=60)
+        env = dict(os.environ, TZ="Europe/Istanbul")   # saat etiketi testi her makinede aynı olsun
+        return subprocess.run(["node", *args], capture_output=True, text=True, timeout=60,
+                              env=env)
 
     def test_app_js_syntax(self):
         result = self.run_node("--check", str(STATIC / "app.js"))

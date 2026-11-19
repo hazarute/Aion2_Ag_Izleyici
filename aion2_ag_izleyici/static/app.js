@@ -17,7 +17,7 @@
  * 1. Saf işlevler
  * =================================================================== */
 
-const GAME_STALE_MS = 30 * 1000;       // oyun şeridinde bu kadar süredir veri yoksa soluklaşır
+const MIN_GAME_STALE_S = 30;           // oyun şeridi en az bu kadar sn veri gelmeyince soluklaşır
 const EVENT_POLL_MS = 10 * 1000;
 const POLL_TIMEOUT_MS = 10 * 1000;
 const ACTION_TIMEOUT_MS = 25 * 1000;   // Başlat, bitmekte olan bir turu bekleyebilir
@@ -235,16 +235,42 @@ function redTimes(rows) {
   return times;
 }
 
+// Oyun şeridinin soluklaşma eşiği (sn) = max(30, 2 * ölçüm aralığı + 5).
+// Brief sabit 30 sn der; bilinçli sapma: sunucu oyun örneğini her turda (= ölçüm
+// aralığı) bir kez yazar, aralık 30 sn'yi aşınca sabit eşik her turun arasında
+// yanlış "bağlantı yok" üretirdi. Eşik, en az iki tur + pay kadar beklemelidir.
+function staleThresholdSeconds(intervalS) {
+  const interval = Number.isFinite(intervalS) && intervalS > 0 ? intervalS : 2;
+  return Math.max(MIN_GAME_STALE_S, 2 * interval + 5);
+}
+
+// 24 saatlik yerel saat etiketi (tarayıcının saat dilimi); x ekseni saniye cinsindendir.
+function formatClockLabel(tsSeconds, withSeconds) {
+  const date = new Date(tsSeconds * 1000);
+  const text = pad2(date.getHours()) + ":" + pad2(date.getMinutes());
+  return withSeconds ? text + ":" + pad2(date.getSeconds()) : text;
+}
+
+// uPlot x ekseni etiketleri: tarih ve am/pm yok; tik aralığı 60 sn'den kısaysa saniye de yazılır.
+function xAxisLabels(splits) {
+  const points = splits.filter(function (v) { return typeof v === "number"; });
+  const withSeconds = points.length >= 2 && points[1] - points[0] < 60;
+  return splits.map(function (v) {
+    return typeof v === "number" ? formatClockLabel(v, withSeconds) : "";
+  });
+}
+
 // Bir şeridin görünümü. rows pencereye göre zaten kırpılmıştır.
 //  - Veri gelmemiş oyun şeridi gizlenir (pencere dışına çıktı).
-//  - Çalışırken son 30 sn'dir veri gelmeyen oyun şeridi soluk ve "bağlantı yok" olur.
+//  - Çalışırken staleThresholdSeconds(aralık) sn'dir veri gelmeyen oyun şeridi soluk ve
+//    "bağlantı yok" olur (aralık 2 sn iken 30 sn).
 //  - Son örnek kademesi "idle" ise şerit gri ve "boşta" etiketli olur.
-function stripView(target, rows, nowMs, running) {
+function stripView(target, rows, nowMs, running, intervalS) {
   if (rows.length === 0) {
     return { visible: target.kind !== "game", last: null, tier: "unknown", stale: false, idle: false };
   }
   const last = rows[rows.length - 1];
-  const stale = target.kind === "game" && running && nowMs - last[0] > GAME_STALE_MS;
+  const stale = target.kind === "game" && running && nowMs - last[0] > staleThresholdSeconds(intervalS) * 1000;
   return {
     visible: true,
     last: last,
@@ -273,7 +299,7 @@ if (typeof module !== "undefined" && module.exports) {
     tierClass, levelClass, warpInfo, fmtNum, fmtMs, fmtPct, fmtEventValue, metricLabel,
     eventTimeText, formatLocalMinute, defaultRange, minuteValue, buildQuery,
     parseWholeNumber, parseThreshold, targetRank, sortTargets, mergeRows, trimRows,
-    buildChartData, redTimes, stripView, addressText, manualSignature, GAME_STALE_MS,
+    buildChartData, redTimes, stripView, addressText, manualSignature, staleThresholdSeconds, formatClockLabel, xAxisLabels,
   };
 }
 
@@ -676,7 +702,10 @@ if (typeof document !== "undefined") {
           },
         },
         axes: [
-          Object.assign({ size: 24 }, axis),
+          Object.assign({
+            size: 22,
+            values: function (u, splits) { return xAxisLabels(splits); },
+          }, axis),
           Object.assign({ size: 44 }, axis),
         ],
         series: [
@@ -810,7 +839,7 @@ if (typeof document !== "undefined") {
       const wanted = [];
       sortTargets(app.targets, mainPort).forEach(function (target) {
         const rows = app.rows.get(target.id) || [];
-        const view = stripView(target, rows, nowMs, app.running);
+        const view = stripView(target, rows, nowMs, app.running, app.settings ? app.settings.interval_s : 2);
         if (!view.visible) {
           return;
         }

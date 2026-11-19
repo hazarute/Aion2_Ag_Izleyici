@@ -108,24 +108,54 @@ assert.deepEqual(app.redTimes(rows), [2, 3]);
 const game = { id: 12, kind: "game", port: 13328 };
 const router = { id: 1, kind: "icmp", port: null };
 const now = 1_000_000;
-let view = app.stripView(game, [], now, true);
+let view = app.stripView(game, [], now, true, 2);
 assert.equal(view.visible, false, "verisi olmayan oyun şeridi gizlenir");
-view = app.stripView(router, [], now, true);
+view = app.stripView(router, [], now, true, 2);
 assert.equal(view.visible, true);
 assert.equal(view.last, null);
-view = app.stripView(game, [[now - 5000, 10, 1, 0, 1, "yellow"]], now, true);
+view = app.stripView(game, [[now - 5000, 10, 1, 0, 1, "yellow"]], now, true, 2);
 assert.equal(view.visible, true);
 assert.equal(view.tier, "yellow");
 assert.equal(view.stale, false);
-view = app.stripView(game, [[now - 31000, 10, 1, 0, 1, "ok"]], now, true);
+view = app.stripView(game, [[now - 31000, 10, 1, 0, 1, "ok"]], now, true, 2);
 assert.equal(view.stale, true, "30 sn'den eski oyun verisi: bağlantı yok");
-view = app.stripView(game, [[now - 31000, 10, 1, 0, 1, "ok"]], now, false);
+view = app.stripView(game, [[now - 31000, 10, 1, 0, 1, "ok"]], now, false, 2);
 assert.equal(view.stale, false, "durdurulmuşken bağlantı yok denmez");
-view = app.stripView(router, [[now - 600000, 10, 1, 0, 1, "ok"]], now, true);
+view = app.stripView(router, [[now - 600000, 10, 1, 0, 1, "ok"]], now, true, 2);
 assert.equal(view.stale, false, "oyun dışı şerit soluklaşmaz");
-view = app.stripView(game, [[now - 1000, 10, 1, 0, 1, "idle"]], now, true);
+view = app.stripView(game, [[now - 1000, 10, 1, 0, 1, "idle"]], now, true, 2);
 assert.equal(view.idle, true);
 assert.equal(view.stale, false);
+
+// 24 saatlik yerel saat etiketi (TZ=Europe/Istanbul ile çalıştırılır)
+assert.equal(process.env.TZ, "Europe/Istanbul", "test TZ=Europe/Istanbul ile çalışmalı");
+const noon = Date.UTC(2026, 10, 19, 12, 40, 0) / 1000;
+assert.equal(app.formatClockLabel(noon, false), "15:40");
+assert.equal(app.formatClockLabel(noon + 5, true), "15:40:05");
+assert.equal(app.formatClockLabel(Date.UTC(2026, 10, 18, 21, 0, 0) / 1000, false), "00:00");
+assert.equal(app.formatClockLabel(Date.UTC(2026, 10, 19, 6, 5, 0) / 1000, false), "09:05");
+// x ekseni: aralık 60 sn'den küçükse saniye eklenir, değilse eklenmez; am/pm ve tarih yok
+assert.deepEqual(app.xAxisLabels([noon, noon + 300]), ["15:40", "15:45"]);
+assert.deepEqual(app.xAxisLabels([noon, noon + 30]), ["15:40:00", "15:40:30"]);
+assert.deepEqual(app.xAxisLabels([noon, null, noon + 120]), ["15:40", "", "15:42"]);
+assert.deepEqual(app.xAxisLabels([]), []);
+assert.deepEqual(app.xAxisLabels([noon]), ["15:40"]);
+app.xAxisLabels([noon, noon + 300]).forEach((t) => assert.ok(!/[ap]m|\//i.test(t), t));
+
+// oyun şeridi soluklaşma eşiği ölçüm aralığına göre: max(30, 2 * aralık + 5) sn
+assert.equal(app.staleThresholdSeconds(2), 30);
+assert.equal(app.staleThresholdSeconds(10), 30);
+assert.equal(app.staleThresholdSeconds(13), 31);
+assert.equal(app.staleThresholdSeconds(30), 65);
+assert.equal(app.staleThresholdSeconds(60), 125);
+{
+  const g = { id: 12, kind: "game", port: 13328 };
+  const t0 = 5_000_000;
+  const old = [[t0 - 40000, 10, 1, 0, 1, "ok"]];
+  assert.equal(app.stripView(g, old, t0, true, 30).stale, false, "30 sn aralıkta 40 sn eski veri soluk olmamalı");
+  assert.equal(app.stripView(g, old, t0, true, 2).stale, true, "2 sn aralıkta 40 sn eski veri soluk olmalı");
+  assert.equal(app.stripView(g, [[t0 - 66000, 10, 1, 0, 1, "ok"]], t0, true, 30).stale, true);
+}
 
 // adres metni
 assert.equal(app.addressText({ host: "1.1.1.1", port: null }), "1.1.1.1");

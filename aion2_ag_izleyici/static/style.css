@@ -238,8 +238,9 @@ input[type="text"] { width: 190px; }
 
 .threshold-grid {
   display: grid;
-  grid-template-columns: max-content 1fr 1fr;
-  gap: 8px 18px;
+  grid-template-columns: max-content max-content max-content;
+  justify-content: start;
+  gap: 8px 28px;
   align-items: center;
 }
 .threshold-grid .metric { font-weight: 600; }
