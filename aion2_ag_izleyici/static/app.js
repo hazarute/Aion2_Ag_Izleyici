@@ -703,7 +703,7 @@ if (typeof document !== "undefined") {
         },
         axes: [
           Object.assign({
-            size: 22,
+            size: 30,
             values: function (u, splits) { return xAxisLabels(splits); },
           }, axis),
           Object.assign({ size: 44 }, axis),

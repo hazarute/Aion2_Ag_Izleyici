@@ -134,6 +134,14 @@ class StaticFilesTest(unittest.TestCase):
         for template in ("{aa}", "{AA}", "{h}:", "{M}/{D}", "fmtDate"):
             self.assertNotIn(template, js)
 
+    def test_chart_x_axis_is_tall_enough_not_to_clip_labels(self):
+        js = read("app.js")
+        start = js.index("function createPlot")
+        plot_code = js[start:js.index("function updateChart")]
+        match = re.search(r"Object\.assign\(\{\s*size:\s*(\d+),\s*values:", plot_code)
+        self.assertIsNotNone(match, "x ekseni ayarı bulunamadı")
+        self.assertGreaterEqual(int(match.group(1)), 28)
+
     def test_app_js_sends_json_content_type(self):
         js = read("app.js")
         self.assertIn('"Content-Type": "application/json"', js)
