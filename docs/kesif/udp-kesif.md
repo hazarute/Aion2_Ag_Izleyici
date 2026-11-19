@@ -25,3 +25,25 @@ Tahmini TCP dışı paket hızı (UDP ve diğer): giden 9.7 paket/sn, gelen 10.5
 - Soketlerin hiçbirinin kuyruğu dolmadı: gelen veya giden paket birikmesi görülmedi.
 - Bilinmeyenler: ölçüm sırasında karakterin gerçekten hareket edip etmediği ve yakında başka oyuncu olup olmadığı bu belgeye girmeden önce doğrulanmadı. Oyun boştayken ve hareket halindeyken fark ölçülmedi. Hangi karşı adreslere UDP gittiği (varsa) bu araçla görülemez; bunun için paket yakalama gerekir (`tcpdump`, yönetici yetkisi ister).
 - Sonuç: oyunun belirgin bir UDP trafiği olduğuna dair kanıt bulunamadı, ama yokluğu da kanıtlanmadı.
+
+## İkinci adım: tcpdump ile pasif dinleme (kullanıcı onayıyla)
+
+Tarih: 2026-11-19, 14:34:10 - 14:35:25 (yaklaşık 75 sn). Komut (kullanıcı kendisi, yönetici yetkisiyle çalıştırdı): `sudo timeout 90 tcpdump -ni CloudflareWARP -p -c 500 udp`. Yalnızca UDP paketlerinin üst bilgisini okur, hiçbir şey göndermez. `tcpdump` bu amaçla kullanıcının izniyle kuruldu (`sudo pacman -S tcpdump`, sürüm 4.99.7).
+Sonuç: 109 paket yakalandı, 0 paket çekirdek tarafından düşürüldü.
+
+| Tür | Paket |
+|---|---|
+| Google QUIC (tarayıcı, IPv6 443) | 62 |
+| DNS (ad çözme) | 41 |
+| NTP (saat eşitleme) | 4 |
+| Diğer (tek bir adrese 1300 baytlık bir paket, iki parça) | 2 |
+| Oyun sunucusu adreslerine (193.202.112.x, 20.113.126.57, 216.107.254.84) UDP | 0 |
+
+(Sayılar `udp-dinleme.txt` dosyasından birbirini dışlayan sınıflarla sayıldı: 62+41+4+2 = 109.)
+
+Sade yorum:
+- Oyunun bağlandığı üç adresin hiçbirine UDP paketi gitmedi veya gelmedi. Oyunun gerçek trafiği TCP üzerinden akıyor (ana bağlantı 193.202.112.x:13328).
+- DNS sorgularından biri oyunun kendi servisine ait (`lime-frankfurt-p4-api.plaync.com`, cevap 20.113.126.57). Bu da o adresin oyunun yardımcı sunucusu olduğunu doğruluyor; trafiği zaten TCP üzerinden izleniyor.
+- Tek "diğer" paket 212.102.63.140:27029 adresine gitti. Bu adresin ne olduğunu bilmiyoruz (port numarası Steam'in sık kullandığı aralıkta, ama bu bir tahmin).
+- Bilinmeyen: dinleme sırasında karakterin ne kadar hareket ettiği bu kayıttan anlaşılamaz. Oyun dünyasında sunucuya giden UDP olsaydı 75 saniyede en az birkaç paket görülmesi beklenirdi; hiç görülmedi.
+- Sonuç: bu ölçümde oyundan UDP trafiği yok. UDP ölçüm yolu eklemek için bir gerekçe bulunamadı.
