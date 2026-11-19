@@ -1,5 +1,6 @@
 import os
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -131,6 +132,54 @@ class DatabaseTest(unittest.TestCase):
         recent = self.db.open_event(tid, "latency_ms", "red", now - 1 * DAY_MS, 1.0, 1.0, "")
         self.db.close_event(recent, now - 1 * DAY_MS + 1000)
         self.assertEqual(self.db.purge_old(now, 7, 90), (1, 1))
+
+    def test_insert_batch_with_deleted_target_keeps_live_rows(self):
+        dead = self._target("manual", "1.1.1.1")
+        live = self._target("default", "9.9.9.9")
+        self.assertTrue(self.db.delete_target(dead))
+        self.db.insert_measurements([_row(1000, dead), _row(1000, live)])
+        rows = self.db.conn.execute(
+            "SELECT target_id FROM v_measurements").fetchall()
+        self.assertEqual([r[0] for r in rows], [live])
+        self.assertEqual(len(self.db.series_since(0)[live]), 1)
+
+    def test_measurements_between_pages_without_gaps_or_duplicates(self):
+        a = self._target("manual", "1.1.1.1")
+        b = self._target("manual", "2.2.2.2")
+        # Aynı ts_ms'i paylaşan satırlar sayfa sınırına denk gelsin (sayfa boyutu 3).
+        batch = [_row(ts, tid, rtt_ms=float(ts + tid))
+                 for ts in (1000, 2000, 2000, 3000, 4000, 4000, 4000, 9000)
+                 for tid in (a, b)]
+        self.db.insert_measurements(batch)
+        expected = [
+            (r[0], r[1]) for r in self.db.conn.execute(
+                "SELECT ts_ms, id FROM measurements "
+                "WHERE ts_ms BETWEEN 2000 AND 4000 ORDER BY ts_ms, id")
+        ]
+        rows = list(self.db.measurements_between(2000, 4000, page_size=3))
+        self.assertEqual([(r["ts_ms"], r["id"]) for r in rows], expected)
+        self.assertEqual(len(rows), 12)
+        self.assertEqual(len({r["id"] for r in rows}), 12)
+        self.assertIn("local_time", rows[0])
+        self.assertEqual(rows[0]["target_name"], "A")
+
+    def test_measurements_between_does_not_hold_lock_while_suspended(self):
+        tid = self._target()
+        self.db.insert_measurements([_row(1000 + i, tid) for i in range(10)])
+        gen = self.db.measurements_between(0, 10_000, page_size=3)
+        first = next(gen)
+        done = threading.Event()
+
+        def writer():
+            self.db.insert_measurements([_row(5000, tid)])
+            done.set()
+
+        t = threading.Thread(target=writer, daemon=True)
+        t.start()
+        self.assertTrue(done.wait(timeout=3), "yazma kilitte takıldı")
+        rest = list(gen)
+        self.assertEqual(first["ts_ms"], 1000)
+        self.assertEqual(len(rest), 10)  # ilk satır dışında 9 eski + yazılan yeni satır
 
 
 if __name__ == "__main__":

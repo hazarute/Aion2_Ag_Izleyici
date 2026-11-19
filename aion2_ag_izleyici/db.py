@@ -12,6 +12,7 @@ from typing import Iterable, Iterator, Optional, Sequence
 SCHEMA_VERSION = 1
 
 _DAY_MS = 86_400_000
+_PAGE_SIZE = 5000
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS targets (id INTEGER PRIMARY KEY,
@@ -87,7 +88,6 @@ class Database:
         with self._lock:
             self.conn.execute("PRAGMA journal_mode=WAL")
             self.conn.execute("PRAGMA synchronous=NORMAL")
-            self.conn.execute("PRAGMA foreign_keys=ON")
             self.conn.executescript(_SCHEMA)
             self.conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
@@ -173,15 +173,27 @@ class Database:
             out.setdefault(r[1], []).append(_row_to_measurement(r))
         return out
 
-    def measurements_between(self, from_ms: int, to_ms: int) -> Iterator[dict]:
-        with self._lock:
-            cur = self.conn.execute(
-                "SELECT * FROM v_measurements WHERE ts_ms BETWEEN ? AND ? "
-                "ORDER BY ts_ms, id",
-                (from_ms, to_ms),
-            )
-            rows = _dicts(cur)
-        return iter(rows)
+    def measurements_between(self, from_ms: int, to_ms: int,
+                             page_size: int = _PAGE_SIZE) -> Iterator[dict]:
+        """Satırları (ts_ms, id) sırasıyla sayfa sayfa üretir.
+
+        Kilit yalnızca bir sayfa çekilirken tutulur; satırlar kilit dışında
+        verilir, böylece uzun bir dışa aktarma ölçüm yazmayı engellemez.
+        """
+        last = (from_ms, -1)
+        while True:
+            with self._lock:
+                cur = self.conn.execute(
+                    "SELECT * FROM v_measurements "
+                    "WHERE ts_ms BETWEEN ? AND ? AND (ts_ms, id) > (?, ?) "
+                    "ORDER BY ts_ms, id LIMIT ?",
+                    (from_ms, to_ms, last[0], last[1], page_size),
+                )
+                page = _dicts(cur)
+            yield from page
+            if len(page) < page_size:
+                return
+            last = (page[-1]["ts_ms"], page[-1]["id"])
 
     # --- olaylar ----------------------------------------------------------
 
