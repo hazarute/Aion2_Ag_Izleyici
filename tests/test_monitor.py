@@ -152,8 +152,6 @@ class MonitorTickTest(MonitorTestBase):
 
     def test_idle_game_socket_not_evaluated(self):
         self.tick()
-        # Ana bağlantı bu turda >= MIN_EVAL_SEGS parça yollar (I1); diğerleri aynı kalır.
-        self.ss_text = FIXTURE.replace("data_segs_out:32614", "data_segs_out:32700")
         second = self.tick()
         idle = self.row_for(second, IDLE_IP)
         self.assertTrue(idle.idle)
@@ -279,6 +277,57 @@ class MonitorSparseTrafficTest(MonitorTestBase):
         rows = self.tick()
         self.assertTrue(self.row_for(rows, self.PEER).idle)           # lastrcv > 10 s
         self.assertFalse(self.row_for(rows, "203.0.113.9").idle)      # taze ilk gözlem
+
+
+class MonitorMainConnectionStallTest(MonitorTestBase):
+    """N1: ana bağlantıda gerçek donma (az veri, uzayan lastrcv) boşta sayılmaz."""
+
+    PEER, PORT = "193.202.112.94", 13328
+
+    def _line(self, segs, lastrcv, rtt):
+        return _game_line(self.PEER, self.PORT, rtt=rtt, lastrcv=lastrcv, segs=segs)
+
+    def test_main_stall_stays_evaluated_and_is_one_event(self):
+        self.ss_text = self._line(1000, 500, "20.0/5.0")
+        self.row_for(self.tick(), self.PEER)
+        stall = [(1000, 791, "3713.0/900.0"), (1001, 2500, "4200.0/1100.0"),
+                 (1001, 4500, "4600.0/1300.0"), (1002, 6500, "4900.0/1400.0"),
+                 (1002, 8000, "5000.0/1400.0"), (1002, 8985, "5028.0/1500.0"),
+                 (1003, 9985, "5100.0/1500.0")]
+        with mock.patch.object(self.mon._events, "close_target",
+                               wraps=self.mon._events.close_target) as closer:
+            for segs, lastrcv, rtt in stall:
+                self.ss_text = self._line(segs, lastrcv, rtt)
+                row = self.row_for(self.tick(), self.PEER)
+                self.assertFalse(row.idle, (segs, lastrcv))
+                self.assertEqual(row.tier, "red", (segs, lastrcv))
+            closer.assert_not_called()
+        [event] = [e for e in self.events("latency_ms") if e["target_id"] == self.tid(self.PEER)]
+        self.assertIsNone(event["end_ms"])           # donma boyunca tek açık olay
+        self.assertEqual(len(self.events("jitter_ms")), 1)
+        self.ss_text = self._line(1100, 40, "20.0/5.0")   # toparlandı
+        self.tick()
+        [event] = [e for e in self.events("latency_ms") if e["target_id"] == self.tid(self.PEER)]
+        self.assertIsNotNone(event["end_ms"])
+
+    def test_main_connection_that_really_goes_quiet_is_idle(self):
+        self.ss_text = self._line(1000, 500, "20.0/5.0")
+        self.tick()
+        self.ss_text = self._line(1000, 15_000, "3000.0/900.0")   # fark 0, sessiz > 10 sn
+        row = self.row_for(self.tick(), self.PEER)
+        self.assertTrue(row.idle)
+        self.assertEqual(self.events(), [])
+
+    def test_main_first_observation_rule(self):
+        self.ss_text = self._line(1000, 15_000, "3000.0/900.0")
+        self.assertTrue(self.row_for(self.tick(), self.PEER).idle)
+
+    def test_main_port_follows_settings(self):
+        self.db.save_setting_blob({**self.mon.settings(), "game_main_port": 443})
+        self.ss_text = _game_line("216.107.254.84", 443, rtt="127.5/168.2", lastrcv=2000, segs=7)
+        self.tick()
+        self.ss_text = _game_line("216.107.254.84", 443, rtt="127.5/168.2", lastrcv=2000, segs=8)
+        self.assertFalse(self.row_for(self.tick(), "216.107.254.84").idle)   # artık ana bağlantı
 
 
 class MonitorActiveTest(MonitorTestBase):

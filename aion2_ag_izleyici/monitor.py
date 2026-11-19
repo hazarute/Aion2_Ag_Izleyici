@@ -356,7 +356,7 @@ class Monitor:
         for (ip, port), sock in sockets.items():
             name = "Oyun ana bağlantısı" if port == main_port else "Oyun bağlantısı"
             target_id = self._target_id("game", ip, port, name, "auto")
-            sample = self._game_sample(target_id, (ip, port), sock)
+            sample = self._game_sample(target_id, (ip, port), sock, port == main_port)
             samples.append(sample)
             peers[(ip, port)] = target_id
             if sample.idle:
@@ -374,7 +374,8 @@ class Monitor:
         self._socket_state = {k: v for k, v in self._socket_state.items() if k in sockets}
         return samples
 
-    def _game_sample(self, target_id: int, key: tuple[str, int], sock) -> _Sample:
+    def _game_sample(self, target_id: int, key: tuple[str, int], sock,
+                     is_main: bool = False) -> _Sample:
         four_tuple = (sock.local_ip, sock.local_port, sock.peer_ip, sock.peer_port)
         state = self._socket_state.get(key)
         data_delta = None
@@ -386,12 +387,17 @@ class Monitor:
             retrans_delta = max(0, sock.retrans_total - state.retrans)
             state.deltas.append((retrans_delta, data_delta))
             state.retrans, state.data_segs = sock.retrans_total, sock.data_segs_out
-        # Bu turda MIN_EVAL_SEGS'ten az veri parçası giden soket boşta sayılır: dakikada bir
-        # parça alışverişi yapan bağlantının bayat rtt/rttvar değerleri sahte olay açmaz.
-        # İlk gözlemde fark yoktur (None); o zaman yalnızca lastrcv'ye bakılır, böylece
-        # uzun süredir sessiz bir soketin eski RTT değerleri de sahte olay açmaz.
+        # Ana bağlantıda gerçek donma da az veri + uzayan lastrcv olarak görünür; orada eski kural
+        # geçerlidir: yalnızca hiç veri gitmediyse ve uzun süredir bir şey alınmadıysa boşta.
+        # Diğer bağlantılarda bu turda MIN_EVAL_SEGS'ten az veri parçası giden soket boşta
+        # sayılır: dakikada bir parça alışverişi yapan bağlantının bayat rtt/rttvar değerleri
+        # sahte olay açmasın. İlk gözlemde fark yoktur (None); o zaman yalnızca lastrcv'ye
+        # bakılır, böylece uzun süredir sessiz bir soketin eski RTT değerleri sahte olay açmaz.
+        quiet = sock.lastrcv_ms is not None and sock.lastrcv_ms > IDLE_LASTRCV_MS
         if data_delta is None:
-            idle = sock.lastrcv_ms is not None and sock.lastrcv_ms > IDLE_LASTRCV_MS
+            idle = quiet
+        elif is_main:
+            idle = data_delta == 0 and quiet
         else:
             idle = data_delta < MIN_EVAL_SEGS
         return _Sample(target_id, True, sock.rtt_ms, sock.rttvar_ms,
