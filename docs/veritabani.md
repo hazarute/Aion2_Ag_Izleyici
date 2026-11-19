@@ -6,7 +6,8 @@ Bu belge, Aion 2 Ağ İzleyici'nin ölçüm kayıtlarını tutan SQLite veritaba
 
 - Varsayılan yol: `~/.local/share/aion2-ag-izleyici/izleyici.db` (`XDG_DATA_HOME` ayarlıysa `$XDG_DATA_HOME/aion2-ag-izleyici/izleyici.db`).
 - `AG_IZLEYICI_DB` ortam değişkeni ayarlıysa veritabanı o yoldadır.
-- Şema sürümü `PRAGMA user_version` ile okunur; şu an `1`.
+- Şema sürümü `PRAGMA user_version` ile okunur; şu an `2`. (Sürüm 2, `diagnostics` tablosunu ve `v_diagnostics` görünümünü ekler; eski tablolar değişmedi.)
+- Eski sürümden (1) geçişte uygulama önce veritabanının yedeğini alır; ayrıntı aşağıdaki "Yedek dosyası" bölümünde.
 
 ## Uygulama açıkken okumak güvenlidir
 
@@ -18,11 +19,21 @@ sqlite3 -readonly ~/.local/share/aion2-ag-izleyici/izleyici.db
 
 Uygulama dosyanın yanında `izleyici.db-wal` ve `izleyici.db-shm` dosyalarını da tutar; bunları silmeyin ve veritabanı dosyasını başka yere kopyalarken üçünü birlikte kopyalayın.
 
+## Yedek dosyası (sürüm 1'den geçişte)
+
+Uygulama, sürüm 1 şemalı bir veritabanını ilk kez açtığında **hiçbir şeyi değiştirmeden önce** veritabanının tutarlı bir kopyasını aynı klasöre `izleyici.db.v1-yedek` adıyla yazar (SQLite'ın kendi yedekleme işlevi kullanılır, WAL kipiyle uyumludur). Sonra tek bir işlemde `diagnostics` tablosunu, indeksini ve görünümünü ekler ve sürümü `2` yapar.
+
+- Aynı adlı bir dosya zaten varsa üzerine yazılmaz; yedek `izleyici.db.v1-yedek.2`, `.3`, ... adıyla alınır.
+- Yedek dosyası kendi içinde tamdır (yanında `-wal` dosyası olmaz) ve `sqlite3 -readonly` ile açılıp bakılabilir. Uygulama onu bir daha silmez ya da değiştirmez.
+- Yedek yalnızca sürüm 1'den yükseltmede alınır. Yepyeni (boş) bir veritabanı doğrudan sürüm 2 olarak açılır ve yedek alınmaz; sürüm 2'ye geçmiş bir veritabanı sonraki açılışlarda yeniden yedeklenmez.
+- Yedek ya da geçiş başarısız olursa veritabanı sürüm 1'de kalır, hata günlüğe (`izleyici.log`) yazılır ve uygulama çökmez: ölçüm ve olay kaydı çalışmaya devam eder, yalnızca tanı günlüğü kapalı kalır. Bir sonraki açılışta geçiş yeniden denenir (bu durumda yeni bir yedek, bir sonraki boş adla alınır). Yedek yarım yazılırsa silinir, yarım dosya kalmaz.
+- Veritabanı uygulamanın bildiğinden **daha yeni** bir sürümdeyse (`user_version` 2'den büyükse) uygulama onu açmaz, Türkçe bir hata verir ve dosyaya dokunmaz.
+
 ## Zaman bilgisi
 
 - `*_ms` sütunları Unix zamanıdır: 1970-01-01 UTC'den bu yana geçen **milisaniye**. Saat dilimi içermez.
 - `local_time` (görünümlerde), makinenin yerel saatidir ve `YYYY-MM-DD HH:MM:SS` biçimindedir. SQLite bunu sorgu çalıştığı anda makinenin saat diliminden hesaplar.
-- `events.start_local` / `events.end_local` olay yazıldığı andaki yerel saattir, saat dilimi farkıyla birlikte: `2026-11-19T00:56:03+03:00`.
+- `events.start_local` / `events.end_local` olay yazıldığı andaki yerel saattir, saat dilimi farkıyla birlikte: `2026-11-19T00:56:03+03:00`. `diagnostics.start_local` / `end_local` aynı biçimdedir.
 
 ## Tablolar
 
@@ -74,9 +85,11 @@ Uygulama dosyanın yanında `izleyici.db-wal` ve `izleyici.db-shm` dosyalarını
 - `loss_pct` = son denemelerin kaçının yanıtsız kaldığı, yüzde.
 - Genel internet adreslerine (ör. `1.1.1.1`, `8.8.8.8`, `gateway.discord.gg`) aktif ölçüm en çok 2 saniyede bir yapılır. Bu yüzden ölçüm aralığı 1 saniyeyse bu hedeflerin satırı her turda değil, iki turda bir yazılır. Ev router'ı gibi yerel adresler her turda ölçülür.
 
-**`tier` değerleri:** `ok` (sorun yok), `yellow` (dikkat eşiği aşıldı), `red` (kötü eşiği aşıldı), `unknown` (kademe belirlenemedi), `idle` (boşta, değerlendirilmedi). Eşikler kullanıcı ayarlarındadır (`settings` tablosu), bu yüzden eşikler sonradan değişirse eski satırların `tier` değeri o günkü eşiğe göredir.
+**`tier` değerleri:** `ok` (sorun yok), `yellow` (dikkat eşiği aşıldı), `red` (kötü eşiği aşıldı), `unknown` (kademe belirlenemedi; oyun ana bağlantısında yeni kurulan soketin ilk 15 saniyesi de böyle yazılır, aşağıdaki "Ana bağlantıda geçiş süresi" bölümüne bakın), `idle` (boşta, değerlendirilmedi). Eşikler kullanıcı ayarlarındadır (`settings` tablosu), bu yüzden eşikler sonradan değişirse eski satırların `tier` değeri o günkü eşiğe göredir.
 
 **`idle`:** Oyun bağlantısında trafik durduğunda ya da çok seyrekleştiğinde çekirdeğin RTT değerleri eski kalır ve gerçeği yansıtmaz. Ana bağlantı dışındaki oyun satırı, bir turda en az 3 veri parçası gönderilmediyse `idle=1`, `tier='idle'` olarak yazılır; ana bağlantıda ise yalnızca hiç veri gönderilmediyse ve son paket 10 saniyeden önce alınmışsa boşta sayılır (ana bağlantıdaki gerçek donma, az veri ve uzayan sessizlik biçiminde görünür ve değerlendirilmeye devam eder). (Bağlantının ilk görüldüğü turda fark hesaplanamaz; o zaman son paket 10 saniyeden önce alınmışsa boşta sayılır). Boşta satırlar olay üretmez; ortalama alırken `idle = 0` ile filtrelemek doğru sonuç verir.
+
+**Ana bağlantıda geçiş süresi (`tier='unknown'`, `idle=0`):** Oyunun ana bağlantısı (ayarlardaki `game_main_port` portu, varsayılan 13328) yeni bir sokete geçtiğinde, yani soketin 4'lüsü (yerel adres, yerel port, karşı adres, karşı port) daha önce görülmüş hiçbir ana bağlantı soketinden farklıysa, yeni soketin çekirdek RTT ve sapma değerleri ilk saniyelerde güvenilir olmaz. Bu yüzden yeni ana soketin **ilk 15 saniyesindeki** satırlar ham değerleriyle (`rtt_ms`, `rttvar_ms`, sayaçlar, `lastrcv_ms`) kaydedilir ama `tier='unknown'` yazılır, `idle=0` kalır, olay üretmez ve açık olayı etkilemez. 15 saniye dolunca normal kural işler: bağlantı o zaman da kötüyse olay açılır. Bu süre bilgisayarın tekdüze saatiyle ölçülür. Kural yalnızca ana bağlantı portundaki soketlere uygulanır; diğer oyun bağlantılarına uygulanmaz. Uygulamanın ilk başarılı soket okumasındaki soketlere de uygulanmaz (yaşları bilinmez); oyun uygulama çalışırken açılırsa uygulanır. Her geçiş ayrıca `diagnostics` tablosuna bir `main_reconnect` satırı yazar (aşağıya bakın). Geçiş süresindeki satırları ayırmak için `tier = 'unknown'` süzgeci kullanılabilir; ortalama alırken bunları dışarıda bırakmak için `tier <> 'unknown'` kullanın.
 
 **Kayıp kademesi:** Bir hedefin `loss_pct` değeri her satıra yazılır, ama kademe ve olaylar için ancak kayıp penceresinde en az 5 örnek birikince dikkate alınır (ölçümün ilk turlarında tek başarısız örnek %100 okunurdu). O zamana kadar kademe yalnızca gecikme ve titremeye bakar.
 
@@ -100,6 +113,51 @@ Olayın hangi bağlantıya ait olduğu `target_name` ve `host`/`port` ile (`v_ev
 
 Uygulama beklenmedik biçimde kapanırsa açık kalan olaylar sonraki açılışta hedefin son ölçüm zamanıyla kapatılır.
 
+### `diagnostics`: tanı günlüğü
+
+Ağ sorunlarının **deseni** burada tutulur: ne zaman başladı, ne zaman bitti, hangi koşullarda. Bu tablo yalnızca veritabanındadır; uygulamanın ekranı, `/api/*` uçları ve CSV dışa aktarma bu tabloyu göstermez. Tanı katmanı ağa hiçbir erişim yapmaz; yalnızca ölçüm turunda zaten yapılmış ölçümlerin sonuçlarını okur. Oyun bağlantıları ve boşta satırlar, `main_reconnect` dışındaki tanılara girdi olmaz.
+
+| Sütun | Anlamı |
+|---|---|
+| `id` | Tanı kimliği. |
+| `code` | Tanının makinece okunur kodu (aşağıdaki dört koddan biri). |
+| `start_ms`, `end_ms` | Başlangıç ve bitiş. Tanı sürüyorsa `end_ms` `NULL`. |
+| `start_local`, `end_local` | Aynı anların yerel saat metni (`2026-11-19T00:56:03+03:00`). |
+| `warp` | Tanı açıldığı anda WARP durumu: `connected`, `disconnected`, `connecting` ya da `unknown`. |
+| `summary` | Türkçe özet cümle. Sabit olan `code`'dur; `summary` metni değişebilir. |
+| `evidence` | Kanıt: JSON metni (aşağıda her kod için anahtarlar). En çok 4096 bayttır; aşarsa listeler ve uzun metinler kısaltılır, JSON geçerli kalır ve içinde `"kisaltildi": true` olur. |
+| `worst_value` | Tanı boyunca görülen en kötü rtt, milisaniye; yoksa `NULL`. |
+
+Aynı `code` için aynı anda en çok **bir** açık satır (`end_ms IS NULL`) bulunur. `v_diagnostics` görünümü `duration_s` (saniye; sürüyorsa `NULL`) sütununu ekler.
+
+**Tanı kodları:**
+
+1. **`tcp_stall_udp_ok`**: TCP bağlantıları takılıyor ama router ve UDP DNS normal.
+   - "Takılı" = bir TCP ölçümünde yanıt yok (`ok=0`) ya da `rtt_ms >= 1000`. Yalnızca oyun dışı, özel ağ dışı TCP hedefleri (hazır liste: Discord; ve elle eklenen TCP hedefleri) girer. Adı çözülemeyen hedef takılı sayılmaz (sorun TCP'de değil, ad çözümündedir).
+   - **Açılış:** bir TCP hedefi ardışık **3 ölçümdür** takılıyken, aynı anda router (ev ağ geçidi, ICMP) yanıt veriyor ve özel ağ dışı en az bir UDP DNS referansı yanıt veriyorsa. Genel hedefler en çok 2 saniyede bir ölçüldüğü için "ardışık 3 ölçüm" her turda değil, ölçüldükleri turlarda sayılır; bu hedeflerin ve DNS referansının son sonucu 30 saniyeye kadar geçerli sayılır. `start_ms` takılma dizisinin ilk ölçümünün zamanıdır.
+   - **Kapanış:** şu koşullardan biri **3 tur art arda** sürerse: hiçbir TCP hedefi takılı değil; router yanıtsız (o durum `lan_down` konusudur); hiçbir UDP DNS referansı yanıt vermiyor. `end_ms` bu temiz dizinin ilk turudur. Araya giren tek bir takılı tur sayacı sıfırlar.
+   - `summary`: `TCP bağlantıları takılıyor ama router ve UDP DNS normal (WARP durumu: <durum>).`
+   - `evidence` anahtarları: `takili_hedefler` (liste; her biri `ad`, `adres`, `ok`, `rtt_ms`; son durum), `router_rtt_ms`, `udp_dns` (liste; `ad`, `adres`, `ok`, `rtt_ms`), `warp`, `en_kotu_rtt_ms`. Kanıt en kötü rtt'nin görüldüğü andaki durumu yansıtır; yalnızca en kötü değer yükselince güncellenir. `worst_value` takılı dizilerdeki en yüksek rtt'dir.
+
+2. **`dns_sinkhole`**: adla eklenen bir hedefin (Discord dahil) sistem DNS'iyle çözülen adresi bilinen engelleme sayfası adresleri kümesinde.
+   - Bilinen küme şu an yalnızca `195.175.254.2` (Türk Telekom/BTK engelleme sayfası adresi; kaynak: 2026-11-19 agy raporu).
+   - **Açılış:** böyle bir adres ilk görüldüğü turda. **Kapanış:** çözülen adres kümeden çıkınca ya da ad çözülemeyince, bu durum **3 tur art arda** sürerse (tek turluk kesinti kapatmaz); `end_ms` temiz dizinin ilk turudur. Birden çok ad etkilenirse tek açık satır olur.
+   - `summary`: `Ad çözümü engelleme sayfası adresine yönleniyor: <ad> → <adres>.` (birden çok ad varsa sonuna ` (+N hedef daha)`).
+   - `evidence` anahtarı: `hedefler` (liste; her biri `ad` ve `cozulen_adres`). `worst_value` `NULL`.
+
+3. **`lan_down`**: router yanıt vermiyor.
+   - **Açılış:** router (ağ geçidi ICMP hedefi) ardışık **3 turdur** `ok=0`. **Kapanış:** ardışık **3 tur** `ok=1`. `start_ms` ilk yanıtsız tur, `end_ms` ilk yanıtlı turdur. Router hedefi yoksa hiç değerlendirilmez.
+   - `summary`: `Router art arda 3 turdur yanıt vermiyor (WARP durumu: <durum>).`
+   - `evidence` anahtarları: `router` (`ad`, `adres`), `son_durum` (`ok`, `rtt_ms`), `warp`. `worst_value` `NULL`.
+
+4. **`main_reconnect`**: oyunun ana bağlantısı yeni bir sokete geçti (yukarıdaki "Ana bağlantıda geçiş süresi" kuralı). Her geçiş için bir satır.
+   - `start_ms`: yeni soketin ilk görüldüğü tur. `end_ms`: geçiş süresinin dolduğu ilk ölçüm turu (ölçüm aralığına bağlı olarak 15 saniyenin biraz üstünde); soket süre bitmeden kaybolursa ya da yeni bir geçiş başlarsa o turun zamanı, uygulama durdurulursa son ölçüm turunun zamanı. Aynı anda en çok bir açık `main_reconnect` satırı vardır.
+   - `summary`: `Ana bağlantı değişti (<eski adres> → <yeni adres>); ilk 15 sn değerlendirilmedi.` (eski adres bilinmiyorsa `yok`).
+   - `evidence` anahtarları: `onceki` (`ip:port` ya da `null`), `yeni` (`ip:port`), `ilk_rtt_ms` (yeni soketin ilk rtt'si), `grace_icinde_en_yuksek_rtt_ms`, `grace_satir_sayisi` (geçiş süresinde kaydedilen satır sayısı), `grace_sonrasi_ilk_rtt_ms` (süre bittikten sonraki ilk satırın rtt'si; satır yoksa `null`). `worst_value` geçiş süresindeki en yüksek rtt'dir.
+   - Bu satır "takılma karakter geçişi miydi, yoksa gerçek donma mıydı" sorusunu sorgulamak içindir: geçişten sonra rtt normale dönüyorsa yüksek değerler geçiş etkisidir; süre bittikten sonra da yüksek kalıyorsa normal kural işler ve (kırmızı eşik aşılırsa) ayrıca bir olay açılır.
+
+Uygulama beklenmedik biçimde kapanırsa açık kalan tanılar sonraki açılışta en son ölçüm zamanıyla kapatılır; uygulama Durdur'a basılınca ya da kapanırken açık tanılar son ölçüm turunun zamanıyla kapatılır.
+
 ### `settings`: uygulama ayarları
 
 Tek satır tutar: `key='app'`, `value` = JSON metni (ölçüm aralığı, eşikler, saklama süreleri vb.). Ayarları değiştirmek için uygulamanın ayar panelini kullanın; bu tabloyu elle değiştirmeyin.
@@ -110,10 +168,11 @@ Görünümler tabloları birleştirir ve okunur sütunlar ekler. Ham tablolar ye
 
 - **`v_measurements`**: `measurements`'ın bütün sütunları + `local_time` (yerel saat), `target_name`, `target_kind`, `host`, `port`.
 - **`v_events`**: `events`'in bütün sütunları + `target_name`, `host`, `port` (hedefsiz olaylarda bu üçü `NULL`).
+- **`v_diagnostics`**: `diagnostics`'in bütün sütunları + `duration_s` (süre, saniye; tanı sürüyorsa `NULL`).
 
 ## Saklama
 
-Ölçümler varsayılan olarak 7 gün, olaylar 90 gün tutulur (ayar panelinden değişir). Eski kayıtları uygulama siler, ama bunu yalnızca ölçüm çalışırken yapar: uygulama açıldıktan sonraki ilk turda ve sonra saatte bir (Durdur ile Başlat arasında temizlik yeniden tetiklenmez; saatlik sayaç uygulama açıkken sürer). Bu yüzden çalışan bir uygulamada bu sürelerden yaklaşık bir saate kadar eski kayıt görülebilir; uygulama kapalıyken temizlik yapılmaz, uzun süre kapalı kalmış bir veritabanında sürelerden çok daha eski kayıtlar bulunabilir ve bunlar uygulama bir sonraki açıldığında ilk turda silinir. Olaylardan yalnızca bitmiş olanlar silinir.
+Ölçümler varsayılan olarak 7 gün, olaylar ve tanılar 90 gün tutulur (ayar panelinden değişir; tanılar olay saklama süresini izler). Eski kayıtları uygulama siler, ama bunu yalnızca ölçüm çalışırken yapar: uygulama açıldıktan sonraki ilk turda ve sonra saatte bir (Durdur ile Başlat arasında temizlik yeniden tetiklenmez; saatlik sayaç uygulama açıkken sürer). Bu yüzden çalışan bir uygulamada bu sürelerden yaklaşık bir saate kadar eski kayıt görülebilir; uygulama kapalıyken temizlik yapılmaz, uzun süre kapalı kalmış bir veritabanında sürelerden çok daha eski kayıtlar bulunabilir ve bunlar uygulama bir sonraki açıldığında ilk turda silinir. Olaylardan ve tanılardan yalnızca bitmiş olanlar silinir.
 
 ## Şemanın kendisi
 
@@ -136,6 +195,12 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE VIEW v_measurements AS SELECT m.*, datetime(m.ts_ms/1000, 'unixepoch', 'localtime') AS local_time,
   t.name AS target_name, t.kind AS target_kind, t.host, t.port FROM measurements m JOIN targets t ON t.id = m.target_id;
 CREATE VIEW v_events AS SELECT e.*, t.name AS target_name, t.host, t.port FROM events e LEFT JOIN targets t ON t.id = e.target_id;
+CREATE TABLE diagnostics (id INTEGER PRIMARY KEY, code TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER,
+  start_local TEXT NOT NULL, end_local TEXT, warp TEXT NOT NULL, summary TEXT NOT NULL,
+  evidence TEXT NOT NULL DEFAULT '{}', worst_value REAL);
+CREATE INDEX idx_diag_start ON diagnostics (start_ms);
+CREATE VIEW v_diagnostics AS SELECT d.*, CASE WHEN d.end_ms IS NULL THEN NULL ELSE (d.end_ms - d.start_ms) / 1000.0 END AS duration_s
+  FROM diagnostics d;
 ```
 
 ## Örnek sorgular
@@ -179,3 +244,47 @@ ORDER BY local_time, target_name;
 ```
 
 Not: `local_time` üzerindeki süzgeç indeks kullanamaz; büyük aralıklarda daha hızlı olması için `ts_ms BETWEEN ... AND ...` (milisaniye) kullanın.
+
+### 4. Tanıların oyun ana bağlantısıyla aynı zamana denk gelmesi
+
+Oyunun ana bağlantısında açılan kırmızı olaylarla zaman olarak kesişen tanılar (bir tanı sürüyorsa bitişi "şimdi" sayılır):
+
+```sql
+SELECT d.code, d.start_local AS tani_basi, d.end_local AS tani_sonu, d.warp,
+       e.metric, e.worst_value, e.start_local AS olay_basi, e.end_local AS olay_sonu
+FROM v_diagnostics d
+JOIN v_events e
+  ON e.target_name = 'Oyun ana bağlantısı' AND e.level = 'red'
+ AND e.start_ms <= COALESCE(d.end_ms, CAST(strftime('%s', 'now') AS INTEGER) * 1000)
+ AND COALESCE(e.end_ms, CAST(strftime('%s', 'now') AS INTEGER) * 1000) >= d.start_ms
+ORDER BY d.start_ms DESC, e.start_ms;
+```
+
+(Ana bağlantı hedefinin adı oluşturulduğu anda "Oyun ana bağlantısı" olarak yazılır. Hiç satır dönmüyorsa o aralıkta tanı ve ana bağlantı olayı kesişmemiştir.)
+
+### 5. `main_reconnect` satırları ile geçiş sonrası en yüksek rtt
+
+Her ana bağlantı geçişi için: geçiş süresindeki en yüksek rtt, süre bittikten sonraki ilk rtt ve süre bittikten sonraki 60 saniyedeki en yüksek rtt (boşta olmayan satırlar):
+
+```sql
+SELECT d.start_local, d.summary,
+       json_extract(d.evidence, '$.grace_icinde_en_yuksek_rtt_ms') AS grace_en_yuksek_ms,
+       json_extract(d.evidence, '$.grace_sonrasi_ilk_rtt_ms')      AS sonra_ilk_ms,
+       (SELECT MAX(m.rtt_ms) FROM v_measurements m
+         WHERE m.target_name = 'Oyun ana bağlantısı' AND m.idle = 0
+           AND m.ts_ms > d.end_ms AND m.ts_ms <= d.end_ms + 60000) AS sonraki_60sn_en_yuksek_ms
+FROM v_diagnostics d
+WHERE d.code = 'main_reconnect' AND d.end_ms IS NOT NULL
+ORDER BY d.start_ms DESC;
+```
+
+(`json_extract` JSON alanını okur. Geçişten sonraki 60 saniyede de yüksek bir rtt görünüyorsa, bu geçişten sonra bağlantı gerçekten kötü kalmıştır.)
+
+### 6. Tüm tanılar ve süreleri
+
+```sql
+SELECT code, start_local, end_local, duration_s, warp, summary
+FROM v_diagnostics
+ORDER BY start_ms DESC
+LIMIT 50;
+```

@@ -1166,6 +1166,115 @@ class DatabaseDocTest(unittest.TestCase):
         self.assertIn("en az 3 veri parçası", self.text)   # MIN_EVAL_SEGS
         self.assertEqual(monitor.MIN_EVAL_SEGS, 3)
 
+    # --- Görev 13: tanı günlüğü ve geçiş süresi belgesi koda uysun --------------------
+
+    def _doc_schema_connection(self):
+        import re
+        import sqlite3
+        block = re.search(r"```sql\nCREATE TABLE targets.*?```", self.text, re.S).group(0)
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.executescript(block.strip("`").removeprefix("sql\n"))
+        return conn
+
+    def test_documented_schema_equals_real_schema(self):
+        import tempfile
+        from pathlib import Path
+        from aion2_ag_izleyici.db import SCHEMA_VERSION, Database
+        self.assertEqual(SCHEMA_VERSION, 2)
+        self.assertIn("şu an `2`", self.text)
+        doc = self._doc_schema_connection()
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "izleyici.db")
+            try:
+                query = ("SELECT type, name FROM sqlite_master "
+                         "WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name")
+                self.assertEqual(doc.execute(query).fetchall(), db.conn.execute(query).fetchall())
+                for relation in ("diagnostics", "v_diagnostics"):
+                    self.assertEqual(
+                        doc.execute(f"PRAGMA table_info({relation})").fetchall(),
+                        db.conn.execute(f"PRAGMA table_info({relation})").fetchall(), relation)
+            finally:
+                db.close()
+
+    def test_documented_diagnostic_thresholds_match_the_code(self):
+        from aion2_ag_izleyici import diagnosis, monitor
+        self.assertEqual((diagnosis.STALL_RTT_MS, diagnosis.OPEN_AFTER_TICKS,
+                          diagnosis.CLOSE_AFTER_TICKS), (1000.0, 3, 3))
+        self.assertEqual(monitor.MAIN_GRACE_S, 15)
+        self.assertEqual(diagnosis.REFERENCE_MAX_AGE_MS, 30_000)
+        self.assertEqual(set(diagnosis.SINKHOLE_IPS), {"195.175.254.2"})
+        for text in ("rtt_ms >= 1000", "ardışık **3 ölçümdür**", "**3 tur art arda**",
+                     "ardışık **3 turdur**", "195.175.254.2", "30 saniyeye", "ilk 15 saniyesi",
+                     "game_main_port", "izleyici.db.v1-yedek", ".v1-yedek.2", "4096 bayt",
+                     "`v_diagnostics`", "### `diagnostics`", "tier = 'unknown'"):
+            self.assertIn(text, self.text)
+        for code in (diagnosis.CODE_TCP_STALL, diagnosis.CODE_DNS_SINKHOLE,
+                     diagnosis.CODE_LAN_DOWN, diagnosis.CODE_MAIN_RECONNECT):
+            self.assertIn(f"`{code}`", self.text)
+
+    def test_documented_summaries_and_evidence_keys_match_real_rows(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from aion2_ag_izleyici.db import Database
+        from aion2_ag_izleyici.diagnosis import DiagnosisTracker, ProbeView, TickView
+
+        def probe(i, name, host, ok=True, rtt=10.0):
+            return ProbeView(i, name, host, ok, rtt if ok else None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "izleyici.db")
+            try:
+                tracker = DiagnosisTracker(db)
+                dns = (probe(2, "DNS", "1.1.1.1"),)
+                for n in range(3):
+                    tracker.observe(TickView(1000 + n, "connected", probe(1, "Router", "192.168.1.1", False),
+                                             (), dns, {"a.example": "195.175.254.2"}))
+                for n in range(3):
+                    tracker.observe(TickView(5000 + n, "connected", probe(1, "Router", "192.168.1.1"),
+                                             (probe(3, "Discord", "gateway.discord.gg", True, 3000.0),),
+                                             dns, {}))
+                tracker.main_reconnect_start("k", 9000, "connected", "a:1", "b:1", 100.0, 15)
+                tracker.main_reconnect_end("k", 9100, 5.0)
+                rows = {r["code"]: r for r in db.diagnostics_between(0, 10**13)}
+            finally:
+                db.close()
+        self.assertEqual(set(rows), {"tcp_stall_udp_ok", "dns_sinkhole", "lan_down",
+                                     "main_reconnect"})
+        templates = {
+            "tcp_stall_udp_ok": "TCP bağlantıları takılıyor ama router ve UDP DNS normal "
+                                "(WARP durumu: <durum>).",
+            "lan_down": "Router art arda 3 turdur yanıt vermiyor (WARP durumu: <durum>).",
+            "dns_sinkhole": "Ad çözümü engelleme sayfası adresine yönleniyor: <ad> → <adres>.",
+            "main_reconnect": "Ana bağlantı değişti (<eski adres> → <yeni adres>); "
+                              "ilk 15 sn değerlendirilmedi.",
+        }
+        for code, template in templates.items():
+            self.assertIn(template, self.text, code)
+        self.assertEqual(rows["tcp_stall_udp_ok"]["summary"], templates["tcp_stall_udp_ok"]
+                         .replace("<durum>", "Bağlı"))
+        self.assertEqual(rows["lan_down"]["summary"], templates["lan_down"].replace("<durum>", "Bağlı"))
+        self.assertEqual(rows["dns_sinkhole"]["summary"], templates["dns_sinkhole"]
+                         .replace("<ad>", "a.example").replace("<adres>", "195.175.254.2"))
+        self.assertEqual(rows["main_reconnect"]["summary"], templates["main_reconnect"]
+                         .replace("<eski adres>", "a:1").replace("<yeni adres>", "b:1"))
+
+        def keys(value):
+            found = set()
+            if isinstance(value, dict):
+                for k, v in value.items():
+                    found.add(k)
+                    found |= keys(v)
+            elif isinstance(value, list):
+                for v in value:
+                    found |= keys(v)
+            return found
+
+        for code, row in rows.items():
+            for key in keys(json.loads(row["evidence"])):
+                self.assertIn(f"`{key}`", self.text, (code, key))
+
 
 if __name__ == "__main__":
     unittest.main()

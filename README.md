@@ -95,6 +95,8 @@ Eşikleri (gecikme 100/200 ms, paket kaybı %1/%10, titreme 30/50 ms varsayılan
 
 Dosyanın içindeki tabloların anlamı `docs/veritabani.md` belgesinde anlatılır. Ölçümler varsayılan olarak 7 gün, olaylar 90 gün saklanır; eskiler kendiliğinden silinir.
 
+Uygulama ayrıca bir tanı günlüğü tutar: ağ sorunlarının deseni (ne zaman başladı, ne zaman bitti, WARP durumu neydi) arayüzde görünmez, yalnızca aynı veritabanındaki `diagnostics` tablosunda durur; tanı satırları olaylarla aynı süre (90 gün) saklanır. Oyunun ana bağlantısı yeni bir sokete geçtiğinde yeni bağlantının ilk 15 saniyesi kaydedilir ama kötü sayılmaz ve olay üretmez; çünkü yeni soketin ölçüm değerleri bu sürede güvenilir değildir. Uygulamanın yeni sürümü eski veritabanını ilk açışında yanına `izleyici.db.v1-yedek` adıyla bir yedek kopya alır.
+
 Uygulamanın günlük dosyası (uygulamanın tuttuğu not defteri) ve çalışırken tuttuğu küçük süreç numarası dosyası `~/.local/state/aion2-ag-izleyici/` klasöründedir. Bir sorun olursa iki dosyaya bak: `izleyici-baslatma.log` son açılış denemesinin hata mesajlarını tutar (her açılışta sıfırlanır), `izleyici.log` uygulamanın çalışırken yazdığı notları ve hataları tutar.
 
 ## Uygulama neye dokunmaz
