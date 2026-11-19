@@ -1,0 +1,386 @@
+"""Ölçüm döngüsü testleri. Yalnızca sahte okuyucular kullanılır; gerçek ağ yoktur."""
+
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from aion2_ag_izleyici.db import Database
+from aion2_ag_izleyici.monitor import (ACTIVE_MIN_INTERVAL_S, WARP_REFRESH_S, Monitor,
+                                       Readers)
+from aion2_ag_izleyici.probes import ProbeResult, Resolver
+from aion2_ag_izleyici.settings import merge_settings
+
+FIXTURE = (Path(__file__).parent / "fixtures" / "ss_tinp_sample.txt").read_text(encoding="utf-8")
+MAIN_IP, TLS_IP, IDLE_IP = "193.202.112.94", "20.113.126.57", "216.107.254.84"
+GAME_IPS = {MAIN_IP, TLS_IP, IDLE_IP}
+DISCORD_IP = "162.159.135.232"
+
+
+def _without_peer(text: str, ip: str) -> str:
+    """Fixture'dan bir karşı adresin başlık ve ayrıntı satırlarını çıkarır."""
+    out, skip = [], False
+    for line in text.splitlines():
+        if line[:1] not in " \t":
+            skip = ip in line
+        if not skip:
+            out.append(line)
+    return "\n".join(out) + "\n"
+
+
+class MonitorTestBase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.db = Database(Path(self._tmp.name) / "izleyici.db")
+        self.addCleanup(self.db.close)
+        self.ss_text = FIXTURE
+        self.warp_state = "connected"
+        self.tcp_rtt = 10.0
+        self.calls = {"tcp": [], "dns": [], "icmp": []}
+        self.dns_fail = {}          # ip -> kalan "başarısız" yanıt sayısı sırası
+        self.resolve_map = {"gateway.discord.gg": DISCORD_IP}
+        self.now = 1_000_000.0
+        self.mon = Monitor(self.db, self._readers(), clock=lambda: self.now)
+        self.mon.ensure_default_targets()
+
+    def _readers(self) -> Readers:
+        def tcp(ip, port):
+            self.calls["tcp"].append(ip)
+            return ProbeResult(True, self.tcp_rtt, None)
+
+        def dns(ip):
+            self.calls["dns"].append(ip)
+            queue = self.dns_fail.get(ip)
+            if queue and queue.pop(0):
+                return ProbeResult(False, None, "zaman aşımı")
+            return ProbeResult(True, 10.0, None)
+
+        def icmp(ip):
+            self.calls["icmp"].append(ip)
+            return ProbeResult(True, 10.0, None)
+
+        def resolve_fn(host, *_args):
+            ip = self.resolve_map.get(host)
+            if ip is None:
+                raise OSError("çözülemedi")
+            return [(2, 1, 6, "", (ip, 0))]
+
+        return Readers(ss=lambda: self.ss_text, gateway=lambda: "192.168.1.1",
+                       warp=lambda: self.warp_state, tcp=tcp, dns=dns, icmp=icmp,
+                       resolver=Resolver(resolve_fn=resolve_fn))
+
+    def tick(self, advance: float = ACTIVE_MIN_INTERVAL_S):
+        """Saati ilerletip bir tur çalıştırır."""
+        self.now += advance
+        return self.mon.tick()
+
+    def tid(self, host, kind=None):
+        [t] = [t for t in self.db.list_targets(include_disabled=True)
+               if t["host"] == host and (kind is None or t["kind"] == kind)]
+        return t["id"]
+
+    def row_for(self, rows, host, kind=None):
+        [row] = [r for r in rows if r.target_id == self.tid(host, kind)]
+        return row
+
+    def events(self, metric=None):
+        evs = self.db.events_between(0, 10**13)
+        return [e for e in evs if metric is None or e["metric"] == metric]
+
+
+class MonitorTickTest(MonitorTestBase):
+    def test_tick_records_game_and_default_targets(self):
+        rows = self.tick()
+        names = {t["name"] for t in self.db.list_targets()}
+        self.assertTrue({"Oyun ana bağlantısı", "Discord", "Ev router'ı"} <= names)
+        main = self.row_for(rows, MAIN_IP)
+        self.assertEqual((main.rtt_ms, main.jitter_ms, main.retrans_total),
+                         (20.677, 13.198, 1))
+        self.assertEqual(main.warp, "connected")
+        self.assertEqual(len(self.db.series_since(0)), len(rows))
+
+    def test_default_targets_use_expected_kinds(self):
+        by_name = {t["name"]: t for t in self.db.list_targets()}
+        self.assertEqual(by_name["Ev router'ı"]["kind"], "icmp")
+        self.assertEqual(by_name["Ev router'ı"]["host"], "192.168.1.1")
+        self.assertEqual(by_name["Discord"]["kind"], "tcp")
+        self.assertEqual(by_name["Discord"]["port"], 443)
+        self.assertEqual({t["source"] for t in by_name.values()}, {"default"})
+
+    def test_game_peers_never_probed(self):
+        for _ in range(3):
+            self.tick()
+        probed = set(self.calls["tcp"]) | set(self.calls["dns"]) | set(self.calls["icmp"])
+        self.assertTrue(probed)
+        self.assertFalse(probed & GAME_IPS)
+
+    def test_tick_without_game_keeps_other_targets(self):
+        self.ss_text = ""
+        rows = self.tick()
+        hosts = {t["id"]: t["host"] for t in self.db.list_targets()}
+        probed_hosts = {hosts[r.target_id] for r in rows}
+        self.assertEqual(probed_hosts, {"192.168.1.1", "1.1.1.1", "8.8.8.8", "gateway.discord.gg"})
+        self.assertFalse(any(t["kind"] == "game"
+                             for t in self.db.list_targets() if t["id"] in {r.target_id for r in rows}))
+
+    def test_idle_game_socket_not_evaluated(self):
+        self.tick()
+        second = self.tick()
+        idle = self.row_for(second, IDLE_IP)
+        self.assertTrue(idle.idle)
+        self.assertEqual(idle.tier, "idle")
+        self.assertEqual(idle.lastrcv_ms, 31593)
+        self.assertEqual(self.events(), [])
+        self.assertFalse(self.row_for(second, MAIN_IP).idle)
+
+    def test_idle_socket_on_first_observation_is_idle(self):
+        rows = self.tick()
+        self.assertTrue(self.row_for(rows, IDLE_IP).idle)
+        self.assertTrue(self.row_for(rows, TLS_IP).idle)
+        self.assertEqual(self.events(), [])
+
+    def test_idle_socket_with_new_data_is_evaluated(self):
+        self.tick()
+        self.ss_text = FIXTURE.replace("data_segs_out:10 ", "data_segs_out:12 ")
+        row = self.row_for(self.tick(), IDLE_IP)
+        self.assertFalse(row.idle)
+        self.assertNotEqual(row.tier, "idle")
+
+    def test_passive_loss_from_retrans_delta(self):
+        self.tick()
+        self.ss_text = (FIXTURE.replace(" retrans:0/1 ", " retrans:0/3 ")
+                        .replace("data_segs_out:32614", "data_segs_out:32814"))
+        main = self.row_for(self.tick(), MAIN_IP)
+        self.assertEqual(main.loss_pct, 1.0)
+        self.assertEqual(main.retrans_total, 3)
+
+    def test_socket_change_resets_deltas(self):
+        self.tick()
+        self.ss_text = (FIXTURE.replace("172.16.0.2:48702", "172.16.0.2:48999")
+                        .replace(" retrans:0/1 ", " retrans:0/9 "))
+        main = self.row_for(self.tick(), MAIN_IP)
+        self.assertIsNone(main.loss_pct)  # yeni soket: fark sıfırdan başlar
+
+    def test_main_connection_lost_event(self):
+        self.tick()
+        self.ss_text = _without_peer(FIXTURE, MAIN_IP)
+        rows = self.tick()
+        [event] = self.events("connection")
+        self.assertIn("Oyun ana bağlantısı kapandı", event["detail"])
+        self.assertIn(MAIN_IP, event["detail"])
+        self.assertEqual(event["target_id"], self.tid(MAIN_IP))
+        self.assertNotIn(self.tid(MAIN_IP), {r.target_id for r in rows})
+        self.tick()
+        self.assertEqual(len(self.events("connection")), 1)  # tekrar yazılmaz
+
+    def test_warp_change_event(self):
+        first = self.tick()
+        self.warp_state = "disconnected"
+        self.now += WARP_REFRESH_S
+        rows = self.mon.tick()
+        [event] = self.events("warp")
+        self.assertEqual(event["detail"], "WARP durumu: Bağlı → Bağlı değil")
+        self.assertIsNone(event["target_id"])
+        self.assertEqual({r.warp for r in first}, {"connected"})
+        self.assertEqual({r.warp for r in rows}, {"disconnected"})
+        self.assertEqual(self.mon.warp_status(), "disconnected")
+
+    def test_warp_not_reread_before_refresh_interval(self):
+        self.tick()
+        self.warp_state = "disconnected"
+        rows = self.tick(advance=2.0)
+        self.assertEqual({r.warp for r in rows}, {"connected"})
+        self.assertEqual(self.events("warp"), [])
+
+
+class MonitorActiveTest(MonitorTestBase):
+    def test_active_rate_limit(self):
+        self.mon.update_settings({"interval_s": 1})
+        self.tick(advance=1)
+        self.tick(advance=1)
+        self.assertEqual(self.calls["tcp"].count(DISCORD_IP), 1)
+        self.assertEqual(self.calls["icmp"].count("192.168.1.1"), 2)
+
+    def test_public_target_probed_again_after_min_interval(self):
+        self.tick()
+        self.tick()
+        self.assertEqual(self.calls["tcp"].count(DISCORD_IP), 2)
+
+    def test_active_probe_skips_game_peer_ip(self):
+        self.resolve_map["gateway.discord.gg"] = MAIN_IP
+        rows = self.tick()
+        self.assertNotIn(MAIN_IP, self.calls["tcp"])
+        self.assertNotIn(self.tid("gateway.discord.gg"), {r.target_id for r in rows})
+
+    def test_unresolvable_host_writes_failed_row(self):
+        del self.resolve_map["gateway.discord.gg"]
+        row = self.row_for(self.tick(), "gateway.discord.gg")
+        self.assertFalse(row.ok)
+        self.assertIsNone(row.rtt_ms)
+        self.assertEqual(self.calls["tcp"], [])
+
+    def test_failed_probe_counts_as_loss(self):
+        self.dns_fail["1.1.1.1"] = [False, True, False, False]
+        rows = [self.row_for(self.tick(), "1.1.1.1") for _ in range(4)]
+        self.assertFalse(rows[1].ok)
+        self.assertIsNone(rows[1].rtt_ms)
+        self.assertEqual(rows[3].loss_pct, 25.0)
+
+    def test_red_latency_opens_event(self):
+        self.tcp_rtt = 900.0
+        rows = self.tick()
+        self.assertEqual(self.row_for(rows, "gateway.discord.gg").tier, "red")
+        [event] = self.events("latency_ms")
+        self.assertIsNone(event["end_ms"])
+        self.tcp_rtt = 10.0
+        self.tick()
+        [event] = self.events("latency_ms")
+        self.assertIsNotNone(event["end_ms"])
+
+    def test_probe_exception_becomes_failed_probe(self):
+        def boom(ip, port):
+            raise ValueError("beklenmedik")
+        self.mon._readers.tcp = boom
+        with self.assertLogs("aion2_ag_izleyici", level="ERROR"):
+            rows = self.tick()
+        discord = self.row_for(rows, "gateway.discord.gg")
+        self.assertFalse(discord.ok)
+        self.assertEqual(len(rows), 7)  # 3 oyun + 4 aktif hedef; diğerleri yine ölçüldü
+        self.assertTrue(self.row_for(rows, "1.1.1.1").ok)
+
+    def test_game_peer_targets_are_not_upserted_every_tick(self):
+        self.tick()
+        with mock.patch.object(self.db, "upsert_target", wraps=self.db.upsert_target) as spy:
+            self.tick()
+            self.tick()
+        spy.assert_not_called()
+
+    def test_per_tick_writes_are_single_insert_and_mark_seen(self):
+        self.tick()
+        with mock.patch.object(self.db, "insert_measurements",
+                               wraps=self.db.insert_measurements) as ins, \
+                mock.patch.object(self.db, "mark_seen", wraps=self.db.mark_seen) as seen:
+            rows = self.tick()
+        ins.assert_called_once()
+        seen.assert_called_once()
+        self.assertEqual(len(ins.call_args.args[0]), len(rows))
+
+
+class MonitorTargetsTest(MonitorTestBase):
+    def test_manual_target_rejects_game_peer(self):
+        self.tick()
+        with self.assertRaises(ValueError) as ctx:
+            self.mon.add_manual_target("tcp", MAIN_IP, 13328, "")
+        self.assertIn("pasif", str(ctx.exception))
+
+    def test_manual_target_rejects_name_resolving_to_game_peer(self):
+        self.tick()
+        self.resolve_map["oyun.example.com"] = IDLE_IP
+        with self.assertRaises(ValueError) as ctx:
+            self.mon.add_manual_target("tcp", "oyun.example.com", 443, "x")
+        self.assertIn("pasif", str(ctx.exception))
+
+    def test_manual_target_validation(self):
+        for port in (0, 70000, None, True, "443"):
+            with self.assertRaises(ValueError) as ctx:
+                self.mon.add_manual_target("tcp", "example.com", port, "")
+            self.assertEqual(str(ctx.exception), "Geçersiz adres veya port.")
+        tid = self.mon.add_manual_target("tcp", "example.com", 443, "")
+        self.assertIsInstance(tid, int)
+        added = [t for t in self.db.list_targets() if t["id"] == tid][0]
+        self.assertEqual((added["name"], added["source"]), ("example.com:443", "manual"))
+
+    def test_manual_target_invalid_hosts(self):
+        for host in ("", " ", "a b", "ünlü.example.com", "999.1.1.1", "-x.com", "a..b",
+                     "::1", "x" * 300, None, 5):
+            with self.assertRaises(ValueError, msg=repr(host)) as ctx:
+                self.mon.add_manual_target("icmp", host, None, "")
+            self.assertEqual(str(ctx.exception), "Geçersiz adres veya port.")
+        with self.assertRaises(ValueError):
+            self.mon.add_manual_target("udp", "example.com", 53, "")
+
+    def test_manual_dns_target_ignores_port_and_uses_name(self):
+        tid = self.mon.add_manual_target("dns", "9.9.9.9", 53, "Quad9")
+        added = [t for t in self.db.list_targets() if t["id"] == tid][0]
+        self.assertEqual((added["name"], added["port"]), ("Quad9", None))
+        rows = self.tick()
+        self.assertIn(tid, {r.target_id for r in rows})
+        self.assertIn("9.9.9.9", self.calls["dns"])
+
+
+class MonitorSettingsTest(MonitorTestBase):
+    def test_settings_default_and_update_roundtrip(self):
+        self.assertEqual(self.mon.settings(), merge_settings({}))
+        new = self.mon.update_settings({"interval_s": 5})
+        self.assertEqual(new["interval_s"], 5)
+        self.assertEqual(self.mon.settings()["interval_s"], 5)
+        self.assertEqual(self.db.get_setting_blob()["interval_s"], 5)
+
+    def test_corrupt_settings_blob_falls_back_to_defaults(self):
+        for blob in (["liste"], {"thresholds": {"latency_ms": 5}}, {"interval_s": "x"}):
+            self.db.save_setting_blob(blob)
+            with self.assertLogs("aion2_ag_izleyici", level="WARNING"):
+                self.assertEqual(self.mon.settings(), merge_settings({}))
+        with self.assertLogs("aion2_ag_izleyici", level="WARNING"):
+            self.assertTrue(self.tick())  # tur çökmeden çalışır
+
+    def test_unreadable_settings_json_falls_back(self):
+        with mock.patch.object(self.db, "get_setting_blob", side_effect=ValueError("bozuk")):
+            with self.assertLogs("aion2_ag_izleyici", level="WARNING"):
+                self.assertEqual(self.mon.settings(), merge_settings({}))
+
+
+class MonitorLifecycleTest(MonitorTestBase):
+    def test_start_stop_thread(self):
+        ticked = threading.Event()
+        self.mon._readers.ss = lambda: (ticked.set(), "")[1]
+        self.mon.start()
+        self.addCleanup(self.mon.stop)
+        self.assertTrue(self.mon.is_running())
+        self.assertTrue(ticked.wait(2.0))
+        started = time.monotonic()
+        self.mon.stop()
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertFalse(self.mon.is_running())
+
+    def test_loop_survives_tick_errors(self):
+        second_tick = threading.Event()
+        calls = []
+
+        def flaky_tick(_self):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("tur patladı")
+            second_tick.set()
+            return []
+
+        fast = {**merge_settings({}), "interval_s": 0.02}
+        with mock.patch.object(Monitor, "tick", flaky_tick), \
+                mock.patch.object(Monitor, "settings", return_value=fast), \
+                self.assertLogs("aion2_ag_izleyici", level="ERROR"):
+            self.mon.start()
+            self.assertTrue(second_tick.wait(2.0))  # hata sonrası döngü sürdü
+            self.mon.stop()
+        self.assertFalse(self.mon.is_running())
+
+    def test_dangling_events_closed_on_init(self):
+        tid = self.tid("1.1.1.1")
+        self.db.open_event(tid, "latency_ms", "red", 1000, 300.0, 200.0, "")
+        self.assertIsNone(self.events("latency_ms")[0]["end_ms"])
+        Monitor(self.db, self._readers(), clock=lambda: self.now)
+        self.assertIsNotNone(self.events("latency_ms")[0]["end_ms"])
+
+    def test_shutdown_closes_open_events(self):
+        self.tcp_rtt = 900.0
+        self.tick()
+        self.assertIsNone(self.events("latency_ms")[0]["end_ms"])
+        self.mon.shutdown()
+        self.assertIsNotNone(self.events("latency_ms")[0]["end_ms"])
+        self.assertFalse(self.mon.is_running())
+
+
+if __name__ == "__main__":
+    unittest.main()

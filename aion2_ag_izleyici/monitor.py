@@ -1,0 +1,447 @@
+"""Ölçüm döngüsü: pasif oyun izleme ve oyun dışı hedeflerin aktif ölçümü.
+
+Güvenlik kuralı: oyunun kendi soketlerinin IP adreslerine hiçbir aktif ölçüm
+yapılmaz; oyun bağlantıları yalnızca `ss` çıktısından pasif okunur. Bu modül
+sadece ölçer ve okur; ağ yapılandırmasını değiştirmez.
+"""
+
+import ipaddress
+import logging
+import re
+import threading
+import time
+from collections import deque
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Optional
+
+from .db import Database, MeasurementRow
+from .events import EventTracker
+from .probes import (ProbeResult, Resolver, dns_udp_probe, icmp_probe,
+                     tcp_connect_probe)
+from .settings import apply_update, merge_settings
+from .ss_parser import find_game_sockets, parse_ss_tinp
+from .stats import (JITTER_WINDOW, LOSS_WINDOW, classify, jitter_ms, loss_pct,
+                    passive_loss_pct, worst_tier)
+from .system_readers import read_default_gateway, read_ss, read_warp_status
+
+log = logging.getLogger("aion2_ag_izleyici")
+
+ACTIVE_MIN_INTERVAL_S = 2.0
+IDLE_LASTRCV_MS = 10_000
+WARP_REFRESH_S = 5.0
+PURGE_EVERY_S = 3600
+
+_MAX_WORKERS = 4
+_STOP_JOIN_S = 1.0
+_GAME_IP_MESSAGE = ("Bu adres oyunun kendi bağlantısı; oyun bağlantıları "
+                    "yalnızca pasif izlenir.")
+_INVALID_MESSAGE = "Geçersiz adres veya port."
+_WARP_LABELS = {"connected": "Bağlı", "disconnected": "Bağlı değil",
+                "connecting": "Bağlanıyor", "unknown": "Bilinmiyor"}
+_HOSTNAME_LABEL_RE = re.compile(r"^[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?$")
+_METRIC_KEYS = (("latency_ms", "rtt_ms"), ("loss_pct", "loss_pct"),
+                ("jitter_ms", "jitter_ms"))
+
+
+@dataclass
+class Readers:
+    """Sistemden okuyan işlevler; testler bunların sahtelerini verir."""
+    ss: Callable[[], str] = read_ss
+    gateway: Callable[[], Optional[str]] = read_default_gateway
+    warp: Callable[[], str] = read_warp_status
+    tcp: Callable[[str, int], ProbeResult] = tcp_connect_probe
+    dns: Callable[[str], ProbeResult] = dns_udp_probe
+    icmp: Callable[[str], ProbeResult] = icmp_probe
+    resolver: Resolver = field(default_factory=Resolver)
+
+
+@dataclass
+class _Sample:
+    """Bir hedefin bu turdaki ölçümü; sınıflandırmadan önceki ham hâl."""
+    target_id: int
+    ok: bool
+    rtt_ms: Optional[float]
+    jitter_ms: Optional[float]
+    loss_pct: Optional[float]
+    idle: bool = False
+    rttvar_ms: Optional[float] = None
+    retrans_total: Optional[int] = None
+    data_segs_out: Optional[int] = None
+    lastrcv_ms: Optional[int] = None
+
+
+@dataclass
+class _SocketState:
+    """Bir oyun soketinin sayaç geçmişi; 4'lü değişirse sıfırdan başlar."""
+    four_tuple: tuple
+    retrans: int
+    data_segs: int
+    deltas: deque = field(default_factory=lambda: deque(maxlen=LOSS_WINDOW))
+
+
+@dataclass
+class _ActiveState:
+    oks: deque = field(default_factory=lambda: deque(maxlen=LOSS_WINDOW))
+    rtts: deque = field(default_factory=lambda: deque(maxlen=JITTER_WINDOW))
+    last_probe_s: Optional[float] = None
+
+
+def _is_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _settings_usable(s: dict) -> bool:
+    """merge_settings'in doğrulamadığı alanların tur için kullanılabilirliği."""
+    try:
+        if not _is_number(s["interval_s"]) or s["interval_s"] <= 0:
+            return False
+        for metric, _ in _METRIC_KEYS:
+            limits = s["thresholds"][metric]
+            if not (_is_number(limits["yellow"]) and _is_number(limits["red"])):
+                return False
+        retention = s["retention_days"]
+        if not (_is_number(retention["measurements"]) and _is_number(retention["events"])):
+            return False
+        names = s["game_process_names"]
+        return (isinstance(names, list) and all(isinstance(n, str) for n in names)
+                and isinstance(s["game_main_port"], int))
+    except (KeyError, TypeError):
+        return False
+
+
+def _valid_host(host) -> bool:
+    if not isinstance(host, str) or not host or not host.isascii():
+        return False
+    if any(ch.isspace() for ch in host):
+        return False
+    try:
+        return ipaddress.ip_address(host).version == 4
+    except ValueError:
+        pass
+    labels = host.split(".")
+    if len(host) > 253 or not all(_HOSTNAME_LABEL_RE.match(p) for p in labels):
+        return False
+    return not all(p.isdigit() for p in labels)  # "999.1.1.1" gibi sahte IP'ler
+
+
+def _is_private(ip: str) -> bool:
+    try:
+        return ipaddress.ip_address(ip).is_private
+    except ValueError:
+        return False
+
+
+class Monitor:
+    def __init__(self, db: Database, readers: Optional[Readers] = None,
+                 clock: Callable[[], float] = time.time):
+        self._db = db
+        self._readers = readers if readers is not None else Readers()
+        self._clock = clock
+        self._events = EventTracker(db)
+        self._state_lock = threading.RLock()   # önbellekler ve oyun IP kümesi
+        self._tick_lock = threading.Lock()     # turlar birbirini beklesin
+        self._target_ids: dict[tuple, int] = {}
+        self._game_ips: set[str] = set()
+        self._socket_state: dict[tuple[str, int], _SocketState] = {}
+        self._main_keys: dict[tuple[str, int], int] = {}
+        self._active_state: dict[int, _ActiveState] = {}
+        self._warp: Optional[str] = None
+        self._warp_read_s: Optional[float] = None
+        self._last_purge_s: Optional[float] = None
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        for target in db.list_targets(include_disabled=True):
+            self._remember(target["kind"], target["host"], target["port"], target["id"])
+        db.close_dangling_events()
+
+    # --- ayarlar ----------------------------------------------------------
+
+    def settings(self) -> dict:
+        try:
+            stored = self._db.get_setting_blob()
+            if not isinstance(stored, dict):
+                raise ValueError("kayıtlı ayar bir sözlük değil")
+            merged = merge_settings(stored)
+            if not _settings_usable(merged):
+                raise ValueError("kayıtlı ayar kullanılamaz durumda")
+            return merged
+        except Exception as exc:
+            log.warning("Kayıtlı ayarlar okunamadı, varsayılanlar kullanılıyor: %s", exc)
+            return merge_settings({})
+
+    def update_settings(self, update: dict) -> dict:
+        new = apply_update(self.settings(), update)
+        self._db.save_setting_blob(new)
+        return new
+
+    # --- hedefler ---------------------------------------------------------
+
+    def _remember(self, kind: str, host: str, port: Optional[int], target_id: int) -> None:
+        with self._state_lock:
+            self._target_ids[(kind, host, port)] = target_id
+            if kind == "game":
+                self._game_ips.add(host)
+
+    def _target_id(self, kind: str, host: str, port: Optional[int],
+                   name: str, source: str) -> int:
+        """Bilinen hedef için veritabanına yazmadan, yeni hedef için upsert ile id verir."""
+        with self._state_lock:
+            known = self._target_ids.get((kind, host, port))
+        if known is not None:
+            return known
+        target_id = self._db.upsert_target(kind, host, port, name, source)
+        self._remember(kind, host, port, target_id)
+        return target_id
+
+    def ensure_default_targets(self) -> None:
+        try:
+            gateway = self._readers.gateway()
+        except Exception:
+            log.exception("Varsayılan ağ geçidi okunamadı")
+            gateway = None
+        if gateway:
+            self._target_id("icmp", gateway, None, "Ev router'ı", "default")
+        self._target_id("dns", "1.1.1.1", None, "İnternet referansı (Cloudflare DNS)", "default")
+        self._target_id("dns", "8.8.8.8", None, "İnternet referansı (Google DNS)", "default")
+        self._target_id("tcp", "gateway.discord.gg", 443, "Discord", "default")
+
+    def add_manual_target(self, kind: str, host: str, port: Optional[int], name: str) -> int:
+        if kind not in ("tcp", "dns", "icmp") or not _valid_host(host):
+            raise ValueError(_INVALID_MESSAGE)
+        if kind == "tcp":
+            if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+                raise ValueError(_INVALID_MESSAGE)
+        else:
+            port = None
+        if not isinstance(name, str):
+            raise ValueError(_INVALID_MESSAGE)
+        ip = self._resolve(host)
+        with self._state_lock:
+            if ip is not None and ip in self._game_ips:
+                raise ValueError(_GAME_IP_MESSAGE)
+        label = name.strip() or (f"{host}:{port}" if port is not None else host)
+        return self._target_id(kind, host, port, label, "manual")
+
+    def _resolve(self, host: str) -> Optional[str]:
+        try:
+            return self._readers.resolver.resolve(host)
+        except Exception:
+            log.exception("Ad çözülemedi: %r", host)
+            return None
+
+    # --- tur --------------------------------------------------------------
+
+    def tick(self) -> list[MeasurementRow]:
+        with self._tick_lock:
+            now_s = self._clock()
+            now_ms = int(now_s * 1000)
+            cfg = self.settings()
+            warp = self._read_warp(now_s, now_ms)
+            samples = self._game_samples(now_ms, cfg)
+            samples += self._active_samples(now_s, self._list_active_targets())
+            rows = self._evaluate(samples, now_ms, warp, cfg)
+            self._persist(rows, now_s, now_ms, cfg)
+            return rows
+
+    def _read_warp(self, now_s: float, now_ms: int) -> str:
+        if self._warp is None or now_s - self._warp_read_s >= WARP_REFRESH_S:
+            try:
+                status = self._readers.warp()
+            except Exception:
+                log.exception("WARP durumu okunamadı")
+                status = "unknown"
+            previous, self._warp, self._warp_read_s = self._warp, status, now_s
+            if previous is not None and previous != status:
+                detail = (f"WARP durumu: {_WARP_LABELS.get(previous, previous)}"
+                          f" → {_WARP_LABELS.get(status, status)}")
+                self._safe_events(self._events.instant, None, "warp", now_ms, detail)
+        return self._warp
+
+    def _safe_events(self, fn, *args) -> None:
+        try:
+            fn(*args)
+        except Exception:
+            log.exception("Olay kaydı yazılamadı")
+
+    # oyun (pasif)
+
+    def _game_samples(self, now_ms: int, cfg: dict) -> list[_Sample]:
+        try:
+            text = self._readers.ss()
+            sockets = find_game_sockets(parse_ss_tinp(text), cfg["game_process_names"])
+        except Exception:
+            log.exception("ss çıktısı işlenemedi")
+            sockets = {}
+        main_port = cfg["game_main_port"]
+        samples, current_main = [], {}
+        for (ip, port), sock in sockets.items():
+            name = "Oyun ana bağlantısı" if port == main_port else "Oyun bağlantısı"
+            target_id = self._target_id("game", ip, port, name, "auto")
+            samples.append(self._game_sample(target_id, sock))
+            if port == main_port:
+                current_main[(ip, port)] = target_id
+        for key, target_id in self._main_keys.items():
+            if key not in current_main:
+                self._safe_events(self._events.instant, target_id, "connection", now_ms,
+                                  f"Oyun ana bağlantısı kapandı: {key[0]}:{key[1]}")
+                self._safe_events(self._events.close_target, target_id, now_ms)
+        self._main_keys = current_main
+        self._socket_state = {k: v for k, v in self._socket_state.items() if k in sockets}
+        return samples
+
+    def _game_sample(self, target_id: int, sock) -> _Sample:
+        key = (sock.peer_ip, sock.peer_port)
+        four_tuple = (sock.local_ip, sock.local_port, sock.peer_ip, sock.peer_port)
+        state = self._socket_state.get(key)
+        data_delta = None
+        if state is None or state.four_tuple != four_tuple:
+            state = _SocketState(four_tuple, sock.retrans_total, sock.data_segs_out)
+            self._socket_state[key] = state
+        else:
+            data_delta = max(0, sock.data_segs_out - state.data_segs)
+            retrans_delta = max(0, sock.retrans_total - state.retrans)
+            state.deltas.append((retrans_delta, data_delta))
+            state.retrans, state.data_segs = sock.retrans_total, sock.data_segs_out
+        # İlk gözlemde fark yoktur (None); o zaman yalnızca lastrcv'ye bakılır, böylece
+        # uzun süredir sessiz bir soketin eski RTT değerleri sahte olay açmaz.
+        idle = (data_delta in (0, None) and sock.lastrcv_ms is not None
+                and sock.lastrcv_ms > IDLE_LASTRCV_MS)
+        return _Sample(target_id, True, sock.rtt_ms, sock.rttvar_ms,
+                       passive_loss_pct(list(state.deltas)), idle, sock.rttvar_ms,
+                       sock.retrans_total, sock.data_segs_out, sock.lastrcv_ms)
+
+    # aktif hedefler
+
+    def _list_active_targets(self) -> list[dict]:
+        targets = self._db.list_targets()
+        for t in targets:
+            self._remember(t["kind"], t["host"], t["port"], t["id"])
+        return [t for t in targets if t["kind"] != "game"]
+
+    def _active_samples(self, now_s: float, targets: list[dict]) -> list[_Sample]:
+        with self._state_lock:
+            game_ips = set(self._game_ips)
+        self._active_state = {t["id"]: self._active_state.get(t["id"], _ActiveState())
+                              for t in targets}
+        samples, due = [], []
+        for t in targets:
+            state = self._active_state[t["id"]]
+            ip = self._resolve(t["host"])
+            if ip is not None and ip in game_ips:
+                continue  # oyun adreslerine aktif ölçüm yapılmaz
+            if ((ip is None or not _is_private(ip)) and state.last_probe_s is not None
+                    and now_s - state.last_probe_s < ACTIVE_MIN_INTERVAL_S):
+                continue
+            state.last_probe_s = now_s
+            if ip is None:
+                samples.append(self._record(t["id"], state, ProbeResult(False, None, "ad çözülemedi")))
+            else:
+                due.append((t, ip, state))
+        if due:
+            with ThreadPoolExecutor(max_workers=_MAX_WORKERS) as pool:
+                results = list(pool.map(lambda d: self._probe(d[0], d[1]), due))
+            samples += [self._record(t["id"], state, result)
+                        for (t, _ip, state), result in zip(due, results)]
+        return samples
+
+    def _probe(self, target: dict, ip: str) -> ProbeResult:
+        """Tek ölçüm; beklenmeyen istisna başarısız ölçüme çevrilir."""
+        try:
+            kind = target["kind"]
+            if kind == "tcp" and target["port"] is not None:
+                return self._readers.tcp(ip, target["port"])
+            if kind == "dns":
+                return self._readers.dns(ip)
+            if kind == "icmp":
+                return self._readers.icmp(ip)
+            return ProbeResult(False, None, "geçersiz hedef")
+        except Exception:
+            log.exception("Ölçüm beklenmedik şekilde başarısız: %s %s", target["kind"], target["name"])
+            return ProbeResult(False, None, "beklenmeyen hata")
+
+    @staticmethod
+    def _record(target_id: int, state: _ActiveState, result: ProbeResult) -> _Sample:
+        ok = bool(result.ok)
+        state.oks.append(ok)
+        rtt = result.rtt_ms if ok else None
+        if rtt is not None:
+            state.rtts.append(rtt)
+        return _Sample(target_id, ok, rtt, jitter_ms(list(state.rtts)),
+                       loss_pct(list(state.oks)))
+
+    # değerlendirme ve yazma
+
+    def _evaluate(self, samples: list[_Sample], now_ms: int, warp: str,
+                  cfg: dict) -> list[MeasurementRow]:
+        limits = cfg["thresholds"]
+        rows = []
+        for s in samples:
+            if s.idle:  # boşta satırlar sınıflandırılmaz, olaylara gitmez
+                tier = "idle"
+            else:
+                values = {metric: getattr(s, attr) for metric, attr in _METRIC_KEYS}
+                tier = worst_tier(classify(values[m], limits[m]["yellow"], limits[m]["red"])
+                                  for m, _ in _METRIC_KEYS)
+                self._safe_events(self._events.observe, s.target_id, now_ms, values, limits)
+            rows.append(MeasurementRow(
+                now_ms, s.target_id, s.ok, s.rtt_ms, s.jitter_ms, s.loss_pct, warp, tier,
+                s.idle, s.rttvar_ms, s.retrans_total, s.data_segs_out, s.lastrcv_ms))
+        return rows
+
+    def _persist(self, rows: list[MeasurementRow], now_s: float, now_ms: int,
+                 cfg: dict) -> None:
+        if rows:
+            self._db.insert_measurements(rows)
+            self._db.mark_seen(sorted({r.target_id for r in rows}), now_ms)
+        if self._last_purge_s is None or now_s - self._last_purge_s >= PURGE_EVERY_S:
+            self._last_purge_s = now_s
+            retention = cfg["retention_days"]
+            try:
+                self._db.purge_old(now_ms, int(retention["measurements"]),
+                                   int(retention["events"]))
+            except Exception:
+                log.exception("Eski kayıtlar temizlenemedi")
+
+    # --- döngü ------------------------------------------------------------
+
+    def _run(self) -> None:
+        while not self._stop_event.is_set():
+            started = time.monotonic()
+            try:
+                self.tick()
+            except Exception:
+                log.exception("Ölçüm turunda beklenmeyen hata")
+            interval = float(self.settings()["interval_s"])
+            # Tur aralığı aşarsa bekleme sıfır olur ve tur birikmeden hemen başlar.
+            self._stop_event.wait(max(0.0, started + interval - time.monotonic()))
+
+    def start(self) -> None:
+        if self.is_running():
+            return
+        try:
+            self.ensure_default_targets()
+        except Exception:
+            log.exception("Varsayılan hedefler eklenemedi")
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run, name="ag-izleyici-olcum", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout=_STOP_JOIN_S)
+            if not thread.is_alive():
+                self._thread = None
+
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def warp_status(self) -> str:
+        return self._warp or "unknown"
+
+    def shutdown(self) -> None:
+        self.stop()
+        self._events.close_all(int(self._clock() * 1000))
