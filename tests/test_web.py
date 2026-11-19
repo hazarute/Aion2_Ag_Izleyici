@@ -264,6 +264,137 @@ class WebSecurityTest(WebTestBase):
         self.assertEqual(status, 405)
 
 
+SECURITY_HEADERS = {"X-Frame-Options": "DENY",
+                    "Content-Security-Policy": "frame-ancestors 'none'",
+                    "X-Content-Type-Options": "nosniff"}
+
+
+class WebFramingTest(WebTestBase):
+    def test_every_response_forbids_framing(self):
+        foreign = f"evil.example:{self.port}"
+        cases = [
+            ("GET", "/", None, {}),
+            ("GET", "/static/index.html", None, {}),
+            ("GET", "/static/yok.html", None, {}),                      # 404 statik
+            ("GET", "/api/health", None, {}),
+            ("GET", "/api/yok", None, {}),                              # 404
+            ("GET", "/api/health", None, {"Host": foreign}),            # 403 Host
+            ("GET", "/api/health", None, {"Sec-Fetch-Site": "cross-site"}),   # 403
+            ("POST", "/api/control", b"{}", {"Content-Type": "text/plain"}),  # 415
+            ("OPTIONS", "/api/health", None, {}),                       # 405
+            ("GET", "/api/series?since_ms=abc", None, {}),              # 400
+            ("GET", "/api/export/events.csv", None, {}),
+            ("GET", "/api/export/measurements.csv", None, {}),
+        ]
+        for method, path, body, headers in cases:
+            _status, resp, _data = self.request(method, path, body, headers)
+            for name, value in SECURITY_HEADERS.items():
+                self.assertEqual(resp.getheader(name), value, (method, path, headers, name))
+            if path.startswith("/api/"):
+                self.assertEqual(resp.getheader("Cache-Control"), "no-store", (method, path))
+            self.assertFalse([n for n, _v in resp.getheaders() if n.lower().startswith("access-control")])
+
+    def test_413_and_500_responses_forbid_framing(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.addCleanup(conn.close)
+        conn.putrequest("POST", "/api/settings")   # gövde gönderilmez: yalnızca Content-Length
+        conn.putheader("Content-Type", "application/json")
+        conn.putheader("Content-Length", str(64 * 1024 + 1))
+        conn.endheaders()
+        resp = conn.getresponse()
+        resp.read()
+        status = resp.status
+        self.assertEqual(status, 413)
+        for name, value in SECURITY_HEADERS.items():
+            self.assertEqual(resp.getheader(name), value, name)
+        with mock.patch.object(self.db, "list_targets", side_effect=RuntimeError("x")), \
+                self.assertLogs("aion2_ag_izleyici", level="ERROR"):
+            status, resp, _data = self.request("GET", "/api/state")
+        self.assertEqual(status, 500)
+        for name, value in SECURITY_HEADERS.items():
+            self.assertEqual(resp.getheader(name), value, name)
+
+
+class WebSeriesClampTest(WebTestBase):
+    def _insert(self, ts_ms):
+        from aion2_ag_izleyici.db import MeasurementRow
+        target_id = self.db.list_targets()[0]["id"]
+        self.db.insert_measurements([MeasurementRow(ts_ms, target_id, True, 12.0, None, None,
+                                                    "connected", "ok")])
+
+    def test_since_ms_is_clamped_to_largest_window(self):
+        now = int(time.time() * 1000)
+        self._insert(now - 2 * 3_600_000)      # 2 saat önce: pencerenin dışında
+        self._insert(now - 5 * 60_000)         # 5 dk önce
+        real = self.db.series_since
+        calls = []
+
+        def spy(since_ms):
+            calls.append(since_ms)
+            return real(since_ms)
+
+        for requested in ("0", "-5", str(-(2**62))):
+            with mock.patch.object(self.db, "series_since", side_effect=spy):
+                status, body = self.get(f"/api/series?since_ms={requested}")
+            self.assertEqual(status, 200)
+            stamps = [row[0] for rows in body["series"].values() for row in rows]
+            self.assertEqual(stamps, [now - 5 * 60_000], requested)
+            floor = body["now_ms"] - max(web.WINDOW_OPTIONS) * 60_000
+            self.assertEqual(calls[-1], floor)
+
+    def test_since_ms_inside_window_is_kept(self):
+        now = int(time.time() * 1000)
+        self._insert(now - 10 * 60_000)
+        self._insert(now - 2 * 60_000)
+        since = now - 5 * 60_000
+        status, body = self.get(f"/api/series?since_ms={since}")
+        self.assertEqual(status, 200)
+        stamps = [row[0] for rows in body["series"].values() for row in rows]
+        self.assertEqual(stamps, [now - 2 * 60_000])
+
+
+class WebFetchSiteTest(WebTestBase):
+    DENIED = {"error": "İstek reddedildi."}
+
+    def _headers(self, value, base=None):
+        headers = dict(base or {})
+        if value is not None:
+            headers["Sec-Fetch-Site"] = value
+        return headers
+
+    def test_cross_site_requests_to_api_are_rejected(self):
+        for value in ("cross-site", "same-site", "", "None", "same-origin ", "x"):
+            for method, path, body, base in (
+                    ("GET", "/api/health", None, {}),
+                    ("GET", "/api/state", None, {}),
+                    ("GET", "/api/series?since_ms=0", None, {}),
+                    ("GET", "/api/events", None, {}),
+                    ("GET", "/api/export/events.csv", None, {}),
+                    ("GET", "/api/export/measurements.csv", None, {}),
+                    ("POST", "/api/control", b'{"action": "start"}', JSON_HEADERS),
+                    ("POST", "/api/shutdown", b"{}", JSON_HEADERS),
+                    ("DELETE", "/api/targets/1", None, JSON_HEADERS)):
+                status, _resp, data = self.request(method, path, body, self._headers(value, base))
+                self.assertEqual(status, 403, (value, method, path))
+                self.assertEqual(json.loads(data), self.DENIED, (value, method, path))
+        self.assertFalse(self.mon.is_running())
+        self.assertFalse(self.shutdown_called.wait(0.2))
+
+    def test_same_origin_none_and_missing_header_are_accepted(self):
+        for value in ("same-origin", "none", None):
+            for path in ("/api/health", "/api/export/events.csv"):
+                status, _resp, _data = self.request("GET", path, None, self._headers(value))
+                self.assertEqual(status, 200, (value, path))
+            status, _resp, data = self.request("POST", "/api/control", b'{"action": "stop"}',
+                                               self._headers(value, JSON_HEADERS))
+            self.assertEqual((status, json.loads(data)), (200, {"running": False}), value)
+
+    def test_page_itself_is_not_subject_to_the_check(self):
+        for path in ("/", "/static/index.html"):
+            status, _resp, _data = self.request("GET", path, None, {"Sec-Fetch-Site": "cross-site"})
+            self.assertEqual(status, 200, path)
+
+
 class WebStaticTest(WebTestBase):
     def test_index_is_served(self):
         status, resp, data = self.request("GET", "/")

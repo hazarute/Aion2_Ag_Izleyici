@@ -56,6 +56,13 @@ _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _EVENT_HEADER = ["yerel_baslangic", "yerel_bitis", "hedef", "olcu", "en_kotu", "esik", "ayrinti"]
 _MEASUREMENT_HEADER = ["yerel_saat", "hedef", "adres", "ok", "rtt_ms", "titreme_ms",
                        "kayip_yuzde", "warp", "kademe"]
+_SECURITY_HEADERS = (
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),                              # başka sitelerin iframe ile gömmesi
+    ("Content-Security-Policy", "frame-ancestors 'none'"),
+    ("Cache-Control", "no-store"),
+)
+_CROSS_SITE_MESSAGE = "İstek reddedildi."
 _BODY_MESSAGE = "Geçersiz istek gövdesi."
 _SETTING_VALUE_MESSAGE = "Geçersiz ayar değeri."
 _TARGET_PATH_RE = re.compile(r"/api/targets/([0-9]{1,18})")
@@ -218,18 +225,22 @@ class _Handler(BaseHTTPRequestHandler):
         text = _MESSAGES.get(code) or HTTPStatus(code).phrase
         self._send_json(code, {"error": text})
 
-    def _send_headers(self, status: int, content_type: str, length: Optional[int]) -> None:
+    def _begin_response(self, status: int, content_type: str, length: Optional[int] = None,
+                        extra: tuple = ()) -> None:
+        """Her yanıtın (JSON, hata, statik, CSV) başlıkları yalnızca buradan çıkar."""
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         if length is not None:
             self.send_header("Content-Length", str(length))
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Cache-Control", "no-store")
+        for name, value in extra:
+            self.send_header(name, value)
+        for name, value in _SECURITY_HEADERS:
+            self.send_header(name, value)
         self.end_headers()
 
     def _send_bytes(self, status: int, content_type: str, body: bytes) -> None:
         try:
-            self._send_headers(status, content_type, len(body))
+            self._begin_response(status, content_type, len(body))
             if self.command != "HEAD":
                 self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
@@ -258,6 +269,9 @@ class _Handler(BaseHTTPRequestHandler):
     def _handle(self) -> None:
         try:
             path, _, query = self.path.partition("?")
+            if path.startswith("/api/") and self.headers.get("Sec-Fetch-Site", "same-origin") \
+                    not in ("same-origin", "none"):
+                raise _HttpError(403, _CROSS_SITE_MESSAGE)   # başka sitenin sayfasından gelen istek
             body = b""
             if self.command in ("POST", "DELETE"):
                 self._require_json_content_type()
@@ -354,6 +368,8 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             window_min = self.server.monitor.settings()["window_min"]
             since_ms = now_ms - int(window_min) * 60_000
+        # Tüm tabloyu belleğe çeken sorguları önler: en geniş pencerenin ötesine bakılamaz.
+        since_ms = max(since_ms, now_ms - max(WINDOW_OPTIONS) * 60_000)
         series = {}
         for target_id, rows in self.server.db.series_since(since_ms).items():
             series[str(target_id)] = [
@@ -419,12 +435,9 @@ class _Handler(BaseHTTPRequestHandler):
         stamp = f"{from_dt:%Y-%m-%dT%H-%M}_{to_dt:%Y-%m-%dT%H-%M}"
         self.close_connection = True
         try:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/csv; charset=utf-8")
-            self.send_header("Content-Disposition", f'attachment; filename="{prefix}_{stamp}.csv"')
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
+            self._begin_response(
+                200, "text/csv; charset=utf-8",
+                extra=(("Content-Disposition", f'attachment; filename="{prefix}_{stamp}.csv"'),))
             out = _CsvOutput(self.wfile)
             out.write_bytes(_CSV_BOM)
             writer = csv.writer(out)
