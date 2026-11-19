@@ -201,6 +201,37 @@ function mergeRows(existing, incoming) {
   return added.length ? existing.concat(added) : existing;
 }
 
+// Duvar saati geri adımlandıysa artımlı yoklama ("son örnekten yenisi") hiçbir şey getirmez ve
+// şeritler donar. Sunucunun şimdisi bizdeki son örnekten geride kalırsa ya da gelen bir seri
+// bizdeki son örnekten önce biterse seri baştan çekilmelidir.
+function seriesNeedsReload(lastTs, response, existingRows) {
+  if (!response || typeof response !== "object" || !(lastTs > 0)) {
+    return false;
+  }
+  if (typeof response.now_ms === "number" && response.now_ms < lastTs) {
+    return true;
+  }
+  const series = response.series && typeof response.series === "object" ? response.series : {};
+  return Object.keys(series).some(function (key) {
+    const incoming = series[key];
+    const existing = existingRows && existingRows.get(Number(key));
+    if (!Array.isArray(incoming) || incoming.length === 0 || !existing || existing.length === 0) {
+      return false;
+    }
+    return incoming[incoming.length - 1][0] < existing[existing.length - 1][0];
+  });
+}
+
+// Sunucunun şimdisinden ileri tarihli satırlar (saat geri adımlamadan önceki çizelge) atılır;
+// aksi hâlde "son örnek" geleceğe kayar ve yoklama yeniden donar.
+function dropFutureRows(rows, nowMs) {
+  if (typeof nowMs !== "number") {
+    return rows;
+  }
+  const kept = rows.filter(function (row) { return row[0] <= nowMs; });
+  return kept.length === rows.length ? rows : kept;
+}
+
 // minTs'den eski satırları atar.
 function trimRows(rows, minTs) {
   let start = 0;
@@ -341,7 +372,7 @@ if (typeof module !== "undefined" && module.exports) {
     tierClass, levelClass, warpInfo, fmtNum, fmtMs, fmtPct, fmtEventValue, metricLabel,
     eventTimeText, formatLocalMinute, defaultRange, minuteValue, buildQuery,
     parseWholeNumber, parseThreshold, targetRank, sortTargets, mergeRows, trimRows,
-    buildChartData, redTimes, stripView, addressText, eventTargetView, manualSignature, staleThresholdSeconds, formatClockLabel, xAxisLabels,
+    buildChartData, redTimes, stripView, addressText, eventTargetView, seriesNeedsReload, dropFutureRows, manualSignature, staleThresholdSeconds, formatClockLabel, xAxisLabels,
     autostartView, autostartNotice,
   };
 }
@@ -601,7 +632,8 @@ if (typeof document !== "undefined") {
         if (!Number.isInteger(id) || !Array.isArray(series[key])) {
           return;
         }
-        app.rows.set(id, mergeRows(app.rows.get(id) || [], series[key]));
+        app.rows.set(id, mergeRows(app.rows.get(id) || [],
+          dropFutureRows(series[key], response.now_ms)));
       });
       trimAll();
     }
@@ -630,9 +662,18 @@ if (typeof document !== "undefined") {
     async function pollOnce() {
       const state = await api("GET", "api/state");
       applyState(state);
-      const full = app.loadedGen !== app.reloadGen;
-      const generation = app.reloadGen;
-      const response = await api("GET", seriesPath(full));
+      let full = app.loadedGen !== app.reloadGen;
+      let generation = app.reloadGen;
+      let response = await api("GET", seriesPath(full));
+      if (!full && seriesNeedsReload(app.lastTs, response, app.rows)) {
+        app.reloadGen += 1;     // saat geri adımladı: artımlı yoklama donmasın, baştan çek
+        generation = app.reloadGen;
+        full = true;
+        if (typeof response.now_ms === "number") {
+          app.offsetMs = response.now_ms - Date.now();   // pencere başı yeni saate göre hesaplanır
+        }
+        response = await api("GET", seriesPath(true));
+      }
       applySeries(response, full);
       if (full) {
         app.loadedGen = generation;

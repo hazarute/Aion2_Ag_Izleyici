@@ -59,8 +59,10 @@ class MonitorTestBase(unittest.TestCase):
         self.calls = {"tcp": [], "dns": [], "icmp": []}
         self.dns_fail = {}          # ip -> kalan "başarısız" yanıt sayısı sırası
         self.resolve_map = {"gateway.discord.gg": DISCORD_IP}
-        self.now = 1_000_000.0
-        self.mon = Monitor(self.db, self._readers(), clock=lambda: self.now)
+        self.now = 1_000_000.0      # duvar saati: yalnızca ts_ms ve olay zamanları
+        self.mono = 50_000.0        # tekdüze saat: aralık/hız sınırı/yenileme/temizlik
+        self.mon = Monitor(self.db, self._readers(), clock=lambda: self.now,
+                           mono=lambda: self.mono)
         self.mon.ensure_default_targets()
 
     def _readers(self) -> Readers:
@@ -89,9 +91,14 @@ class MonitorTestBase(unittest.TestCase):
                        warp=lambda: self.warp_state, tcp=tcp, dns=dns, icmp=icmp,
                        resolver=Resolver(resolve_fn=resolve_fn))
 
+    def advance(self, seconds: float) -> None:
+        """İki saati de aynı miktarda ilerletir."""
+        self.now += seconds
+        self.mono += seconds
+
     def tick(self, advance: float = ACTIVE_MIN_INTERVAL_S):
-        """Saati ilerletip bir tur çalıştırır."""
-        self.now += advance
+        """Saatleri ilerletip bir tur çalıştırır."""
+        self.advance(advance)
         return self.mon.tick()
 
     def tid(self, host, kind=None):
@@ -198,7 +205,7 @@ class MonitorTickTest(MonitorTestBase):
     def test_warp_change_event(self):
         first = self.tick()
         self.warp_state = "disconnected"
-        self.now += WARP_REFRESH_S
+        self.advance(WARP_REFRESH_S)
         rows = self.mon.tick()
         [event] = self.events("warp")
         self.assertEqual(event["detail"], "WARP durumu: Bağlı → Bağlı değil")
@@ -399,6 +406,66 @@ class MonitorLossSampleCountTest(MonitorTestBase):
         self.assertEqual(len(self.events("loss_pct")), 1)
 
 
+class MonitorMonotonicClockTest(MonitorTestBase):
+    """F1: aralık, hız sınırı, WARP yenileme ve temizlik tekdüze saatle işler."""
+
+    def test_row_timestamps_use_wall_clock(self):
+        rows = self.tick()
+        self.assertEqual({r.ts_ms for r in rows}, {int(self.now * 1000)})
+
+    def test_wall_clock_step_back_does_not_freeze_public_probing(self):
+        self.tick()
+        before = self.calls["tcp"].count(DISCORD_IP)
+        self.now -= 3600                 # NTP geri adımı
+        self.mono += 2.0
+        self.mon.tick()
+        self.assertEqual(self.calls["tcp"].count(DISCORD_IP), before + 1)
+
+    def test_wall_clock_step_forward_does_not_probe_early(self):
+        self.tick()
+        before = self.calls["tcp"].count(DISCORD_IP)
+        self.now += 7200                 # ileri adım
+        self.mono += 0.5                 # gerçekte yarım saniye geçti
+        self.mon.tick()
+        self.assertEqual(self.calls["tcp"].count(DISCORD_IP), before)
+
+    def test_wall_clock_step_back_does_not_freeze_warp_refresh(self):
+        self.tick()
+        self.warp_state = "disconnected"
+        self.now -= 3600
+        self.mono += WARP_REFRESH_S
+        rows = self.mon.tick()
+        self.assertEqual({r.warp for r in rows}, {"disconnected"})
+        [event] = self.events("warp")
+        self.assertEqual(event["detail"], "WARP durumu: Bağlı → Bağlı değil")
+
+    def test_warp_not_reread_when_only_wall_clock_jumps_forward(self):
+        self.tick()
+        self.warp_state = "disconnected"
+        self.now += 3600
+        self.mono += 1.0
+        rows = self.mon.tick()
+        self.assertEqual({r.warp for r in rows}, {"connected"})
+
+    def test_purge_runs_by_monotonic_time(self):
+        with mock.patch.object(self.db, "purge_old", wraps=self.db.purge_old) as purge:
+            self.tick()
+            self.assertEqual(purge.call_count, 1)
+            self.now -= 10 * 3600        # geri adım: temizlik donmaz
+            self.mono += monitor_mod.PURGE_EVERY_S
+            self.mon.tick()
+            self.assertEqual(purge.call_count, 2)
+            self.now += 10 * 3600        # ileri adım: erken temizlik olmaz
+            self.mono += 2.0
+            self.mon.tick()
+            self.assertEqual(purge.call_count, 2)
+
+    def test_default_mono_is_time_monotonic(self):
+        import inspect
+        default = inspect.signature(Monitor.__init__).parameters["mono"].default
+        self.assertIs(default, time.monotonic)
+
+
 class MonitorTargetsTest(MonitorTestBase):
     def test_manual_target_rejects_game_peer(self):
         self.tick()
@@ -462,7 +529,7 @@ class MonitorRemoveTargetTest(MonitorTestBase):
         self.tick()
         [event] = [e for e in self.events("latency_ms") if e["target_id"] == tid]
         self.assertIsNone(event["end_ms"])
-        self.now += 3
+        self.advance(3)
         self.assertTrue(self.mon.remove_manual_target(tid))
         [event] = [e for e in self.events("latency_ms") if e["detail"]]
         self.assertEqual(event["end_ms"], int(self.now * 1000))
@@ -549,14 +616,14 @@ class MonitorLifecycleTest(MonitorTestBase):
         tid = self.tid("1.1.1.1")
         self.db.open_event(tid, "latency_ms", "red", 1000, 300.0, 200.0, "")
         self.assertIsNone(self.events("latency_ms")[0]["end_ms"])
-        Monitor(self.db, self._readers(), clock=lambda: self.now)
+        Monitor(self.db, self._readers(), clock=lambda: self.now, mono=lambda: self.mono)
         self.assertIsNotNone(self.events("latency_ms")[0]["end_ms"])
 
     def test_stop_closes_open_events_and_forgets_them(self):
         self.tcp_rtt = 900.0
         self.tick()
         self.assertIsNone(self.events("latency_ms")[0]["end_ms"])
-        self.now += 5
+        self.advance(5)
         self.mon.stop()                              # Durdur: olay duraklamaya yayılmaz
         [event] = self.events("latency_ms")
         self.assertEqual(event["end_ms"], int(self.now * 1000))
@@ -645,14 +712,14 @@ class MonitorMappedAddressTest(MonitorTestBase):
         db2.conn.execute("UPDATE targets SET enabled = 0 WHERE id = ?", (old,))
         db2.conn.commit()
         self.ss_text = ""
-        mon2 = Monitor(db2, self._readers(), clock=lambda: self.now)
+        mon2 = Monitor(db2, self._readers(), clock=lambda: self.now, mono=lambda: self.mono)
         mon2.ensure_default_targets()
         for ip in (MAIN_IP, TLS_IP):
             with self.assertRaises(ValueError) as ctx:
                 mon2.add_manual_target("tcp", ip, 443, "")
             self.assertIn("pasif", str(ctx.exception))
         self.resolve_map["gateway.discord.gg"] = TLS_IP
-        self.now += 2
+        self.advance(2)
         mon2.tick()
         probed = set(self.calls["tcp"]) | set(self.calls["dns"]) | set(self.calls["icmp"])
         self.assertTrue(probed)

@@ -157,10 +157,12 @@ def _is_private(ip: str) -> bool:
 
 class Monitor:
     def __init__(self, db: Database, readers: Optional[Readers] = None,
-                 clock: Callable[[], float] = time.time):
+                 clock: Callable[[], float] = time.time,
+                 mono: Callable[[], float] = time.monotonic):
         self._db = db
         self._readers = readers if readers is not None else Readers()
         self._clock = clock
+        self._mono = mono
         self._events = EventTracker(db)
         self._state_lock = threading.RLock()   # önbellekler ve oyun IP kümesi
         self._tick_lock = threading.Lock()     # turlar birbirini beklesin
@@ -284,24 +286,26 @@ class Monitor:
 
     def tick(self) -> list[MeasurementRow]:
         with self._tick_lock:
-            now_s = self._clock()
-            now_ms = int(now_s * 1000)
+            # Duvar saati yalnızca kayıt/olay zamanı içindir; aralık ve hız sınırı hesapları
+            # tekdüze saatle yapılır (saat geri/ileri adımlasa da ölçüm donmaz).
+            now_ms = int(self._clock() * 1000)
+            mono_s = self._mono()
             cfg = self.settings()
-            warp = self._read_warp(now_s, now_ms)
+            warp = self._read_warp(mono_s, now_ms)
             samples = self._game_samples(now_ms, cfg)
-            samples += self._active_samples(now_s, self._list_active_targets())
+            samples += self._active_samples(mono_s, self._list_active_targets())
             rows = self._evaluate(samples, now_ms, warp, cfg)
-            self._persist(rows, now_s, now_ms, cfg)
+            self._persist(rows, mono_s, now_ms, cfg)
             return rows
 
-    def _read_warp(self, now_s: float, now_ms: int) -> str:
-        if self._warp is None or now_s - self._warp_read_s >= WARP_REFRESH_S:
+    def _read_warp(self, mono_s: float, now_ms: int) -> str:
+        if self._warp is None or mono_s - self._warp_read_s >= WARP_REFRESH_S:
             try:
                 status = self._readers.warp()
             except Exception:
                 log.exception("WARP durumu okunamadı")
                 status = "unknown"
-            previous, self._warp, self._warp_read_s = self._warp, status, now_s
+            previous, self._warp, self._warp_read_s = self._warp, status, mono_s
             if previous is not None and previous != status:
                 detail = (f"WARP durumu: {_WARP_LABELS.get(previous, previous)}"
                           f" → {_WARP_LABELS.get(status, status)}")
@@ -403,7 +407,7 @@ class Monitor:
             self._remember(t["kind"], t["host"], t["port"], t["id"])
         return [t for t in targets if t["kind"] != "game"]
 
-    def _active_samples(self, now_s: float, targets: list[dict]) -> list[_Sample]:
+    def _active_samples(self, mono_s: float, targets: list[dict]) -> list[_Sample]:
         with self._state_lock:
             game_ips = set(self._game_ips)
         self._active_state = {t["id"]: self._active_state.get(t["id"], _ActiveState())
@@ -415,9 +419,9 @@ class Monitor:
             if ip is not None and ip in game_ips:
                 continue  # oyun adreslerine aktif ölçüm yapılmaz
             if ((ip is None or not _is_private(ip)) and state.last_probe_s is not None
-                    and now_s - state.last_probe_s < ACTIVE_MIN_INTERVAL_S):
+                    and mono_s - state.last_probe_s < ACTIVE_MIN_INTERVAL_S):
                 continue
-            state.last_probe_s = now_s
+            state.last_probe_s = mono_s
             if ip is None:
                 samples.append(self._record(t["id"], state, ProbeResult(False, None, "ad çözülemedi")))
             else:
@@ -477,13 +481,13 @@ class Monitor:
                 s.idle, s.rttvar_ms, s.retrans_total, s.data_segs_out, s.lastrcv_ms))
         return rows
 
-    def _persist(self, rows: list[MeasurementRow], now_s: float, now_ms: int,
+    def _persist(self, rows: list[MeasurementRow], mono_s: float, now_ms: int,
                  cfg: dict) -> None:
         if rows:
             self._db.insert_measurements(rows)
             self._db.mark_seen(sorted({r.target_id for r in rows}), now_ms)
-        if self._last_purge_s is None or now_s - self._last_purge_s >= PURGE_EVERY_S:
-            self._last_purge_s = now_s
+        if self._last_purge_s is None or mono_s - self._last_purge_s >= PURGE_EVERY_S:
+            self._last_purge_s = mono_s
             retention = cfg["retention_days"]
             try:
                 self._db.purge_old(now_ms, int(retention["measurements"]),

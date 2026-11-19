@@ -118,5 +118,43 @@ const cellTexts = (row) => row.children.map((cell) => cell.textContent);
   assert.equal(rows[2].children[2].children.length, 0);
   assert.equal(cellTexts(rows[2])[6], "WARP durumu: Bağlı → Bağlı değil");
 
+  // --- F1: duvar saati geri adımlayınca şeritler donmaz, seri baştan çekilir ---
+  const T0 = Date.now();
+  const sample = (ts) => [ts, 20, 1, 0, 1, "ok"];
+  const sinceOf = (url) => Number(new URL("http://x/" + url).searchParams.get("since_ms"));
+  const seriesUrls = () => log.filter((c) => c.url.startsWith("api/series")).map((c) => c.url);
+  const windowMs = STATE.settings.window_min * 60 * 1000;
+  serverNow = T0;
+  seriesReply = () => ({ now_ms: serverNow,
+    series: { 5: [sample(T0 - 4000), sample(T0 - 2000), sample(T0)] } });
+  log.length = 0;
+  await runTimers();                                   // ilk yoklama: tam çekim
+  assert.equal(seriesUrls().length, 1);
+  assert.ok(Math.abs(sinceOf(seriesUrls()[0]) - (T0 - windowMs)) < 5000, "ilk çekim pencere başından");
+  await runTimers();                                   // normal artımlı yoklama
+  assert.equal(seriesUrls().length, 2);
+  assert.equal(sinceOf(seriesUrls()[1]), T0, "artımlı çekim son örnekten");
+
+  // Sunucunun duvar saati 1 saat geri gitti: artımlı yanıt boş ve now_ms son örnekten geride.
+  const stepped = T0 - 3600 * 1000 + 2000;
+  seriesReply = (url) => {
+    serverNow = stepped;
+    if (sinceOf(url) === T0) { return { now_ms: stepped, series: {} }; }   // artımlı: hiçbir şey
+    return { now_ms: stepped, series: { 5: [sample(stepped - 60000), sample(stepped - 1000),
+                                            sample(T0)] } };               // T0: eski çizelge (gelecek)
+  };
+  log.length = 0;
+  await runTimers();
+  const urls = seriesUrls();
+  assert.equal(urls.length, 2, "artımlı + hemen ardından tam çekim");
+  assert.equal(sinceOf(urls[0]), T0);
+  assert.ok(Math.abs(sinceOf(urls[1]) - (stepped - windowMs)) < 5000, "ikinci çekim baştan (tam)");
+  // Sonraki yoklama yeniden tam çekim yapmaz; son örnek geleceğe ait satır sayılmaz.
+  seriesReply = (url) => ({ now_ms: stepped + 2000, series: {} });
+  log.length = 0;
+  await runTimers();
+  assert.equal(seriesUrls().length, 1, "döngü yok: tek artımlı çekim");
+  assert.equal(sinceOf(seriesUrls()[0]), stepped - 1000, "gelecekteki eski satır son örnek olmaz");
+
   console.log("olay listesi arayüzü: tamam");
 })().catch((error) => { console.error(error); process.exit(1); });

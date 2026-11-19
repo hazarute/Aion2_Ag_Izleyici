@@ -157,6 +157,29 @@ assert.equal(app.staleThresholdSeconds(60), 125);
   assert.equal(app.stripView(g, [[t0 - 66000, 10, 1, 0, 1, "ok"]], t0, true, 30).stale, true);
 }
 
+// saat geri adımlayınca artımlı yoklama donmasın: baştan çekme kararı
+{
+  const rows = new Map([[5, [[1000, 1, 1, 0, 1, "ok"], [9000, 1, 1, 0, 1, "ok"]]]]);
+  // normal: sunucu şimdisi son örnekten ileride, seri son örnekle aynı ya da yeni
+  assert.equal(app.seriesNeedsReload(9000, { now_ms: 11000, series: {} }, rows), false);
+  assert.equal(app.seriesNeedsReload(9000, { now_ms: 11000, series: { 5: [[9000, 1, 1, 0, 1, "ok"], [10000, 1, 1, 0, 1, "ok"]] } }, rows), false);
+  // henüz hiç satır yok: karar yok
+  assert.equal(app.seriesNeedsReload(0, { now_ms: 5, series: {} }, new Map()), false);
+  // sunucu şimdisi bizdeki son örnekten geride: saat geri adımladı
+  assert.equal(app.seriesNeedsReload(9000, { now_ms: 8999, series: {} }, rows), true);
+  // gelen seri bizdeki son örnekten önce bitiyor
+  assert.equal(app.seriesNeedsReload(9000, { now_ms: 11000, series: { 5: [[4000, 1, 1, 0, 1, "ok"]] } }, rows), true);
+  // boş ya da bilinmeyen kimlikli seri karar vermez; bozuk yanıt çökertmez
+  assert.equal(app.seriesNeedsReload(9000, { now_ms: 11000, series: { 5: [], 7: [[1, 1, 1, 0, 1, "ok"]] } }, rows), false);
+  assert.equal(app.seriesNeedsReload(9000, { series: null }, rows), false);
+  assert.equal(app.seriesNeedsReload(9000, null, rows), false);
+  // geleceğe ait satırlar atılır (eski zaman çizelgesinden kalanlar)
+  const mixed = [[1000, 1, 1, 0, 1, "ok"], [5000, 1, 1, 0, 1, "ok"], [9000, 1, 1, 0, 1, "ok"]];
+  assert.deepEqual(app.dropFutureRows(mixed, 5000), mixed.slice(0, 2));
+  assert.equal(app.dropFutureRows(mixed, 9000), mixed);
+  assert.equal(app.dropFutureRows(mixed, undefined), mixed);
+}
+
 // adres metni
 assert.equal(app.addressText({ host: "1.1.1.1", port: null }), "1.1.1.1");
 assert.equal(app.addressText({ host: "gateway.discord.gg", port: 443 }), "gateway.discord.gg:443");
