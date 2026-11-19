@@ -850,6 +850,36 @@ class WebEventsTest(WebTestBase):
         self.assertEqual((row[1] != "", row[2], row[3], row[7]),
                          (True, "", "", "Silinen hedef: Elle (192.0.2.10:80)"))
 
+    def test_diagnostics_never_appear_in_api_csv_or_ui(self):
+        """Tanı günlüğü yalnızca veritabanındadır; arayüz, /api/* ve CSV onu göstermez."""
+        now = datetime.now().replace(microsecond=0)
+        game = self.db.list_targets()[0]
+        event_id = self._event(now - timedelta(minutes=10), now - timedelta(minutes=9),
+                               game["id"], detail="olay ayrıntısı")
+        marker = "TANI-ISARETI-benzersiz"
+        for code in ("tcp_stall_udp_ok", "dns_sinkhole", "lan_down", "main_reconnect"):
+            did = self.db.open_diagnostic(code, _ms(now - timedelta(minutes=10)), "connected",
+                                          marker, {"gizli": marker}, 1234.5)
+            self.db.close_diagnostic(did, _ms(now - timedelta(minutes=9)))
+        self.assertEqual(len(self.db.diagnostics_between(0, 10**13)), 4)   # gerçekten yazıldı
+        status, body = self.get("/api/events")
+        self.assertEqual((status, [e["id"] for e in body]), (200, [event_id]))
+        everything = []
+        for path in ("/api/events", "/api/export/events.csv", "/api/export/measurements.csv",
+                     "/api/state", "/api/series", "/api/health", "/", "/static/app.js", "/static/index.html"):
+            status, _resp, data = self.request("GET", path)
+            self.assertEqual(status, 200, path)
+            everything.append((path, data.decode("utf-8", "replace")))
+        for path, text in everything:
+            for needle in (marker, "1234.5", "main_reconnect", "tcp_stall_udp_ok",
+                           "dns_sinkhole", "lan_down", "diagnostic", "v_diagnostics"):
+                self.assertNotIn(needle, text, (path, needle))
+        _status, _resp, data = self.request("GET", "/api/export/events.csv")
+        rows = _parse_csv(data)
+        self.assertEqual(len(rows), 2)                      # başlık + tek olay
+        status, _resp, _data = self.request("GET", "/api/diagnostics")
+        self.assertEqual(status, 404)                       # böyle bir uç yok
+
     def test_events_api_has_host_and_port(self):
         now = datetime.now()
         game = [t for t in self.db.list_targets() if t["port"] is not None][0]

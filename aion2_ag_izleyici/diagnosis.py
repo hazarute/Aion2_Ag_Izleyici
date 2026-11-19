@@ -8,6 +8,7 @@ bu tabloyu göstermez; yalnızca veritabanından sorgulanır.
 
 import ipaddress
 import logging
+import threading
 from dataclasses import dataclass
 from typing import Optional
 
@@ -120,6 +121,7 @@ class DiagnosisTracker:
 
     def __init__(self, db: Database):
         self._db = db
+        self._lock = threading.RLock()   # Durdur başka bir iş parçacığından kapatabilir
         self._reset()
 
     def _reset(self) -> None:
@@ -136,24 +138,26 @@ class DiagnosisTracker:
     # --- giriş -----------------------------------------------------------
 
     def observe(self, tick: TickView) -> None:
-        self._remember(tick)
-        for detector in (self._eval_lan_down, self._eval_tcp_stall, self._eval_sinkhole):
-            try:
-                detector(tick)
-            except Exception:
-                log.exception("Tanı değerlendirmesi başarısız: %s",
-                              getattr(detector, "__name__", "?"))
+        with self._lock:
+            self._remember(tick)
+            for detector in (self._eval_lan_down, self._eval_tcp_stall, self._eval_sinkhole):
+                try:
+                    detector(tick)
+                except Exception:
+                    log.exception("Tanı değerlendirmesi başarısız: %s",
+                                  getattr(detector, "__name__", "?"))
 
     def close_all(self, ts_ms: int) -> None:
         """Açık tüm tanıları kapatır ve ardışık sayaçları sıfırlar (Durdur/kapanış)."""
-        try:
-            for row in self._open.values():
-                self._db.close_diagnostic(row.diag_id, max(row.start_ms, ts_ms))
-            if self._main is not None:
-                main, self._main = self._main, None
-                self._db.close_diagnostic(main.diag_id, max(main.start_ms, ts_ms))
-        finally:
-            self._reset()
+        with self._lock:
+            try:
+                for row in self._open.values():
+                    self._db.close_diagnostic(row.diag_id, max(row.start_ms, ts_ms))
+                if self._main is not None:
+                    main, self._main = self._main, None
+                    self._db.close_diagnostic(main.diag_id, max(main.start_ms, ts_ms))
+            finally:
+                self._reset()
 
     # --- bellek ----------------------------------------------------------
 
@@ -319,30 +323,33 @@ class DiagnosisTracker:
         Aynı anda en çok bir açık main_reconnect satırı olur; öncekinin kapanışında
         geçiş sonrası ilk rtt bilinmez.
         """
-        if self._main is not None:
-            self._finish_main(ts_ms, None)
-        main = _MainReconnect(0, key, ts_ms, previous, new, first_rtt_ms)
-        summary = (f"Ana bağlantı değişti ({previous or 'yok'} → {new}); "
-                   f"ilk {grace_s} sn değerlendirilmedi.")
-        main.diag_id = self._db.open_diagnostic(
-            CODE_MAIN_RECONNECT, ts_ms, warp, summary, main.evidence(), main.max_rtt)
-        self._main = main
+        with self._lock:
+            if self._main is not None:
+                self._finish_main(ts_ms, None)
+            main = _MainReconnect(0, key, ts_ms, previous, new, first_rtt_ms)
+            summary = (f"Ana bağlantı değişti ({previous or 'yok'} → {new}); "
+                       f"ilk {grace_s} sn değerlendirilmedi.")
+            main.diag_id = self._db.open_diagnostic(
+                CODE_MAIN_RECONNECT, ts_ms, warp, summary, main.evidence(), main.max_rtt)
+            self._main = main
 
     def main_reconnect_sample(self, key, rtt_ms: Optional[float]) -> None:
-        main = self._main
-        if main is None or main.key != key:
-            return
-        main.rows += 1
-        if rtt_ms is not None and (main.max_rtt is None or rtt_ms > main.max_rtt):
-            main.max_rtt = rtt_ms
-        self._db.update_diagnostic(main.diag_id, evidence=main.evidence(),
-                                   worst_value=main.max_rtt)
+        with self._lock:
+            main = self._main
+            if main is None or main.key != key:
+                return
+            main.rows += 1
+            if rtt_ms is not None and (main.max_rtt is None or rtt_ms > main.max_rtt):
+                main.max_rtt = rtt_ms
+            self._db.update_diagnostic(main.diag_id, evidence=main.evidence(),
+                                       worst_value=main.max_rtt)
 
     def main_reconnect_end(self, key, ts_ms: int, first_rtt_after_ms: Optional[float]) -> None:
-        main = self._main
-        if main is None or main.key != key:
-            return
-        self._finish_main(ts_ms, first_rtt_after_ms)
+        with self._lock:
+            main = self._main
+            if main is None or main.key != key:
+                return
+            self._finish_main(ts_ms, first_rtt_after_ms)
 
     def _finish_main(self, ts_ms: int, after_rtt: Optional[float]) -> None:
         main, self._main = self._main, None

@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from .db import Database, MeasurementRow
+from .diagnosis import DiagnosisTracker, ProbeView, TickView
 from .events import EventTracker
 from .probes import (PROBE_TIMEOUT_S, ProbeResult, Resolver, dns_udp_probe,
                      icmp_probe, tcp_connect_probe)
@@ -34,6 +35,7 @@ MIN_EVAL_SEGS = 3
 MIN_LOSS_SAMPLES = 5
 WARP_REFRESH_S = 5.0
 PURGE_EVERY_S = 3600
+MAIN_GRACE_S = 15          # yeni kurulan ana bağlantı soketinin ilk saniyeleri değerlendirilmez
 
 _MAX_WORKERS = 4
 _STOP_JOIN_S = 1.0
@@ -48,6 +50,7 @@ _WARP_LABELS = {"connected": "Bağlı", "disconnected": "Bağlı değil",
 _HOSTNAME_LABEL_RE = re.compile(r"^[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?$")
 _METRIC_KEYS = (("latency_ms", "rtt_ms"), ("loss_pct", "loss_pct"),
                 ("jitter_ms", "jitter_ms"))
+_MAIN_SEEN_LIMIT = 64       # hatırlanan ana bağlantı 4'lüsü sayısı
 
 
 @dataclass
@@ -76,6 +79,7 @@ class _Sample:
     data_segs_out: Optional[int] = None
     lastrcv_ms: Optional[int] = None
     loss_samples: int = 0   # kayıp penceresindeki örnek sayısı
+    grace: bool = False     # yeni ana bağlantı soketinin geçiş süresi: kaydedilir, değerlendirilmez
 
 
 @dataclass
@@ -85,6 +89,12 @@ class _SocketState:
     retrans: int
     data_segs: int
     deltas: deque = field(default_factory=lambda: deque(maxlen=LOSS_WINDOW))
+
+
+@dataclass
+class _Grace:
+    """Yeni kurulmuş bir ana bağlantı soketinin geçiş süresi (tekdüze saatle ölçülür)."""
+    start_mono: float
 
 
 @dataclass
@@ -149,6 +159,14 @@ def normalize_ip(text) -> str:
     return str(ip)
 
 
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
 def _is_private(ip: str) -> bool:
     try:
         return ipaddress.ip_address(ip).is_private
@@ -165,12 +183,20 @@ class Monitor:
         self._clock = clock
         self._mono = mono
         self._events = EventTracker(db)
+        self._diagnosis: Optional[DiagnosisTracker] = (
+            DiagnosisTracker(db) if getattr(db, "diagnostics_enabled", False) else None)
         self._state_lock = threading.RLock()   # önbellekler ve oyun IP kümesi
         self._tick_lock = threading.Lock()     # turlar birbirini beklesin
         self._target_ids: dict[tuple, int] = {}
         self._game_ips: set[str] = set()
         self._socket_state: dict[tuple[str, int], _SocketState] = {}
         self._game_peers: dict[tuple[str, int], int] = {}
+        self._sockets_read_once = False        # ss en az bir kez başarıyla okundu
+        self._main_seen: deque = deque(maxlen=_MAIN_SEEN_LIMIT)   # görülen ana soket 4'lüleri
+        self._grace: dict[tuple, _Grace] = {}
+        self._last_main_peer: Optional[str] = None
+        self._tick_resolved: dict[str, Optional[str]] = {}
+        self._last_tick_ms: Optional[int] = None
         self._idle_ids: set[int] = set()
         self._empty_ss = 0
         self._lifecycle_lock = threading.Lock()
@@ -184,6 +210,11 @@ class Monitor:
         for target in db.list_targets(include_disabled=True):
             self._remember(target["kind"], target["host"], target["port"], target["id"])
         db.close_dangling_events()
+        if self._diagnosis is not None:
+            try:
+                db.close_dangling_diagnostics()
+            except Exception:
+                log.exception("Açık kalmış tanılar kapatılamadı")
 
     # --- ayarlar ----------------------------------------------------------
 
@@ -294,10 +325,13 @@ class Monitor:
             mono_s = self._mono()
             cfg = self.settings()
             warp = self._read_warp(mono_s, now_ms)
-            samples = self._game_samples(now_ms, cfg)
-            samples += self._active_samples(mono_s, self._list_active_targets())
-            rows = self._evaluate(samples, now_ms, warp, cfg)
+            samples = self._game_samples(now_ms, mono_s, warp, cfg)
+            active_targets = self._list_active_targets()
+            active = self._active_samples(mono_s, active_targets)
+            rows = self._evaluate(samples + active, now_ms, warp, cfg)
             self._persist(rows, mono_s, now_ms, cfg)
+            self._last_tick_ms = now_ms
+            self._feed_diagnosis(now_ms, warp, active_targets, active)
             return rows
 
     def _read_warp(self, mono_s: float, now_ms: int) -> str:
@@ -325,6 +359,45 @@ class Monitor:
             fn(*args)
         except Exception:
             log.exception("Olay kaydı yazılamadı")
+
+    def _safe_diag(self, method: str, *args) -> None:
+        """Tanı günlüğü çağrısı: Durdur sırasında süren tur yazmaz, hata turu bozmaz."""
+        if self._diagnosis is None or self._events_blocked():
+            return
+        try:
+            getattr(self._diagnosis, method)(*args)
+        except Exception:
+            log.exception("Tanı kaydı yazılamadı")
+
+    def _tick_view(self, now_ms: int, warp: str, targets: list[dict],
+                   samples: list[_Sample]) -> TickView:
+        """Bu turda zaten yapılmış aktif ölçümlerin sonuçlarından salt okunur görünüm kurar."""
+        by_id = {s.target_id: s for s in samples}
+        resolved = dict(self._tick_resolved)
+        router, tcp, dns = None, [], []
+        for t in targets:
+            sample = by_id.get(t["id"])
+            if sample is None:
+                continue    # bu turda ölçülmedi (hız sınırı, oyun adresi)
+            view = ProbeView(t["id"], t["name"], t["host"], sample.ok, sample.rtt_ms)
+            if t["kind"] == "icmp" and t["source"] == "default":
+                router = view
+            elif t["kind"] == "tcp":
+                if t["host"] in resolved and resolved[t["host"]] is None:
+                    continue    # ad çözülemedi: TCP takılması değil, ölçüm hiç yapılmadı
+                tcp.append(view)
+            elif t["kind"] == "dns":
+                dns.append(view)
+        return TickView(now_ms, warp, router, tuple(tcp), tuple(dns), resolved)
+
+    def _feed_diagnosis(self, now_ms: int, warp: str, targets: list[dict],
+                        samples: list[_Sample]) -> None:
+        if self._diagnosis is None or self._events_blocked():
+            return
+        try:
+            self._diagnosis.observe(self._tick_view(now_ms, warp, targets, samples))
+        except Exception:
+            log.exception("Tanı kaydı yazılamadı")
 
     # oyun (pasif)
 
@@ -355,16 +428,26 @@ class Monitor:
                 found[key] = sock
         return found
 
-    def _game_samples(self, now_ms: int, cfg: dict) -> list[_Sample]:
+    def _game_samples(self, now_ms: int, mono_s: float, warp: str,
+                      cfg: dict) -> list[_Sample]:
         sockets = self._read_game_sockets(cfg)
         if sockets is None:
             return []
         main_port = cfg["game_main_port"]
         samples, peers, idle_ids = [], {}, set()
+        first_read = not self._sockets_read_once
+        main_now: list[tuple] = []     # bu turdaki ana bağlantı soketleri (4'lü, "ip:port")
+        new_main: list[str] = []       # bu turda yeni görülen ana soketlerin adresleri
         for (ip, port), sock in sockets.items():
-            name = "Oyun ana bağlantısı" if port == main_port else "Oyun bağlantısı"
+            is_main = port == main_port
+            name = "Oyun ana bağlantısı" if is_main else "Oyun bağlantısı"
             target_id = self._target_id("game", ip, port, name, "auto")
-            sample = self._game_sample(target_id, (ip, port), sock, port == main_port)
+            sample = self._game_sample(target_id, (ip, port), sock, is_main)
+            if is_main:
+                four = (sock.local_ip, sock.local_port, sock.peer_ip, sock.peer_port)
+                main_now.append((four, f"{ip}:{port}"))
+                self._main_grace(sample, four, f"{ip}:{port}", first_read, new_main,
+                                 now_ms, mono_s, warp)
             samples.append(sample)
             peers[(ip, port)] = target_id
             if sample.idle:
@@ -380,7 +463,50 @@ class Monitor:
             self._safe_events(self._events.close_target, target_id, now_ms)
         self._game_peers, self._idle_ids = peers, idle_ids
         self._socket_state = {k: v for k, v in self._socket_state.items() if k in sockets}
+        self._finish_main_tracking(main_now, new_main, now_ms)
+        self._sockets_read_once = True
         return samples
+
+    def _main_grace(self, sample: _Sample, four: tuple, address: str, first_read: bool,
+                    new_main: list[str], now_ms: int, mono_s: float, warp: str) -> None:
+        """Ana bağlantı soketi yeniyse geçiş süresini başlatır; süre içindeki satırı işaretler.
+
+        Yeni = 4'lüsü daha önce görülmemiş ve monitörün ilk başarılı soket okumasından sonra
+        gelmiş (ilk okumadaki soketlerin yaşı bilinmez; onlara eski kural uygulanır). Süre
+        tekdüze saatle ölçülür; satırlar ham değerleriyle kaydedilir ama kademesi "unknown"
+        olur, olaylara girmez ve "boşta" sayılmaz.
+        """
+        is_new = four not in self._main_seen
+        if is_new:
+            self._main_seen.append(four)
+            if not first_read:
+                self._grace[four] = _Grace(mono_s)
+                if not new_main:   # aynı turda birden çok yeni soket olsa da tek satır açılır
+                    self._safe_diag("main_reconnect_start", four, now_ms, warp,
+                                    self._last_main_peer, address, sample.rtt_ms, MAIN_GRACE_S)
+                new_main.append(address)
+        grace = self._grace.get(four)
+        if grace is None:
+            return
+        if mono_s - grace.start_mono < MAIN_GRACE_S:
+            sample.grace, sample.idle = True, False
+            if not is_new:
+                self._safe_diag("main_reconnect_sample", four, sample.rtt_ms)
+        else:
+            del self._grace[four]
+            self._safe_diag("main_reconnect_end", four, now_ms, sample.rtt_ms)
+
+    def _finish_main_tracking(self, main_now: list[tuple], new_main: list[str],
+                              now_ms: int) -> None:
+        current = {four for four, _ in main_now}
+        for four in [f for f in self._grace if f not in current]:
+            del self._grace[four]      # soket geçiş süresi bitmeden kayboldu
+            self._safe_diag("main_reconnect_end", four, now_ms, None)
+        addresses = [address for _, address in main_now]
+        if new_main:
+            self._last_main_peer = new_main[0]
+        elif addresses and self._last_main_peer not in addresses:
+            self._last_main_peer = addresses[0]
 
     def _game_sample(self, target_id: int, key: tuple[str, int], sock,
                      is_main: bool = False) -> _Sample:
@@ -427,9 +553,12 @@ class Monitor:
         self._active_state = {t["id"]: self._active_state.get(t["id"], _ActiveState())
                               for t in targets}
         samples, due = [], []
+        self._tick_resolved = resolved = {}   # yalnızca tanı görünümü içindir; yeniden çözümleme yapılmaz
         for t in targets:
             state = self._active_state[t["id"]]
             ip = self._resolve(t["host"])
+            if not _is_ip_literal(t["host"]):
+                resolved[t["host"]] = ip
             if ip is not None and ip in game_ips:
                 continue  # oyun adreslerine aktif ölçüm yapılmaz
             if ((ip is None or not _is_private(ip)) and state.last_probe_s is not None
@@ -479,7 +608,9 @@ class Monitor:
         limits = cfg["thresholds"]
         rows = []
         for s in samples:
-            if s.idle:  # boşta satırlar sınıflandırılmaz, olaylara gitmez
+            if s.grace:  # yeni ana soketin geçiş süresi: ham değerler yazılır, kademe bilinmiyor
+                tier = "unknown"
+            elif s.idle:  # boşta satırlar sınıflandırılmaz, olaylara gitmez
                 tier = "idle"
             else:
                 values = {metric: getattr(s, attr) for metric, attr in _METRIC_KEYS}
@@ -555,7 +686,11 @@ class Monitor:
         try:
             if not locked:
                 log.warning("Süren ölçüm turu zamanında bitmedi; açık olaylar yine de kapatılıyor")
-            self._safe_events(self._events.close_all, int(self._clock() * 1000))
+            now_ms = int(self._clock() * 1000)
+            self._safe_events(self._events.close_all, now_ms)
+            # Tanılar son ölçüm turunun zamanıyla kapanır (duraklamaya yayılmaz).
+            self._safe_diag("close_all", now_ms if self._last_tick_ms is None
+                            else self._last_tick_ms)
         finally:
             if locked:
                 self._tick_lock.release()
@@ -570,4 +705,7 @@ class Monitor:
 
     def shutdown(self) -> None:
         self.stop()
-        self._events.close_all(int(self._clock() * 1000))
+        now_ms = int(self._clock() * 1000)
+        self._events.close_all(now_ms)
+        self._safe_diag("close_all", now_ms if self._last_tick_ms is None
+                        else self._last_tick_ms)
