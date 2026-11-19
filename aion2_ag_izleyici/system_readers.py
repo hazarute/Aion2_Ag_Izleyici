@@ -18,10 +18,21 @@ _WARP_STATES = {"connected", "disconnected", "connecting"}
 
 
 def _run(command, runner) -> str | None:
-    """Komutu çalıştırır; başarısızlıkta None döner."""
+    """Komutu çalıştırır; başarısızlıkta None döner.
+
+    `errors="replace"`: geçersiz UTF-8 baytları (ör. 15 bayta kesilmiş süreç adları)
+    çözme hatası yerine yerine koyma karakterine dönüşür. UnicodeDecodeError bir
+    ValueError alt sınıfıdır; yine de sızarsa burada yakalanır.
+    """
     try:
-        result = runner(command, capture_output=True, text=True, timeout=_TIMEOUT_S)
-    except (OSError, subprocess.SubprocessError):
+        result = runner(
+            command,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=_TIMEOUT_S,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
         return None
     if result.returncode != 0:
         return None

@@ -1,3 +1,4 @@
+import locale
 import subprocess
 import tempfile
 import unittest
@@ -57,6 +58,7 @@ class WarpStatusTest(unittest.TestCase):
         self.assertTrue(kwargs["capture_output"])
         self.assertTrue(kwargs["text"])
         self.assertEqual(kwargs["timeout"], 3)
+        self.assertEqual(kwargs["errors"], "replace")
 
     def test_read_warp_status_missing_binary(self):
         def fake(args, **kwargs):
@@ -86,6 +88,7 @@ class ReadSsTest(unittest.TestCase):
         self.assertEqual([c[0] for c in calls], [["ss", "-tinpH"]])
         self.assertEqual(system_readers.SS_COMMAND, ["ss", "-tinpH"])
         self.assertEqual(calls[0][1]["timeout"], 3)
+        self.assertEqual(calls[0][1]["errors"], "replace")
         self.assertTrue(calls[0][1]["capture_output"])
         self.assertTrue(calls[0][1]["text"])
 
@@ -98,6 +101,23 @@ class ReadSsTest(unittest.TestCase):
             return CompletedProcess(args, 1, "kısmi", "hata")
 
         self.assertEqual(read_ss(runner=failing), "")
+
+
+class DecodeErrorTest(unittest.TestCase):
+    def test_decode_error_from_runner_degrades(self):
+        def bad_decode(args, **kwargs):
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+        self.assertEqual(read_ss(runner=bad_decode), "")
+        self.assertEqual(read_warp_status(runner=bad_decode), "unknown")
+
+    def test_real_subprocess_invalid_utf8_is_replaced(self):
+        # Gerçek subprocess.run; zararsız printf geçersiz UTF-8 baytları yazar.
+        output = system_readers._run(["printf", "x\\xff\\xfe"], subprocess.run)
+        self.assertIsNotNone(output)
+        self.assertTrue(output.startswith("x"))
+        if locale.getpreferredencoding(False).lower().replace("-", "") == "utf8":
+            self.assertIn("\ufffd", output)
 
 
 if __name__ == "__main__":
