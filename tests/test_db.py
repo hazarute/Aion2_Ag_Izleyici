@@ -125,6 +125,15 @@ class DatabaseTest(unittest.TestCase):
         self.assertFalse(self.db.reopen_event(424242))      # yok
         self.assertEqual(len(self.db.events_between(0, 10_000)), 1)
 
+    def test_events_between_returns_host_and_port(self):
+        tid = self._target()
+        self.db.open_event(tid, "latency_ms", "red", 1000, 250.0, 200.0, "")
+        self.db.open_event(None, "warp", "info", 2000, None, None, "WARP")
+        by_metric = {e["metric"]: e for e in self.db.events_between(0, 10_000)}
+        self.assertEqual((by_metric["latency_ms"]["host"], by_metric["latency_ms"]["port"]),
+                         ("1.2.3.4", 443))
+        self.assertEqual((by_metric["warp"]["host"], by_metric["warp"]["port"]), (None, None))
+
     def test_events_between_overlap(self):
         tid = self._target()
         eid = self.db.open_event(tid, "latency_ms", "red", 1000, 250.0, 200.0, "")

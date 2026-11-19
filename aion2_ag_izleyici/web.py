@@ -54,7 +54,8 @@ _DATE_MESSAGE = "Tarih biçimi YYYY-AA-GGTSS:DD olmalı."
 _CSV_BOM = b"\xef\xbb\xbf"
 _CSV_FLUSH_BYTES = 32 * 1024
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
-_EVENT_HEADER = ["yerel_baslangic", "yerel_bitis", "hedef", "olcu", "en_kotu", "esik", "ayrinti"]
+_EVENT_HEADER = ["yerel_baslangic", "yerel_bitis", "hedef", "adres", "olcu", "en_kotu", "esik",
+                 "ayrinti"]
 _MEASUREMENT_HEADER = ["yerel_saat", "hedef", "adres", "ok", "rtt_ms", "titreme_ms",
                        "kayip_yuzde", "warp", "kademe"]
 _SECURITY_HEADERS = (
@@ -151,7 +152,10 @@ def _date_range(query: dict) -> tuple[int, int, datetime, datetime]:
     return int(from_dt.timestamp() * 1000), to_ms, from_dt, to_dt
 
 
-def _address(host: str, port) -> str:
+def _address(host: Optional[str], port) -> str:
+    """host:port metni; hedefsiz (örn. WARP) ya da silinmiş hedefli olayda boş."""
+    if host is None:
+        return ""
     return host if port is None else f"{host}:{port}"
 
 
@@ -437,7 +441,8 @@ class _Handler(BaseHTTPRequestHandler):
     def _export_events(self, query: dict) -> None:
         from_ms, to_ms, from_dt, to_dt = _date_range(query)
         events = self.server.db.events_between(from_ms, to_ms)
-        rows = ([e["start_local"], e["end_local"], e["target_name"], e["metric"],
+        rows = ([e["start_local"], e["end_local"], e["target_name"],
+                 _address(e["host"], e["port"]), e["metric"],
                  e["worst_value"], e["threshold"], e["detail"]] for e in events)
         self._send_csv("olaylar", from_dt, to_dt, _EVENT_HEADER, rows)
 

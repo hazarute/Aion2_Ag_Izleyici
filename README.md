@@ -85,7 +85,7 @@ Altında her bağlantı için bir **şerit** vardır. Şeritler şu sırayla diz
 
 Eşikleri (gecikme 100/200 ms, paket kaybı %1/%10, titreme 30/50 ms varsayılan) ve kayıtların saklanma süresini **Ayarlar** bölümünden değiştirebilir, kendi hedeflerini ekleyebilirsin.
 
-Şeritlerin altındaki **Olay listesi**, eşiklerin aşıldığı anları ve WARP durum değişikliklerini tarih aralığıyla süzerek gösterir. **Olayları CSV indir** ve **Ölçümleri CSV indir** düğmeleri kayıtları CSV (Excel veya LibreOffice'te açılan basit tablo dosyası) olarak indirir.
+Şeritlerin altındaki **Olay listesi**, eşiklerin aşıldığı anları ve WARP durum değişikliklerini tarih aralığıyla süzerek gösterir. **Olayları CSV indir** ve **Ölçümleri CSV indir** düğmeleri kayıtları CSV (Excel veya LibreOffice'te açılan basit tablo dosyası) olarak indirir. Olay listesinde ve olay CSV'sinde her olayın hedef adının yanında adresi de (`adres` sütunu) bulunur; böylece aynı adı taşıyan birden çok oyun bağlantısı birbirinden ayırt edilir.
 
 ## Kayıtlar nerede
 
@@ -110,7 +110,7 @@ Kendisinin aktif olarak ölçtüğü yalnızca şu hedefler vardır: ev router'�
 - Oyun bağlantısının değerleri işletim sisteminin hesapladığı **yumuşatılmış ortalamadır**; çok kısa sıçramaları gizleyebilir. Bir anlık takılma şeritte görünmeyebilir.
 - Eşikler bütün bağlantılar için ortaktır; oyun, router ve internet referansı aynı sarı/kırmızı sınırlarla değerlendirilir.
 - Uygulama yalnızca oyunun TCP bağlantılarını ölçer; 2026-11-19'daki ölçümde oyunun sunucularıyla UDP trafiği görülmedi, ancak zindan, baskın veya sesli sohbet gibi durumlarda UDP kullanılıyorsa bu uygulama onu göremez. TCP ve UDP, bilgisayarların veri alışverişinde kullandığı iki ayrı yöntemdir; ölçümde oyunun ana trafiği TCP üzerinden akıyordu.
-- CSV dosyalarında (yukarıda anlatılan indirme dosyaları) bir metin hücresi (hedef adı veya ayrıntı) `=`, `+`, `-` veya `@` ile başlıyorsa, tablo programı onu formül sanmasın diye başına bir kesme işareti (`'`) konur. Sayılar olduğu gibi yazılır.
+- CSV dosyalarında (yukarıda anlatılan indirme dosyaları) bir metin hücresi (hedef adı, adres veya ayrıntı) `=`, `+`, `-` veya `@` ile başlıyorsa, tablo programı onu formül sanmasın diye başına bir kesme işareti (`'`) konur. Sayılar olduğu gibi yazılır.
 - Discord şeridi ve adla eklediğin hedefler, adı sistemin kendi DNS'iyle (site adlarını sayılara çeviren sistem) çözer; DNS'te bir sorun varsa bu şeritlerde "yanıt yok" olarak görünebilir. Router ve 1.1.1.1 / 8.8.8.8 şeritleri adresle ölçüldüğünden bundan etkilenmez.
 - Router şeridi sistemin ping iznine bağlıdır; bilgisayarın buna izin vermiyorsa o şerit yanıt vermez.
 

@@ -791,18 +791,22 @@ class WebEventsTest(WebTestBase):
                          r'^attachment; filename="olaylar_\d{4}-\d\d-\d\dT\d\d-\d\d_'
                          r'\d{4}-\d\d-\d\dT\d\d-\d\d\.csv"$')
         self.assertTrue(data[3:].startswith(
-            b"yerel_baslangic,yerel_bitis,hedef,olcu,en_kotu,esik,ayrinti\r\n"))
+            b"yerel_baslangic,yerel_bitis,hedef,adres,olcu,en_kotu,esik,ayrinti\r\n"))
         rows = _parse_csv(data)
-        self.assertEqual(rows[0], ["yerel_baslangic", "yerel_bitis", "hedef", "olcu",
+        self.assertEqual(rows[0], ["yerel_baslangic", "yerel_bitis", "hedef", "adres", "olcu",
                                    "en_kotu", "esik", "ayrinti"])
-        by_metric = {r[3]: r for r in rows[1:]}
+        by_metric = {r[4]: r for r in rows[1:]}
         closed = by_metric["latency_ms"]
+        first = self.db.list_targets()[0]
         self.assertEqual(closed[0], (now - timedelta(minutes=10)).astimezone().isoformat(timespec="seconds"))
         self.assertTrue(closed[1])
-        self.assertEqual((closed[2], closed[4], closed[5]), (self.db.list_targets()[0]["name"], "300.0", "200.0"))
-        self.assertEqual(closed[6], "ayrıntı, virgüllü \"tırnak\"")
+        self.assertEqual((closed[2], closed[5], closed[6]), (first["name"], "300.0", "200.0"))
+        self.assertEqual(closed[3], f"{first['host']}:{first['port']}" if first["port"] is not None
+                         else first["host"])
+        self.assertEqual(closed[7], "ayrıntı, virgüllü \"tırnak\"")
         still_open = by_metric["warp"]
-        self.assertEqual((still_open[1], still_open[2], still_open[4], still_open[5]), ("", "", "", ""))
+        self.assertEqual((still_open[1], still_open[2], still_open[3], still_open[5], still_open[6]),
+                         ("", "", "", "", ""))   # hedefsiz olayda adres boş
 
     def test_events_csv_filename_follows_range_and_neutralises_formulas(self):
         start = datetime(2026, 11, 19, 10, 5)
@@ -815,8 +819,32 @@ class WebEventsTest(WebTestBase):
                          'attachment; filename="olaylar_2026-11-19T10-00_2026-11-19T11-30.csv"')
         row = _parse_csv(data)[1]
         self.assertEqual(row[2], "'=HYPERLINK(\"http://x\")")
-        self.assertEqual(row[6], "'@komut")
-        self.assertEqual(row[4], "300.0")   # sayılar değişmez
+        self.assertEqual(row[3], "192.0.2.7:80")
+        self.assertEqual(row[7], "'@komut")
+        self.assertEqual(row[5], "300.0")   # sayılar değişmez
+
+    def test_events_csv_address_cell_is_formula_guarded(self):
+        start = datetime(2026, 11, 19, 10, 5)
+        # host alanı normalde alan adı/IP'dir; yine de metin hücresi korumasından geçmeli.
+        target_id = self.db.upsert_target("tcp", "-cmd.example.com", 80, "T", "manual")
+        self._event(start, start + timedelta(minutes=1), target_id)
+        _status, _resp, data = self.request(
+            "GET", "/api/export/events.csv?from=2026-11-19T10:00&to=2026-11-19T11:30")
+        self.assertEqual(_parse_csv(data)[1][3], "'-cmd.example.com:80")
+
+    def test_events_api_has_host_and_port(self):
+        now = datetime.now()
+        game = [t for t in self.db.list_targets() if t["port"] is not None][0]
+        with_target = self._event(now - timedelta(minutes=10), now - timedelta(minutes=9), game["id"])
+        warp = self._event(now - timedelta(minutes=5), None, None, metric="warp",
+                           worst=None, threshold=None)
+        status, body = self.get("/api/events")
+        self.assertEqual(status, 200)
+        by_id = {e["id"]: e for e in body}
+        self.assertEqual((by_id[with_target]["host"], by_id[with_target]["port"]),
+                         (game["host"], game["port"]))
+        self.assertIn("host", by_id[warp])
+        self.assertEqual((by_id[warp]["host"], by_id[warp]["port"]), (None, None))
 
     def test_measurements_csv_header(self):
         status, resp, data = self.request("GET", "/api/export/measurements.csv")

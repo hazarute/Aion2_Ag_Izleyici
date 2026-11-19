@@ -162,6 +162,18 @@ assert.equal(app.addressText({ host: "1.1.1.1", port: null }), "1.1.1.1");
 assert.equal(app.addressText({ host: "gateway.discord.gg", port: 443 }), "gateway.discord.gg:443");
 assert.equal(app.addressText({ host: "::1", port: 22 }), "[::1]:22");
 
+// olay satırındaki bağlantı hücresi: ad + adres; hedefsiz olayda (WARP) adres boş, çökme yok
+assert.deepEqual(app.eventTargetView({ target_name: "Oyun bağlantısı", host: "216.107.254.84", port: 443 }),
+  { name: "Oyun bağlantısı", address: "216.107.254.84:443" });
+assert.deepEqual(app.eventTargetView({ target_name: "Ev router'ı", host: "192.168.1.1", port: null }),
+  { name: "Ev router'ı", address: "192.168.1.1" });
+assert.deepEqual(app.eventTargetView({ target_name: "x", host: "2606:4700::1", port: 443 }),
+  { name: "x", address: "[2606:4700::1]:443" });
+assert.deepEqual(app.eventTargetView({ target_name: null, host: null, port: null }),
+  { name: "—", address: "" });
+assert.deepEqual(app.eventTargetView({ target_name: null }), { name: "—", address: "" });
+assert.deepEqual(app.eventTargetView({}), { name: "—", address: "" });
+
 // elle eklenen hedef imzası yalnızca elle eklenenlere bağlıdır
 assert.equal(app.manualSignature(targets), JSON.stringify([[9, "Elle", "127.0.0.1", 22]]));
 

@@ -22,6 +22,7 @@ STATIC = Path(__file__).resolve().parent.parent / "aion2_ag_izleyici" / "static"
 VENDOR = STATIC / "vendor"
 JS_PURE_TEST = Path(__file__).resolve().parent / "js" / "pure_functions_check.js"
 JS_AUTOSTART_TEST = Path(__file__).resolve().parent / "js" / "autostart_ui_check.js"
+JS_EVENTS_TEST = Path(__file__).resolve().parent / "js" / "events_ui_check.js"
 
 
 def own_files():
@@ -320,6 +321,11 @@ class JavaScriptTest(unittest.TestCase):
         result = self.run_node(str(JS_AUTOSTART_TEST), str(STATIC / "app.js"))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("otomatik başlatma arayüzü: tamam", result.stdout)
+
+    def test_events_ui_behaviour_with_fake_dom(self):
+        result = self.run_node(str(JS_EVENTS_TEST), str(STATIC / "app.js"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("olay listesi arayüzü: tamam", result.stdout)
 
 
 if __name__ == "__main__":

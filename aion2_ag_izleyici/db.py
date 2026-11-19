@@ -250,7 +250,7 @@ class Database:
     def events_between(self, from_ms: int, to_ms: int) -> list[dict]:
         with self._lock:
             cur = self.conn.execute(
-                "SELECT id, target_id, target_name, metric, level, start_ms, end_ms, "
+                "SELECT id, target_id, target_name, host, port, metric, level, start_ms, end_ms, "
                 "start_local, end_local, worst_value, threshold, detail FROM v_events "
                 "WHERE start_ms <= ? AND (end_ms IS NULL OR end_ms >= ?) "
                 "ORDER BY start_ms DESC, id DESC",

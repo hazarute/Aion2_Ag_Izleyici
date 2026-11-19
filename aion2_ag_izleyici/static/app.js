@@ -286,6 +286,17 @@ function addressText(target) {
   return target.port === null || target.port === undefined ? shown : shown + ":" + target.port;
 }
 
+// Olay satırındaki "Bağlantı" hücresi: ad ve (varsa) adres. Hedefsiz olayda (örn. WARP) ya da
+// silinmiş hedefte adres boştur; ad yoksa "—" gösterilir.
+function eventTargetView(event) {
+  const name = event.target_name ? String(event.target_name) : "—";
+  const hasAddress = event.host !== null && event.host !== undefined && event.host !== "";
+  return {
+    name: name,
+    address: hasAddress ? addressText({ host: event.host, port: event.port }) : "",
+  };
+}
+
 function manualSignature(targets) {
   return JSON.stringify(
     targets
@@ -330,7 +341,7 @@ if (typeof module !== "undefined" && module.exports) {
     tierClass, levelClass, warpInfo, fmtNum, fmtMs, fmtPct, fmtEventValue, metricLabel,
     eventTimeText, formatLocalMinute, defaultRange, minuteValue, buildQuery,
     parseWholeNumber, parseThreshold, targetRank, sortTargets, mergeRows, trimRows,
-    buildChartData, redTimes, stripView, addressText, manualSignature, staleThresholdSeconds, formatClockLabel, xAxisLabels,
+    buildChartData, redTimes, stripView, addressText, eventTargetView, manualSignature, staleThresholdSeconds, formatClockLabel, xAxisLabels,
     autostartView, autostartNotice,
   };
 }
@@ -1281,17 +1292,22 @@ if (typeof document !== "undefined") {
       const row = el("tr", levelClass(event.level));
       const open = event.end_local === null || event.end_local === undefined;
       const metric = event.metric;
+      const target = eventTargetView(event);
+      const targetCell = el("td", "", target.name);
+      if (target.address !== "") {
+        targetCell.appendChild(el("div", "event-addr", target.address));
+      }
       const cells = [
-        [eventTimeText(event.start_local), "nowrap"],
-        [open ? "sürüyor" : eventTimeText(event.end_local), "nowrap"],
-        [event.target_name ? String(event.target_name) : "—", ""],
-        [metricLabel(metric), "nowrap"],
-        [fmtEventValue(metric, event.worst_value), "nowrap"],
-        [fmtEventValue(metric, event.threshold), "nowrap"],
-        [event.detail ? String(event.detail) : "", "detail"],
+        el("td", "nowrap", eventTimeText(event.start_local)),
+        el("td", "nowrap", open ? "sürüyor" : eventTimeText(event.end_local)),
+        targetCell,
+        el("td", "nowrap", metricLabel(metric)),
+        el("td", "nowrap", fmtEventValue(metric, event.worst_value)),
+        el("td", "nowrap", fmtEventValue(metric, event.threshold)),
+        el("td", "detail", event.detail ? String(event.detail) : ""),
       ];
       cells.forEach(function (cell) {
-        row.appendChild(el("td", cell[1], cell[0]));
+        row.appendChild(cell);
       });
       return row;
     }
