@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from aion2_ag_izleyici import monitor as monitor_mod
 from aion2_ag_izleyici.db import Database
 from aion2_ag_izleyici.monitor import (ACTIVE_MIN_INTERVAL_S, WARP_REFRESH_S, Monitor,
                                        Readers)
@@ -28,6 +29,22 @@ def _without_peer(text: str, ip: str) -> str:
         if not skip:
             out.append(line)
     return "\n".join(out) + "\n"
+
+
+def _game_line(peer, port, rtt="20.0/5.0", lastrcv=17, segs=100, retrans="0/0",
+               local="172.16.0.2:5000") -> str:
+    """Tek bir oyun soketi için ss başlık + ayrıntı satırı."""
+    return (f'ESTAB      0      0   {local}   {peer}:{port} '
+            f'users:(("GameThread",pid=1,fd=2))\n'
+            f'\t cubic rtt:{rtt} data_segs_out:{segs} lastrcv:{lastrcv} retrans:{retrans}\n')
+
+
+# Oyun dışı (chrome) soket: fixture'ın ilk iki satırı.
+NON_GAME_TEXT = "\n".join(FIXTURE.splitlines()[:2]) + "\n"
+# Soket başına 4. ve 5. satır: 20.113.126.57:443 (TLS) soketi.
+TLS_ACTIVE = (FIXTURE.replace("rtt:9.005/0.103", "rtt:900.0/0.103")
+              .replace("lastrcv:49023", "lastrcv:100"))
+TLS_IDLE = FIXTURE.replace("rtt:9.005/0.103", "rtt:900.0/0.103")
 
 
 class MonitorTestBase(unittest.TestCase):
@@ -380,6 +397,184 @@ class MonitorLifecycleTest(MonitorTestBase):
         self.mon.shutdown()
         self.assertIsNotNone(self.events("latency_ms")[0]["end_ms"])
         self.assertFalse(self.mon.is_running())
+
+
+class NormalizeIpTest(unittest.TestCase):
+    def test_normalize_ip(self):
+        n = monitor_mod.normalize_ip
+        self.assertEqual(n("193.202.112.94"), "193.202.112.94")
+        self.assertEqual(n("::ffff:193.202.112.94"), "193.202.112.94")
+        self.assertEqual(n("[::ffff:193.202.112.94]"), "193.202.112.94")
+        self.assertEqual(n("::FFFF:C1CA:705E"), "193.202.112.94")
+        self.assertEqual(n("fe80::1%eth0"), "fe80::1")
+        self.assertEqual(n("2606:4700::1"), "2606:4700::1")
+        self.assertEqual(n("  Gateway.Discord.GG "), "gateway.discord.gg")
+        self.assertEqual(n("%%çöp"), "%%çöp")
+
+
+class MonitorMappedAddressTest(MonitorTestBase):
+    def test_ipv4_mapped_game_peer_is_never_probed_or_added(self):
+        self.ss_text = _game_line("[::ffff:193.202.112.94]", 13328)
+        self.resolve_map["gateway.discord.gg"] = MAIN_IP
+        rows = self.tick()
+        [game] = [t for t in self.db.list_targets() if t["kind"] == "game"]
+        self.assertEqual(game["host"], MAIN_IP)  # tek yazım biçimi
+        with self.assertRaises(ValueError) as ctx:
+            self.mon.add_manual_target("tcp", MAIN_IP, 443, "")
+        self.assertIn("pasif", str(ctx.exception))
+        self.tick()
+        probed = set(self.calls["tcp"]) | set(self.calls["dns"]) | set(self.calls["icmp"])
+        self.assertNotIn(MAIN_IP, probed)
+        self.assertNotIn(self.tid("gateway.discord.gg"), {r.target_id for r in rows})
+
+    def test_mapped_spelling_from_resolver_is_not_probed(self):
+        self.resolve_map["gateway.discord.gg"] = "::ffff:" + MAIN_IP
+        rows = self.tick()
+        self.assertNotIn(self.tid("gateway.discord.gg"), {r.target_id for r in rows})
+        probed = set(self.calls["tcp"]) | set(self.calls["dns"]) | set(self.calls["icmp"])
+        self.assertFalse({MAIN_IP, "::ffff:" + MAIN_IP} & probed)
+
+    def test_both_spellings_of_one_peer_yield_one_row(self):
+        self.ss_text = (_game_line("193.202.112.94", 13328)
+                        + _game_line("[::ffff:193.202.112.94]", 13328, local="172.16.0.2:5001"))
+        rows = self.tick()
+        self.assertEqual(len([t for t in self.db.list_targets() if t["kind"] == "game"]), 1)
+        self.assertEqual(len([r for r in rows if r.target_id == self.tid(MAIN_IP)]), 1)
+
+    def test_target_added_before_game_peer_is_skipped_once_peer_appears(self):
+        self.ss_text = NON_GAME_TEXT
+        tid = self.mon.add_manual_target("tcp", "203.0.113.7", 443, "Önce")
+        self.tick()
+        self.assertEqual(self.calls["tcp"].count("203.0.113.7"), 1)
+        self.ss_text = NON_GAME_TEXT + _game_line("[::ffff:203.0.113.7]", 443)
+        rows = self.tick()
+        self.tick()
+        self.assertEqual(self.calls["tcp"].count("203.0.113.7"), 1)
+        self.assertNotIn(tid, {r.target_id for r in rows})
+
+    def test_game_targets_from_db_are_known_at_startup(self):
+        db2 = Database(Path(self._tmp.name) / "ikinci.db")
+        self.addCleanup(db2.close)
+        db2.upsert_target("game", MAIN_IP, 13328, "Oyun ana bağlantısı", "auto")
+        old = db2.upsert_target("game", "::ffff:" + TLS_IP, 443, "Oyun bağlantısı", "auto")
+        db2.conn.execute("UPDATE targets SET enabled = 0 WHERE id = ?", (old,))
+        db2.conn.commit()
+        self.ss_text = ""
+        mon2 = Monitor(db2, self._readers(), clock=lambda: self.now)
+        mon2.ensure_default_targets()
+        for ip in (MAIN_IP, TLS_IP):
+            with self.assertRaises(ValueError) as ctx:
+                mon2.add_manual_target("tcp", ip, 443, "")
+            self.assertIn("pasif", str(ctx.exception))
+        self.resolve_map["gateway.discord.gg"] = TLS_IP
+        self.now += 2
+        mon2.tick()
+        probed = set(self.calls["tcp"]) | set(self.calls["dns"]) | set(self.calls["icmp"])
+        self.assertTrue(probed)
+        self.assertFalse(probed & {MAIN_IP, TLS_IP})
+
+
+class MonitorGameEventClosingTest(MonitorTestBase):
+    def _open_tls_event(self):
+        self.ss_text = TLS_ACTIVE
+        self.tick()
+        [event] = self.events("latency_ms")
+        self.assertIsNone(event["end_ms"])
+        self.assertEqual(event["target_id"], self.tid(TLS_IP))
+
+    def test_event_closed_when_non_main_socket_disappears(self):
+        self._open_tls_event()
+        self.ss_text = _without_peer(TLS_ACTIVE, TLS_IP)
+        self.tick()
+        [event] = self.events("latency_ms")
+        self.assertEqual(event["end_ms"], int(self.now * 1000))
+        self.assertEqual(self.events("connection"), [])  # ana bağlantı değil, hâlâ var
+
+    def test_event_closed_when_socket_turns_idle(self):
+        self._open_tls_event()
+        self.ss_text = TLS_IDLE
+        rows = self.tick()
+        self.assertTrue(self.row_for(rows, TLS_IP).idle)
+        [event] = self.events("latency_ms")
+        self.assertEqual(event["end_ms"], int(self.now * 1000))
+
+
+class MonitorEmptySsTest(MonitorTestBase):
+    def test_single_empty_read_is_transient(self):
+        self.tick()
+        self.ss_text = ""
+        rows = self.tick()
+        self.assertNotIn(self.tid(MAIN_IP), {r.target_id for r in rows})
+        self.assertEqual(self.events("connection"), [])
+        self.assertTrue(rows)  # aktif hedefler sürdü
+        self.ss_text = (FIXTURE.replace(" retrans:0/1 ", " retrans:0/3 ")
+                        .replace("data_segs_out:32614", "data_segs_out:32814"))
+        main = self.row_for(self.tick(), MAIN_IP)
+        self.assertEqual(main.loss_pct, 1.0)  # taban korundu
+
+    def test_three_empty_reads_close_connection(self):
+        self.tick()
+        self.ss_text = ""
+        self.tick()
+        self.tick()
+        self.assertEqual(self.events("connection"), [])
+        self.tick()
+        [event] = self.events("connection")
+        self.assertIn("Oyun ana bağlantısı kapandı", event["detail"])
+
+    def test_non_empty_text_resets_empty_counter(self):
+        self.tick()
+        self.ss_text = ""
+        self.tick()
+        self.tick()
+        self.ss_text = FIXTURE
+        self.tick()
+        self.ss_text = ""
+        self.tick()
+        self.tick()
+        self.assertEqual(self.events("connection"), [])
+
+
+class MonitorRestartTest(MonitorTestBase):
+    def test_start_right_after_stop_mid_tick_keeps_monitoring(self):
+        entered, gate = threading.Event(), threading.Event()
+        ss_calls, second_tick = [], threading.Event()
+        first = []
+
+        def slow_tcp(ip, port):
+            if not first:
+                first.append(1)
+                entered.set()
+                gate.wait(5.0)
+            return ProbeResult(True, 10.0, None)
+
+        def counting_ss():
+            ss_calls.append(1)
+            if len(ss_calls) >= 2:
+                second_tick.set()
+            return ""
+
+        self.mon._readers.tcp = slow_tcp
+        self.mon._readers.ss = counting_ss
+        self.addCleanup(self.mon.stop)
+        self.addCleanup(gate.set)
+        self.mon.start()
+        self.assertTrue(entered.wait(2.0))
+        threading.Timer(1.5, gate.set).start()
+        self.mon.stop()
+        self.assertFalse(self.mon.is_running())  # durdurma istendi
+        self.mon.start()                         # eski tur bitene kadar bekler
+        self.assertTrue(self.mon.is_running())
+        self.assertTrue(second_tick.wait(3.0))
+        workers = [t for t in threading.enumerate() if t.name == "ag-izleyici-olcum"]
+        self.assertEqual(len(workers), 1)
+
+    def test_start_when_running_is_noop(self):
+        self.mon.start()
+        self.addCleanup(self.mon.stop)
+        thread = self.mon._thread
+        self.mon.start()
+        self.assertIs(self.mon._thread, thread)
 
 
 if __name__ == "__main__":

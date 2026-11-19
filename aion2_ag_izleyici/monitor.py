@@ -35,6 +35,8 @@ PURGE_EVERY_S = 3600
 
 _MAX_WORKERS = 4
 _STOP_JOIN_S = 1.0
+_RESTART_JOIN_S = 6.0
+_EMPTY_SS_LIMIT = 3
 _GAME_IP_MESSAGE = ("Bu adres oyunun kendi bağlantısı; oyun bağlantıları "
                     "yalnızca pasif izlenir.")
 _INVALID_MESSAGE = "Geçersiz adres veya port."
@@ -126,6 +128,23 @@ def _valid_host(host) -> bool:
     return not all(p.isdigit() for p in labels)  # "999.1.1.1" gibi sahte IP'ler
 
 
+def normalize_ip(text) -> str:
+    """Tek yazım biçimi: köşeli parantez, %kapsam ve IPv4-eşlemeli IPv6 (::ffff:a.b.c.d)
+    atılır; ayrıştırılamazsa kırpılmış küçük harfli girdi döner."""
+    original = str(text).strip()
+    cleaned = original
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    cleaned = cleaned.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return original.lower()
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return str(ip)
+
+
 def _is_private(ip: str) -> bool:
     try:
         return ipaddress.ip_address(ip).is_private
@@ -145,7 +164,10 @@ class Monitor:
         self._target_ids: dict[tuple, int] = {}
         self._game_ips: set[str] = set()
         self._socket_state: dict[tuple[str, int], _SocketState] = {}
-        self._main_keys: dict[tuple[str, int], int] = {}
+        self._game_peers: dict[tuple[str, int], int] = {}
+        self._idle_ids: set[int] = set()
+        self._empty_ss = 0
+        self._lifecycle_lock = threading.Lock()
         self._active_state: dict[int, _ActiveState] = {}
         self._warp: Optional[str] = None
         self._warp_read_s: Optional[float] = None
@@ -179,6 +201,8 @@ class Monitor:
     # --- hedefler ---------------------------------------------------------
 
     def _remember(self, kind: str, host: str, port: Optional[int], target_id: int) -> None:
+        if kind == "game":
+            host = normalize_ip(host)
         with self._state_lock:
             self._target_ids[(kind, host, port)] = target_id
             if kind == "game":
@@ -217,16 +241,17 @@ class Monitor:
             port = None
         if not isinstance(name, str):
             raise ValueError(_INVALID_MESSAGE)
-        ip = self._resolve(host)
+        resolved = self._resolve(host)
         with self._state_lock:
-            if ip is not None and ip in self._game_ips:
+            if {normalize_ip(host), resolved} & self._game_ips:
                 raise ValueError(_GAME_IP_MESSAGE)
         label = name.strip() or (f"{host}:{port}" if port is not None else host)
         return self._target_id(kind, host, port, label, "manual")
 
     def _resolve(self, host: str) -> Optional[str]:
         try:
-            return self._readers.resolver.resolve(host)
+            ip = self._readers.resolver.resolve(host)
+            return None if ip is None else normalize_ip(ip)
         except Exception:
             log.exception("Ad çözülemedi: %r", host)
             return None
@@ -267,32 +292,61 @@ class Monitor:
 
     # oyun (pasif)
 
-    def _game_samples(self, now_ms: int, cfg: dict) -> list[_Sample]:
+    def _read_game_sockets(self, cfg: dict) -> Optional[dict]:
+        """Oyun soketleri (normalize IP anahtarlı); geçici boş okumada None döner."""
         try:
             text = self._readers.ss()
-            sockets = find_game_sockets(parse_ss_tinp(text), cfg["game_process_names"])
+        except Exception:
+            log.exception("ss okunamadı")
+            text = ""
+        if not text.strip():
+            # Boş çıktı çoğu zaman geçici okuma hatasıdır; 3 ardışık boşta gerçek sayılır.
+            self._empty_ss += 1
+            if self._empty_ss < _EMPTY_SS_LIMIT:
+                return None
+        else:
+            self._empty_ss = 0
+        found: dict[tuple[str, int], object] = {}
+        try:
+            parsed = find_game_sockets(parse_ss_tinp(text), cfg["game_process_names"])
         except Exception:
             log.exception("ss çıktısı işlenemedi")
-            sockets = {}
+            return None
+        for (ip, port), sock in parsed.items():
+            key = (normalize_ip(ip), port)
+            current = found.get(key)
+            if current is None or (sock.lastrcv_ms or 0) < (current.lastrcv_ms or 0):
+                found[key] = sock
+        return found
+
+    def _game_samples(self, now_ms: int, cfg: dict) -> list[_Sample]:
+        sockets = self._read_game_sockets(cfg)
+        if sockets is None:
+            return []
         main_port = cfg["game_main_port"]
-        samples, current_main = [], {}
+        samples, peers, idle_ids = [], {}, set()
         for (ip, port), sock in sockets.items():
             name = "Oyun ana bağlantısı" if port == main_port else "Oyun bağlantısı"
             target_id = self._target_id("game", ip, port, name, "auto")
-            samples.append(self._game_sample(target_id, sock))
-            if port == main_port:
-                current_main[(ip, port)] = target_id
-        for key, target_id in self._main_keys.items():
-            if key not in current_main:
+            sample = self._game_sample(target_id, (ip, port), sock)
+            samples.append(sample)
+            peers[(ip, port)] = target_id
+            if sample.idle:
+                idle_ids.add(target_id)
+                if target_id not in self._idle_ids:  # boşta geçişinde açık olaylar kapanır
+                    self._safe_events(self._events.close_target, target_id, now_ms)
+        for key, target_id in self._game_peers.items():
+            if key in peers:
+                continue
+            if key[1] == main_port:
                 self._safe_events(self._events.instant, target_id, "connection", now_ms,
                                   f"Oyun ana bağlantısı kapandı: {key[0]}:{key[1]}")
-                self._safe_events(self._events.close_target, target_id, now_ms)
-        self._main_keys = current_main
+            self._safe_events(self._events.close_target, target_id, now_ms)
+        self._game_peers, self._idle_ids = peers, idle_ids
         self._socket_state = {k: v for k, v in self._socket_state.items() if k in sockets}
         return samples
 
-    def _game_sample(self, target_id: int, sock) -> _Sample:
-        key = (sock.peer_ip, sock.peer_port)
+    def _game_sample(self, target_id: int, key: tuple[str, int], sock) -> _Sample:
         four_tuple = (sock.local_ip, sock.local_port, sock.peer_ip, sock.peer_port)
         state = self._socket_state.get(key)
         data_delta = None
@@ -406,8 +460,8 @@ class Monitor:
 
     # --- döngü ------------------------------------------------------------
 
-    def _run(self) -> None:
-        while not self._stop_event.is_set():
+    def _run(self, stop_event: threading.Event) -> None:
+        while not stop_event.is_set():
             started = time.monotonic()
             try:
                 self.tick()
@@ -415,29 +469,38 @@ class Monitor:
                 log.exception("Ölçüm turunda beklenmeyen hata")
             interval = float(self.settings()["interval_s"])
             # Tur aralığı aşarsa bekleme sıfır olur ve tur birikmeden hemen başlar.
-            self._stop_event.wait(max(0.0, started + interval - time.monotonic()))
+            stop_event.wait(max(0.0, started + interval - time.monotonic()))
 
     def start(self) -> None:
-        if self.is_running():
-            return
-        try:
-            self.ensure_default_targets()
-        except Exception:
-            log.exception("Varsayılan hedefler eklenemedi")
-        self._stop_event.clear()
-        self._thread = threading.Thread(target=self._run, name="ag-izleyici-olcum", daemon=True)
-        self._thread.start()
+        with self._lifecycle_lock:
+            thread = self._thread
+            if thread is not None and thread.is_alive():
+                if not self._stop_event.is_set():
+                    return
+                thread.join(timeout=_RESTART_JOIN_S)  # durdurulan tur bitsin
+                if thread.is_alive():
+                    log.error("Eski ölçüm iş parçacığı bitmedi; yeniden başlatılamadı")
+                    return
+            try:
+                self.ensure_default_targets()
+            except Exception:
+                log.exception("Varsayılan hedefler eklenemedi")
+            self._stop_event = threading.Event()
+            self._thread = threading.Thread(target=self._run, args=(self._stop_event,),
+                                            name="ag-izleyici-olcum", daemon=True)
+            self._thread.start()
 
     def stop(self) -> None:
-        self._stop_event.set()
-        thread = self._thread
-        if thread is not None:
-            thread.join(timeout=_STOP_JOIN_S)
-            if not thread.is_alive():
-                self._thread = None
+        with self._lifecycle_lock:
+            self._stop_event.set()
+            thread = self._thread
+            if thread is not None:
+                thread.join(timeout=_STOP_JOIN_S)
 
     def is_running(self) -> bool:
-        return self._thread is not None and self._thread.is_alive()
+        thread = self._thread
+        return (thread is not None and thread.is_alive()
+                and not self._stop_event.is_set())
 
     def warp_status(self) -> str:
         return self._warp or "unknown"
