@@ -10,7 +10,7 @@ from unittest import mock
 from aion2_ag_izleyici import monitor as monitor_mod
 from aion2_ag_izleyici.db import Database
 from aion2_ag_izleyici.monitor import (ACTIVE_MIN_INTERVAL_S, MIN_EVAL_SEGS,
-                                       WARP_REFRESH_S, Monitor, Readers)
+                                       MIN_LOSS_SAMPLES, WARP_REFRESH_S, Monitor, Readers)
 from aion2_ag_izleyici.probes import ProbeResult, Resolver
 from aion2_ag_izleyici.settings import merge_settings
 
@@ -345,6 +345,58 @@ class MonitorActiveTest(MonitorTestBase):
         ins.assert_called_once()
         seen.assert_called_once()
         self.assertEqual(len(ins.call_args.args[0]), len(rows))
+
+
+class MonitorLossSampleCountTest(MonitorTestBase):
+    """F3: kayıp, pencerede en az MIN_LOSS_SAMPLES örnek varken sınıflandırılır."""
+
+    def test_constant(self):
+        self.assertEqual(MIN_LOSS_SAMPLES, 5)
+
+    def test_startup_failures_do_not_open_loss_events(self):
+        self.dns_fail["1.1.1.1"] = [True] * 8
+        host = "1.1.1.1"
+        for n in range(1, MIN_LOSS_SAMPLES):
+            row = self.row_for(self.tick(), host)
+            self.assertEqual(row.loss_pct, 100.0, n)      # ham değer yine yazılır
+            self.assertEqual(row.tier, "unknown", n)       # ama sınıflandırılmaz
+            self.assertEqual(self.events("loss_pct"), [], n)
+        row = self.row_for(self.tick(), host)              # 5. örnek
+        self.assertEqual(row.tier, "red")
+        [event] = self.events("loss_pct")
+        self.assertEqual((event["worst_value"], event["target_id"]), (100.0, self.tid(host)))
+
+    def test_latency_and_jitter_still_evaluated_before_enough_loss_samples(self):
+        self.tcp_rtt = 900.0
+        row = self.row_for(self.tick(), "gateway.discord.gg")   # 1. örnek
+        self.assertEqual(row.tier, "red")
+        self.assertEqual(len(self.events("latency_ms")), 1)
+        self.assertEqual(self.events("loss_pct"), [])
+
+    def test_passive_loss_needs_enough_samples_too(self):
+        peer = "203.0.113.9"
+        segs = 100
+        retrans = 0
+
+        def line():
+            return _game_line(peer, 443, rtt="10.0/1.0", lastrcv=50, segs=segs,
+                              retrans=f"0/{retrans}")
+
+        self.ss_text = line()
+        self.tick()                                          # taban (fark yok)
+        losses = []
+        for n in range(1, MIN_LOSS_SAMPLES + 1):
+            segs += 100
+            retrans += 50                                    # %33 kayıp
+            self.ss_text = line()
+            row = self.row_for(self.tick(), peer)
+            losses.append(row.loss_pct)
+            if n < MIN_LOSS_SAMPLES:
+                self.assertNotEqual(row.tier, "red", n)
+                self.assertEqual(self.events("loss_pct"), [], n)
+        self.assertTrue(all(v and v > 10 for v in losses), losses)
+        self.assertEqual(row.tier, "red")
+        self.assertEqual(len(self.events("loss_pct")), 1)
 
 
 class MonitorTargetsTest(MonitorTestBase):

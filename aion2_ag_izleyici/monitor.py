@@ -31,6 +31,7 @@ log = logging.getLogger("aion2_ag_izleyici")
 ACTIVE_MIN_INTERVAL_S = 2.0
 IDLE_LASTRCV_MS = 10_000
 MIN_EVAL_SEGS = 3
+MIN_LOSS_SAMPLES = 5
 WARP_REFRESH_S = 5.0
 PURGE_EVERY_S = 3600
 
@@ -73,6 +74,7 @@ class _Sample:
     retrans_total: Optional[int] = None
     data_segs_out: Optional[int] = None
     lastrcv_ms: Optional[int] = None
+    loss_samples: int = 0   # kayıp penceresindeki örnek sayısı
 
 
 @dataclass
@@ -390,7 +392,8 @@ class Monitor:
             idle = data_delta < MIN_EVAL_SEGS
         return _Sample(target_id, True, sock.rtt_ms, sock.rttvar_ms,
                        passive_loss_pct(list(state.deltas)), idle, sock.rttvar_ms,
-                       sock.retrans_total, sock.data_segs_out, sock.lastrcv_ms)
+                       sock.retrans_total, sock.data_segs_out, sock.lastrcv_ms,
+                       len(state.deltas))
 
     # aktif hedefler
 
@@ -449,7 +452,7 @@ class Monitor:
         if rtt is not None:
             state.rtts.append(rtt)
         return _Sample(target_id, ok, rtt, jitter_ms(list(state.rtts)),
-                       loss_pct(list(state.oks)))
+                       loss_pct(list(state.oks)), loss_samples=len(state.oks))
 
     # değerlendirme ve yazma
 
@@ -462,6 +465,10 @@ class Monitor:
                 tier = "idle"
             else:
                 values = {metric: getattr(s, attr) for metric, attr in _METRIC_KEYS}
+                if s.loss_samples < MIN_LOSS_SAMPLES:
+                    # Birkaç örnekten çıkan kayıp yüzdesi güvenilmez (ilk başarısız örnek %100
+                    # okunur): satıra yazılır ama kademe ve olaylar yalnızca gecikme/titremeye bakar.
+                    values["loss_pct"] = None
                 tier = worst_tier(classify(values[m], limits[m]["yellow"], limits[m]["red"])
                                   for m, _ in _METRIC_KEYS)
                 self._safe_events(self._events.observe, s.target_id, now_ms, values, limits)
