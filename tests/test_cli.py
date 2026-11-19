@@ -23,6 +23,7 @@ from pathlib import Path
 from unittest import mock
 
 from aion2_ag_izleyici import __main__ as cli
+from aion2_ag_izleyici.autostart import UNIT_NAME, AutostartError
 from aion2_ag_izleyici.db import Database
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -663,6 +664,67 @@ class ParserTest(unittest.TestCase):
                             self.assertRaises(SystemExit) as caught:
                         cli.build_parser().parse_args([command, "--port", bad])
                     self.assertEqual(caught.exception.code, 2)
+
+
+class AutostartCommandTest(CliTestBase):
+    """`autostart status|enable|disable`: AG_IZLEYICI_SYSTEMD_DIR ile test kipinde (systemctl yok)."""
+
+    def setUp(self):
+        super().setUp()
+        self.unit_dir = self.tmp / "sistemd"
+        patcher = mock.patch.dict(os.environ, {"AG_IZLEYICI_SYSTEMD_DIR": str(self.unit_dir)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.unit = self.unit_dir / UNIT_NAME
+
+    def test_status_enable_disable_roundtrip_in_test_mode(self):
+        code, out, err = run_cli("autostart", "status")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("kapalı", out)
+        code, out, err = run_cli("autostart", "enable")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("açıldı", out)
+        self.assertTrue(self.unit.is_file())
+        code, out, err = run_cli("autostart", "status")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("açık", out)
+        code, out, err = run_cli("autostart", "disable")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("kapatıldı", out)
+        self.assertIn("çalışan uygulama durmadı", out)
+        self.assertFalse(self.unit.exists())
+        self.assertFalse((self.tmp / "home").exists(), "gerçek ev klasörüne dokunulmamalı")
+
+    def test_enable_and_disable_twice_are_fine(self):
+        for action in ("enable", "enable", "disable", "disable"):
+            self.assertEqual(run_cli("autostart", action)[0], 0, action)
+
+    def test_autostart_error_goes_to_stderr_with_exit_code_1(self):
+        for action in ("enable", "disable"):
+            with mock.patch.object(cli.autostart, action,
+                                   side_effect=AutostartError("Şu şey olmadı.")):
+                code, out, err = run_cli("autostart", action)
+            self.assertEqual((code, out, err), (1, "", "Şu şey olmadı.\n"), action)
+
+    def test_status_unavailable_reports_message_and_exit_1(self):
+        answer = {"enabled": False, "available": False, "message": "Bulunamadı."}
+        with mock.patch.object(cli.autostart, "status", return_value=answer):
+            code, out, err = run_cli("autostart", "status")
+        self.assertEqual((code, out, err), (1, "", "Bulunamadı.\n"))
+
+    def test_status_shows_server_message_when_available(self):
+        answer = {"enabled": False, "available": True, "message": "Yanıt gelmedi."}
+        with mock.patch.object(cli.autostart, "status", return_value=answer):
+            code, out, err = run_cli("autostart", "status")
+        self.assertEqual(code, 0)
+        self.assertIn("kapalı", out)
+        self.assertIn("Yanıt gelmedi.", err)
+
+    def test_parser_requires_a_valid_action(self):
+        for argv in (["autostart"], ["autostart", "baslat"]):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+                cli.build_parser().parse_args(argv)
+            self.assertEqual(caught.exception.code, 2)
 
 
 # --- masaüstü kısayol betikleri ----------------------------------------------------

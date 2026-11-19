@@ -1,6 +1,7 @@
 """Komut satırı girişi: `python3 -m aion2_ag_izleyici run`.
 
-`start`, `stop` ve `status` masaüstü kısayollarının kullandığı komutlardır; her alt komut
+`start`, `stop` ve `status` masaüstü kısayollarının kullandığı komutlardır; `autostart`
+bilgisayara girişte otomatik başlatmayı açar/kapatır (iş `autostart.py`'de yapılır). Her alt komut
 `build_parser` içinde kendi işlevini `set_defaults(func=...)` ile bağlar.
 """
 
@@ -24,7 +25,7 @@ import webbrowser
 from pathlib import Path
 from typing import Optional
 
-from . import APP_ID
+from . import APP_ID, autostart
 from .db import Database
 from .monitor import Monitor
 from .paths import db_path, state_dir
@@ -485,6 +486,30 @@ def _cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+# --- autostart -------------------------------------------------------------------
+
+def _cmd_autostart(args: argparse.Namespace) -> int:
+    try:
+        if args.action == "enable":
+            autostart.enable()
+            print("Bilgisayara girişte otomatik başlatma açıldı.")
+        elif args.action == "disable":
+            autostart.disable()
+            print("Otomatik başlatma kapatıldı; çalışan uygulama durmadı.")
+        else:
+            state = autostart.status()
+            if not state["available"]:
+                print(state["message"], file=sys.stderr)
+                return 1
+            print("Açılışta otomatik başlatma: " + ("açık." if state["enabled"] else "kapalı."))
+            if state["message"]:
+                print(state["message"], file=sys.stderr)
+    except autostart.AutostartError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    return 0
+
+
 # --- komut satırı -----------------------------------------------------------------
 
 def _port_arg(text: str) -> int:
@@ -514,6 +539,11 @@ def build_parser() -> argparse.ArgumentParser:
         sub_parser.add_argument("--port", type=_port_arg, default=DEFAULT_PORT,
                                 help=f"Port (varsayılan {DEFAULT_PORT})")
         sub_parser.set_defaults(func=func)
+    auto = sub.add_parser("autostart", help="Bilgisayara girişte otomatik başlatmayı yönetir")
+    auto.add_argument("action", choices=("enable", "disable", "status"),
+                      metavar="{enable,disable,status}",
+                      help="enable: aç, disable: kapat, status: durumu göster")
+    auto.set_defaults(func=_cmd_autostart)
     return parser
 
 
