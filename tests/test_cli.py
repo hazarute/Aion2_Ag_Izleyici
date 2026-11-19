@@ -1,0 +1,841 @@
+"""Komut satırı testleri: health, start, stop, status ve masaüstü kısayol betikleri.
+
+Hepsi hermetiktir: geçici HOME ve XDG_* klasörleri, bind(0) ile seçilen boş port,
+kayıtlı `auto_start=False` (hiçbir aktif ölçüm gönderilmez). Gerçek ev klasörüne,
+masaüstüne veya ağa dokunulmaz.
+"""
+
+import contextlib
+import io
+import json
+import os
+import signal
+import socket
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+from unittest import mock
+
+from aion2_ag_izleyici import __main__ as cli
+from aion2_ag_izleyici.db import Database
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+INSTALL = PROJECT_ROOT / "scripts" / "install.sh"
+UNINSTALL = PROJECT_ROOT / "scripts" / "uninstall.sh"
+NOT_RUNNING = "Ağ İzleyici zaten kapalı."
+DEAD_PID = 2**31 - 1   # hiçbir sistemde geçerli bir pid değildir
+
+
+def free_port() -> int:
+    """0'a bağla, numarayı al, kapat (küçük yarış: yerel test makinesinde pratikte görülmez)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def run_cli(*argv):
+    """cli.main'i süreç içinde çalıştırır; (çıkış kodu, stdout, stderr) döner."""
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = cli.main(list(argv))
+    return code, out.getvalue(), err.getvalue()
+
+
+class _ForeignHttp:
+    """127.0.0.1'de verilen yanıtı dönen, bize ait olmayan basit HTTP sunucusu."""
+
+    def __init__(self, status=404, body=b"yok", content_type="text/plain"):
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                outer.hosts.append(self.headers.get("Host"))
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.hosts = []
+        # HTTPServer değil: HTTPServer.server_bind getfqdn ile ters DNS araması yapar.
+        self.server = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+
+class _RawListener:
+    """HTTP konuşmayan yabancı servis: bağlantıyı kabul eder; `reply` varsa yazıp kapatır."""
+
+    def __init__(self, reply=None):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen()
+        self.port = self.sock.getsockname()[1]
+        self._reply = reply
+        self._stop = threading.Event()
+        self._held = []
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self):
+        self.sock.settimeout(0.05)
+        while not self._stop.is_set():
+            try:
+                conn, _addr = self.sock.accept()
+            except (socket.timeout, TimeoutError):
+                continue
+            except OSError:
+                return
+            if self._reply is None:
+                self._held.append(conn)   # hiçbir şey okumaz, yazmaz
+            else:
+                with conn:
+                    conn.sendall(self._reply)
+
+    def close(self):
+        self._stop.set()
+        self.thread.join(timeout=5)
+        for conn in self._held:
+            conn.close()
+        self.sock.close()
+
+
+class CliTestBase(unittest.TestCase):
+    """Geçici HOME/XDG klasörleri ve kayıtlı auto_start=False ile süreç içi ortam."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.db_file = self.tmp / "izleyici.db"
+        db = Database(self.db_file)
+        db.save_setting_blob({"auto_start": False})   # ölçüm başlamaz: aktif ölçüm gönderilmez
+        db.close()
+        self.state = self.tmp / "state" / "aion2-ag-izleyici"
+        self.pid_file = self.state / "izleyici.pid"
+        patcher = mock.patch.dict(os.environ, {
+            "HOME": str(self.tmp / "home"),
+            "XDG_STATE_HOME": str(self.tmp / "state"),
+            "XDG_DATA_HOME": str(self.tmp / "data"),
+            "AG_IZLEYICI_DB": str(self.db_file),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        })
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.port = free_port()
+        # Bekleme süreleri kısa: başarısızlık yolları testi yavaşlatmasın.
+        for name, value in (("START_WAIT_S", 0.5), ("STOP_WAIT_S", 0.5),
+                            ("POLL_INTERVAL_S", 0.01)):
+            patcher = mock.patch.object(cli, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def foreign_http(self, **kwargs):
+        server = _ForeignHttp(**kwargs)
+        self.addCleanup(server.close)
+        return server
+
+    def raw_listener(self, reply=None):
+        listener = _RawListener(reply)
+        self.addCleanup(listener.close)
+        return listener
+
+    def spawn(self, argv, **kwargs):
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, **kwargs)
+        self.addCleanup(self._reap, proc)
+        return proc
+
+    @staticmethod
+    def _reap(proc):
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=10)
+
+    def fake_instance(self, port=None):
+        """cmdline'ında `aion2_ag_izleyici run --port N` geçen, hiçbir şey dinlemeyen süreç."""
+        proc = self.spawn([sys.executable, "-c", "import time; time.sleep(60)",
+                           "aion2_ag_izleyici", "run", "--port", str(port or self.port)])
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:   # cmdline exec'ten sonra görünür
+            try:
+                if b"aion2_ag_izleyici" in Path(f"/proc/{proc.pid}/cmdline").read_bytes():
+                    return proc
+            except OSError:
+                pass
+            time.sleep(0.01)
+        self.fail("sahte süreç hazır olmadı")
+
+    def write_pid(self, text):
+        self.state.mkdir(parents=True, exist_ok=True)
+        self.pid_file.write_text(str(text), encoding="utf-8")
+
+
+# --- health -------------------------------------------------------------------
+
+class HealthTest(CliTestBase):
+    def test_health_none_when_nothing_listens(self):
+        self.assertEqual(cli.health(self.port), "none")
+
+    def test_health_other_for_foreign_server(self):
+        server = self.foreign_http(status=404)   # 404 dönen basit http.server
+        self.assertEqual(cli.health(server.port), "other")
+        self.assertEqual(server.hosts, [f"127.0.0.1:{server.port}"])   # Host başlığı doğru
+
+    def test_health_other_for_wrong_app_json(self):
+        server = self.foreign_http(status=200, body=json.dumps({"app": "baska"}).encode(),
+                                   content_type="application/json")
+        self.assertEqual(cli.health(server.port), "other")
+
+    def test_health_other_for_non_json_200(self):
+        server = self.foreign_http(status=200, body=b"<html>merhaba</html>",
+                                   content_type="text/html")
+        self.assertEqual(cli.health(server.port), "other")
+
+    def test_health_other_for_json_that_is_not_an_object(self):
+        server = self.foreign_http(status=200, body=b'["aion2-ag-izleyici"]',
+                                   content_type="application/json")
+        self.assertEqual(cli.health(server.port), "other")
+
+    def test_health_ours_for_matching_app_json(self):
+        server = self.foreign_http(status=200, body=json.dumps(
+            {"app": "aion2-ag-izleyici", "version": "1.0.0"}).encode(),
+            content_type="application/json")
+        self.assertEqual(cli.health(server.port), "ours")
+
+    def test_health_other_for_silent_non_http_listener_without_hanging(self):
+        listener = self.raw_listener(reply=None)
+        started = time.monotonic()
+        self.assertEqual(cli.health(listener.port, timeout_s=0.3), "other")
+        self.assertLess(time.monotonic() - started, 3)
+
+    def test_health_other_for_non_http_garbage(self):
+        listener = self.raw_listener(reply=b"SSH-2.0-OpenSSH_9.9\r\n")
+        self.assertEqual(cli.health(listener.port, timeout_s=0.5), "other")
+
+
+# --- run + stop ------------------------------------------------------------------
+
+class RunAndStopTest(CliTestBase):
+    def run_env(self):
+        return {"PATH": os.environ.get("PATH", ""), "HOME": str(self.tmp / "home"),
+                "XDG_STATE_HOME": str(self.tmp / "state"),
+                "XDG_DATA_HOME": str(self.tmp / "data"),
+                "AG_IZLEYICI_DB": str(self.db_file),
+                "PYTHONPATH": str(PROJECT_ROOT), "PYTHONDONTWRITEBYTECODE": "1"}
+
+    def wait_for(self, predicate, what, timeout=10):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            time.sleep(0.05)
+        self.fail(f"{timeout} sn içinde olmadı: {what}")
+
+    def test_run_and_stop_roundtrip(self):
+        proc = self.spawn([sys.executable, "-W", "error", "-m", "aion2_ag_izleyici", "run",
+                           "--port", str(self.port), "--no-browser"],
+                          cwd=PROJECT_ROOT, env=self.run_env())
+        self.wait_for(lambda: cli.health(self.port) == "ours", "health == ours")
+        self.assertEqual(self.pid_file.read_text().strip(), str(proc.pid))
+        code, out, err = run_cli("stop", "--port", str(self.port))
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(proc.wait(timeout=10), 0)    # süreç 10 sn içinde temiz çıkar
+        self.assertFalse(self.pid_file.exists())
+        self.assertEqual(cli.health(self.port), "none")
+
+    def test_status_reports_running_then_stopped(self):
+        proc = self.spawn([sys.executable, "-m", "aion2_ag_izleyici", "run",
+                           "--port", str(self.port), "--no-browser"],
+                          cwd=PROJECT_ROOT, env=self.run_env())
+        self.wait_for(lambda: cli.health(self.port) == "ours", "health == ours")
+        self.assertEqual(run_cli("status", "--port", str(self.port)),
+                         (0, f"Ağ İzleyici çalışıyor: http://127.0.0.1:{self.port}\n", ""))
+        self.assertEqual(run_cli("stop", "--port", str(self.port))[0], 0)
+        proc.wait(timeout=10)
+        self.assertEqual(run_cli("status", "--port", str(self.port)),
+                         (0, "Ağ İzleyici kapalı.\n", ""))
+
+    started_pid = None
+
+    def kill_started_instance(self):
+        """start'ın arka planda bıraktığı kopyayı öldürür ve toplar (test başarısız olsa bile
+        süreç sızmaz). Yalnızca cmdline'ı hâlâ Ağ İzleyici'ye ait olan süreç öldürülür."""
+        pid = self.started_pid
+        if pid is None:
+            try:
+                pid = int(self.pid_file.read_text())
+            except (OSError, ValueError):
+                return
+        if cli._is_ours(cli._cmdline(pid)):
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        with contextlib.suppress(ChildProcessError):
+            os.waitpid(pid, 0)   # zombiyi topla
+
+    def test_start_launches_detached_background_process_and_stop_ends_it(self):
+        self.addCleanup(self.kill_started_instance)
+        with mock.patch.object(cli.webbrowser, "open") as browser_open:
+            code, out, err = run_cli("start", "--port", str(self.port))
+        self.assertEqual((code, err), (0, ""), out)
+        browser_open.assert_called_once_with(f"http://127.0.0.1:{self.port}")
+        self.assertEqual(cli.health(self.port), "ours")
+        pid = self.started_pid = int(self.pid_file.read_text())
+        self.assertEqual(os.getsid(pid), pid)           # kendi oturumu: terminal kapanınca ölmez
+        self.assertNotEqual(os.getsid(pid), os.getsid(0))
+        self.assertEqual(run_cli("stop", "--port", str(self.port))[0], 0)
+        self.assertEqual(cli.health(self.port), "none")
+        self.assertFalse(self.pid_file.exists())
+
+
+# --- start (süreç ve tarayıcı taklitli) ------------------------------------------
+
+class StartTest(CliTestBase):
+    def start(self, health_results, poll_result=None, which="/usr/bin/notify-send",
+              popen_error=None):
+        """start'ı health/Popen/tarayıcı/notify-send taklitleriyle çalıştırır."""
+        fake_proc = mock.Mock()
+        fake_proc.poll.return_value = poll_result
+        with mock.patch.object(cli, "health", side_effect=health_results) as health, \
+                mock.patch.object(cli.subprocess, "Popen", return_value=fake_proc,
+                                  side_effect=popen_error) as popen, \
+                mock.patch.object(cli.webbrowser, "open") as browser_open, \
+                mock.patch.object(cli.subprocess, "run") as run, \
+                mock.patch.object(cli.shutil, "which", return_value=which):
+            result = run_cli("start", "--port", str(self.port))
+        return result, health, popen, browser_open, run
+
+    def test_start_when_already_running_opens_browser_only(self):
+        (code, out, err), _health, popen, browser_open, run = self.start(["ours"])
+        self.assertEqual((code, err), (0, ""), out)
+        popen.assert_not_called()
+        run.assert_not_called()
+        browser_open.assert_called_once_with(f"http://127.0.0.1:{self.port}")
+
+    def test_start_port_taken_by_other(self):
+        (code, _out, err), _health, popen, browser_open, run = self.start(["other"])
+        expected = f"{self.port} portu başka bir program tarafından kullanılıyor. " \
+                   "Ağ İzleyici açılamadı."
+        self.assertEqual(code, 1)
+        self.assertIn(expected, err)
+        popen.assert_not_called()
+        browser_open.assert_not_called()
+        run.assert_called_once()
+        args = run.call_args.args[0]
+        self.assertEqual(args[:2], ["notify-send", "Ağ İzleyici"])
+        self.assertIn("başka bir program", args[2])
+        self.assertEqual(args[2], expected)
+
+    def test_start_failure_without_notify_send_still_reports_on_stderr(self):
+        (code, _out, err), _health, _popen, _browser, run = self.start(["other"], which=None)
+        self.assertEqual(code, 1)
+        self.assertIn("başka bir program", err)
+        run.assert_not_called()
+
+    def test_start_failure_ignores_notify_send_failure(self):
+        fake_proc = mock.Mock()
+        with mock.patch.object(cli, "health", return_value="other"), \
+                mock.patch.object(cli.subprocess, "Popen", return_value=fake_proc), \
+                mock.patch.object(cli.webbrowser, "open"), \
+                mock.patch.object(cli.shutil, "which", return_value="/usr/bin/notify-send"), \
+                mock.patch.object(cli.subprocess, "run", side_effect=OSError("yok")):
+            code, _out, err = run_cli("start", "--port", str(self.port))
+        self.assertEqual(code, 1)
+        self.assertIn("başka bir program", err)
+
+    def test_start_spawns_detached_background_run_and_opens_browser_when_healthy(self):
+        (code, _out, err), _health, popen, browser_open, run = self.start(
+            ["none", "none", "ours"])
+        self.assertEqual((code, err), (0, ""))
+        popen.assert_called_once()
+        self.assertEqual(
+            popen.call_args.args[0],
+            [sys.executable, "-m", "aion2_ag_izleyici", "run", "--no-browser",
+             "--port", str(self.port)])
+        kwargs = popen.call_args.kwargs
+        self.assertIs(kwargs["start_new_session"], True)
+        self.assertEqual((kwargs["stdin"], kwargs["stdout"], kwargs["stderr"]),
+                         (subprocess.DEVNULL,) * 3)
+        self.assertEqual(Path(kwargs["cwd"]), PROJECT_ROOT)
+        self.assertFalse(kwargs.get("shell"))
+        browser_open.assert_called_once_with(f"http://127.0.0.1:{self.port}")
+        run.assert_not_called()
+
+    def test_start_fails_when_child_never_becomes_healthy(self):
+        (code, _out, err), _health, popen, browser_open, run = self.start(
+            ["none"] * 1000, poll_result=None)
+        log_path = self.state / "izleyici.log"
+        expected = f"Ağ İzleyici başlatılamadı. Ayrıntı: {log_path}"
+        self.assertEqual(code, 1)
+        self.assertIn(expected, err)
+        popen.assert_called_once()
+        browser_open.assert_not_called()
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], ["notify-send", "Ağ İzleyici", expected])
+
+    def test_start_fails_fast_when_child_exits_early(self):
+        started = time.monotonic()
+        with mock.patch.object(cli, "START_WAIT_S", 30.0):
+            (code, _out, err), _health, _popen, browser_open, _run = self.start(
+                ["none"] * 1000, poll_result=1)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(code, 1)
+        self.assertIn("Ağ İzleyici başlatılamadı. Ayrıntı: ", err)
+        browser_open.assert_not_called()
+
+    def test_start_child_lost_port_race_to_our_other_instance_is_success(self):
+        # Çift tıklama: ikinci alt süreç portu kaybedip çıkar; ama ilk kopya bizimdir.
+        (code, _out, err), _health, popen, browser_open, _run = self.start(
+            ["none", "none", "ours"], poll_result=1)
+        self.assertEqual((code, err), (0, ""))
+        popen.assert_called_once()
+        browser_open.assert_called_once()
+
+    def test_start_reports_when_process_cannot_be_launched(self):
+        (code, _out, err), _health, _popen, browser_open, run = self.start(
+            ["none"], popen_error=OSError("exec başarısız"))
+        self.assertEqual(code, 1)
+        self.assertIn("Ağ İzleyici başlatılamadı. Ayrıntı: ", err)
+        browser_open.assert_not_called()
+        run.assert_called_once()
+
+
+# --- stop -------------------------------------------------------------------------
+
+class StopTest(CliTestBase):
+    def test_stop_when_not_running(self):
+        with mock.patch.object(cli.os, "kill") as kill:
+            code, out, err = run_cli("stop", "--port", str(self.port))
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("zaten kapalı", out)
+        self.assertEqual(out.strip(), NOT_RUNNING)
+        kill.assert_not_called()
+
+    def test_stop_with_stale_pid_file_reports_closed_and_removes_it(self):
+        self.write_pid(DEAD_PID)
+        with mock.patch.object(cli.os, "kill") as kill:
+            code, out, err = run_cli("stop", "--port", str(self.port))
+        self.assertEqual((code, out.strip(), err), (0, NOT_RUNNING, ""))
+        kill.assert_not_called()
+        self.assertFalse(self.pid_file.exists())
+
+    def test_stop_with_garbage_pid_file_never_signals(self):
+        for garbage in ("", "abc", "0", "-1", "12 34", "1e3", "\x00\x01", "99999999999999999999"):
+            with self.subTest(garbage=garbage):
+                self.write_pid(garbage)
+                with mock.patch.object(cli.os, "kill") as kill:
+                    code, out, err = run_cli("stop", "--port", str(self.port))
+                self.assertEqual((code, out.strip(), err), (0, NOT_RUNNING, ""))
+                kill.assert_not_called()
+
+    def test_stop_with_unreadable_pid_file_never_signals(self):
+        self.state.mkdir(parents=True, exist_ok=True)
+        self.pid_file.mkdir()   # dosya yerine klasör: okuma OSError verir
+        with mock.patch.object(cli.os, "kill") as kill:
+            code, out, err = run_cli("stop", "--port", str(self.port))
+        self.assertEqual((code, out.strip(), err), (0, NOT_RUNNING, ""))
+        kill.assert_not_called()
+
+    def test_stop_never_signals_unverified_pid(self):
+        # Canlı ama bize ait olmayan süreç (cmdline'ında aion2_ag_izleyici yok).
+        other = self.spawn(["sleep", "60"])
+        self.write_pid(other.pid)
+        with mock.patch.object(cli.os, "kill") as kill:
+            code, out, err = run_cli("stop", "--port", str(self.port))
+        self.assertEqual((code, out.strip(), err), (0, NOT_RUNNING, ""))
+        kill.assert_not_called()
+        self.assertIsNone(other.poll())
+        self.assertFalse(self.pid_file.exists())   # yalan söyleyen eski PID dosyası silinir
+
+    def test_stop_never_signals_own_process_or_non_positive_pids(self):
+        for pid in (os.getpid(), 0, -1):
+            with self.subTest(pid=pid):
+                self.write_pid(pid)
+                with mock.patch.object(cli.os, "kill") as kill:
+                    run_cli("stop", "--port", str(self.port))
+                kill.assert_not_called()
+
+    def test_stop_sigterm_fallback_for_verified_process_when_http_fails(self):
+        child = self.fake_instance()
+        self.write_pid(child.pid)
+        code, out, err = run_cli("stop", "--port", str(self.port))
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(child.wait(timeout=10), -signal.SIGTERM)
+
+    def test_stop_sigterm_fallback_when_shutdown_request_fails(self):
+        child = self.fake_instance()
+        self.write_pid(child.pid)
+        # Sunucu bizim görünüyor ama /api/shutdown başarısız: PID yedeği devreye girer.
+        states = iter(["ours"])
+        with mock.patch.object(cli, "health", side_effect=lambda *a, **k: next(states, "none")), \
+                mock.patch.object(cli, "_post_shutdown", return_value=False) as post:
+            code, out, err = run_cli("stop", "--port", str(self.port))
+        self.assertEqual((code, err), (0, ""), out)
+        post.assert_called_once_with(self.port)
+        self.assertEqual(child.wait(timeout=10), -signal.SIGTERM)
+
+    def test_stop_does_not_signal_instance_running_on_another_port(self):
+        child = self.fake_instance(port=free_port())   # bizim süreç ama başka portta
+        self.write_pid(child.pid)
+        with mock.patch.object(cli.os, "kill") as kill:
+            code, out, err = run_cli("stop", "--port", str(self.port))
+        self.assertEqual((code, out.strip(), err), (0, NOT_RUNNING, ""))
+        kill.assert_not_called()
+        self.assertIsNone(child.poll())
+        self.assertTrue(self.pid_file.exists())   # başka kopyanın PID dosyasına dokunulmaz
+
+    def test_stop_never_posts_to_foreign_server(self):
+        server = self.foreign_http(status=404)
+        with mock.patch.object(cli, "_post_shutdown") as post:
+            code, out, err = run_cli("stop", "--port", str(server.port))
+        self.assertEqual((code, out.strip(), err), (0, NOT_RUNNING, ""))
+        post.assert_not_called()
+
+    def test_stop_fails_when_server_keeps_running(self):
+        with mock.patch.object(cli, "health", return_value="ours"), \
+                mock.patch.object(cli, "_post_shutdown", return_value=True):
+            code, out, err = run_cli("stop", "--port", str(self.port))
+        self.assertEqual(code, 1)
+        self.assertIn("kapanmadı", err)
+
+    def test_stop_fails_when_ours_but_cannot_be_stopped(self):
+        with mock.patch.object(cli, "health", return_value="ours"), \
+                mock.patch.object(cli, "_post_shutdown", return_value=False), \
+                mock.patch.object(cli.os, "kill") as kill:
+            code, out, err = run_cli("stop", "--port", str(self.port))
+        self.assertEqual(code, 1)
+        self.assertNotEqual(err, "")
+        kill.assert_not_called()
+
+
+# --- status ------------------------------------------------------------------------
+
+class StatusTest(CliTestBase):
+    def test_status_closed(self):
+        self.assertEqual(run_cli("status", "--port", str(self.port)),
+                         (0, "Ağ İzleyici kapalı.\n", ""))
+
+    def test_status_running(self):
+        with mock.patch.object(cli, "health", return_value="ours"):
+            self.assertEqual(run_cli("status", "--port", str(self.port)),
+                             (0, f"Ağ İzleyici çalışıyor: http://127.0.0.1:{self.port}\n", ""))
+
+    def test_status_port_used_by_other_program(self):
+        server = self.foreign_http(status=404)
+        code, out, err = run_cli("status", "--port", str(server.port))
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn(f"{server.port} portu başka bir program tarafından kullanılıyor", err)
+
+    def test_status_defaults_to_port_8765(self):
+        with mock.patch.object(cli, "health", return_value="ours") as health:
+            code, out, _err = run_cli("status")
+        self.assertEqual(code, 0)
+        self.assertEqual(out, "Ağ İzleyici çalışıyor: http://127.0.0.1:8765\n")
+        self.assertEqual(health.call_args.args[0], 8765)
+
+
+class ParserTest(unittest.TestCase):
+    def test_all_commands_accept_port_and_default_to_8765(self):
+        for command in ("run", "start", "stop", "status"):
+            with self.subTest(command=command):
+                self.assertEqual(cli.build_parser().parse_args([command]).port, 8765)
+                self.assertEqual(
+                    cli.build_parser().parse_args([command, "--port", "9001"]).port, 9001)
+
+    def test_invalid_port_is_rejected(self):
+        for command in ("start", "stop", "status"):
+            for bad in ("abc", "0", "70000"):
+                with self.subTest(command=command, port=bad):
+                    with contextlib.redirect_stderr(io.StringIO()), \
+                            self.assertRaises(SystemExit) as caught:
+                        cli.build_parser().parse_args([command, "--port", bad])
+                    self.assertEqual(caught.exception.code, 2)
+
+
+# --- masaüstü kısayol betikleri ----------------------------------------------------
+
+DESKTOP_FILES = ("aion2-ag-izleyici.desktop", "aion2-ag-izleyici-kapat.desktop")
+
+
+def tree(root: Path) -> set:
+    return {str(p.relative_to(root)) for p in root.rglob("*")}
+
+
+class ScriptTestBase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.desktop = self.home / "Masaüstü"
+        self.data = self.tmp / "data"
+        self.apps = self.data / "applications"
+        self.stubs = self.tmp / "stubs"
+        self.stubs.mkdir()
+        self.stub_log = self.tmp / "stub.log"   # ağacın dışında (karşılaştırmaya girmez)
+        self.write_stub("update-desktop-database", f'echo "$@" >> "{self.stub_log}"')
+
+    def write_stub(self, name, body):
+        path = self.stubs / name
+        path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+        path.chmod(0o755)
+
+    def env(self, **overrides):
+        env = {"PATH": f"{self.stubs}:{os.environ['PATH']}", "HOME": str(self.home),
+               "XDG_DATA_HOME": str(self.data), "XDG_DESKTOP_DIR": str(self.desktop),
+               "LC_ALL": "C.UTF-8"}
+        env.update(overrides)
+        return {k: v for k, v in env.items() if v is not None}
+
+    def bash(self, script, env=None, cwd=None):
+        return subprocess.run(
+            ["bash", str(script)], env=env if env is not None else self.env(),
+            cwd=cwd or self.tmp, capture_output=True, text=True, timeout=60,
+            stdin=subprocess.DEVNULL)
+
+    def copy_project(self, name):
+        """scripts/ ve bin/ klasörlerini özel karakterli bir proje klasörüne kopyalar."""
+        root = self.tmp / name
+        (root / "bin").mkdir(parents=True)
+        (root / "scripts").mkdir()
+        for rel in ("bin/ag-izleyici", "scripts/install.sh", "scripts/uninstall.sh",
+                    "scripts/lib.sh"):
+            source = PROJECT_ROOT / rel
+            if source.exists():
+                (root / rel).write_bytes(source.read_bytes())
+        (root / "bin" / "ag-izleyici").chmod(0o644)   # install.sh çalıştırma izni vermeli
+        return root
+
+
+class InstallScriptTest(ScriptTestBase):
+    def desktop_text(self, directory, name):
+        return (directory / name).read_text(encoding="utf-8")
+
+    def test_install_script_writes_desktop_files(self):
+        before = tree(PROJECT_ROOT) - {p for p in tree(PROJECT_ROOT)
+                                       if "__pycache__" in p or p.startswith(".git")
+                                       or p.startswith(".superpowers")}
+        result = self.bash(INSTALL)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        exec_open = f'Exec="{PROJECT_ROOT}/bin/ag-izleyici"'
+        for directory in (self.desktop, self.apps):
+            for name in DESKTOP_FILES:
+                path = directory / name
+                self.assertTrue(path.is_file(), path)
+                self.assertTrue(os.access(path, os.X_OK), f"{path} çalıştırılabilir değil")
+                self.assertEqual(path.stat().st_mode & 0o100, 0o100)
+            main = self.desktop_text(directory, DESKTOP_FILES[0])
+            stop = self.desktop_text(directory, DESKTOP_FILES[1])
+            self.assertTrue(main.startswith("[Desktop Entry]\n"))
+            self.assertIn("\nName=Ağ İzleyici\n", main)
+            self.assertIn("\nType=Application\n", main)
+            self.assertIn("\nTerminal=false\n", main)
+            self.assertIn("\nIcon=network-wired\n", main)
+            self.assertIn(f"\n{exec_open} start\n", main)
+            self.assertIn("\nName=Ağ İzleyiciyi Kapat\n", stop)
+            self.assertIn("\nType=Application\n", stop)
+            self.assertIn("\nTerminal=false\n", stop)
+            self.assertIn("\nIcon=process-stop\n", stop)
+            self.assertIn(f"\n{exec_open} stop\n", stop)
+        # Yalnızca beklenen dört dosya (ve klasörleri) var: geçici ağacın dışına/içine fazlası yazılmadı.
+        files = {str(p.relative_to(self.tmp)) for p in self.tmp.rglob("*") if p.is_file()
+                 and "stubs" not in p.parts and p.name != "stub.log"}
+        self.assertEqual(files, {f"home/Masaüstü/{n}" for n in DESKTOP_FILES}
+                         | {f"data/applications/{n}" for n in DESKTOP_FILES})
+        self.assertEqual(self.stub_log.read_text().split(), [str(self.apps)])
+        after = tree(PROJECT_ROOT) - {p for p in tree(PROJECT_ROOT)
+                                      if "__pycache__" in p or p.startswith(".git")
+                                      or p.startswith(".superpowers")}
+        self.assertEqual(before, after, "proje klasörüne dosya eklenmemeli")
+        self.assertIn("Ağ İzleyici", result.stdout)
+        self.assertIn(str(self.apps), result.stdout)
+
+    def test_install_makes_launcher_executable(self):
+        root = self.copy_project("Proje")
+        result = self.bash(root / "scripts" / "install.sh")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(os.access(root / "bin" / "ag-izleyici", os.X_OK))
+
+    def test_install_is_idempotent(self):
+        first = self.bash(INSTALL)
+        snapshot = {p: p.read_bytes() for p in self.tmp.rglob("*.desktop")}
+        modes = {p: p.stat().st_mode for p in snapshot}
+        second = self.bash(INSTALL)
+        self.assertEqual((first.returncode, second.returncode), (0, 0), second.stderr)
+        self.assertEqual({p: p.read_bytes() for p in self.tmp.rglob("*.desktop")}, snapshot)
+        self.assertEqual({p: p.stat().st_mode for p in snapshot}, modes)
+        self.assertEqual(len(snapshot), 4)
+
+    def test_install_resolves_project_from_script_location_not_cwd(self):
+        other_cwd = self.tmp / "baska yer"
+        other_cwd.mkdir()
+        link = self.tmp / "kisayol-install.sh"
+        link.symlink_to(INSTALL)   # sembolik bağ üzerinden de gerçek konum bulunur
+        result = self.bash(link, cwd=other_cwd)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.desktop_text(self.desktop, DESKTOP_FILES[0])
+        self.assertIn(f'Exec="{PROJECT_ROOT}/bin/ag-izleyici" start', text)
+
+    def test_install_escapes_special_characters_in_exec(self):
+        root = self.copy_project('P r%o$j"e\\ü')
+        result = self.bash(root / "scripts" / "install.sh")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Desktop Entry: % -> %%, " ve $ -> \" \$, \ -> dört ters bölü.
+        escaped = f'{self.tmp}/P r%%o\\$j\\"e\\\\\\\\ü/bin/ag-izleyici'
+        for name, verb in zip(DESKTOP_FILES, ("start", "stop")):
+            text = self.desktop_text(self.desktop, name)
+            self.assertIn(f'\nExec="{escaped}" {verb}\n', text)
+
+    def test_install_without_xdg_desktop_dir_uses_xdg_user_dir(self):
+        self.write_stub("xdg-user-dir", f'echo "{self.home}/Masaüstü"')
+        result = self.bash(INSTALL, env=self.env(XDG_DESKTOP_DIR=None))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.desktop / DESKTOP_FILES[0]).is_file())
+
+    def test_install_falls_back_to_home_desktop_only_if_it_exists(self):
+        self.write_stub("xdg-user-dir", f'echo "{self.home}"')   # ayarsızken HOME döner
+        (self.home / "Desktop").mkdir()
+        result = self.bash(INSTALL, env=self.env(XDG_DESKTOP_DIR=None))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.home / "Desktop" / DESKTOP_FILES[0]).is_file())
+        self.assertFalse((self.home / DESKTOP_FILES[0]).exists())
+
+    def test_install_skips_desktop_copy_when_no_desktop_folder(self):
+        self.write_stub("xdg-user-dir", "exit 1")
+        result = self.bash(INSTALL, env=self.env(XDG_DESKTOP_DIR=None))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.home / "Desktop").exists())
+        self.assertFalse((self.home / "Masaüstü").exists())
+        for name in DESKTOP_FILES:
+            self.assertTrue((self.apps / name).is_file())
+        self.assertIn("masaüstü", result.stdout.lower())   # atlandığı söylenir
+        desktop_files = [p for p in self.home.rglob("*.desktop")]
+        self.assertEqual(desktop_files, [])
+
+    def test_install_uses_default_data_home_when_xdg_data_home_unset(self):
+        result = self.bash(INSTALL, env=self.env(XDG_DATA_HOME=None))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in DESKTOP_FILES:
+            self.assertTrue((self.home / ".local/share/applications" / name).is_file())
+
+    def test_install_ignores_update_desktop_database_failure(self):
+        self.write_stub("update-desktop-database", "exit 3")
+        result = self.bash(INSTALL)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_scripts_use_strict_mode_and_no_sudo(self):
+        for script in (INSTALL, UNINSTALL, PROJECT_ROOT / "scripts" / "lib.sh"):
+            text = script.read_text(encoding="utf-8")
+            self.assertNotIn("sudo", text, script)
+        for script in (INSTALL, UNINSTALL):
+            self.assertIn("set -euo pipefail", script.read_text(encoding="utf-8"), script)
+
+
+class UninstallScriptTest(ScriptTestBase):
+    def test_uninstall_removes_only_the_four_files_and_keeps_database(self):
+        self.assertEqual(self.bash(INSTALL).returncode, 0)
+        db = self.data / "aion2-ag-izleyici" / "izleyici.db"
+        db.parent.mkdir(parents=True)
+        db.write_bytes(b"veritabani")
+        unrelated = [self.desktop / "notlarim.txt", self.apps / "baska.desktop",
+                     self.desktop / "aion2-ag-izleyici.desktop.bak"]
+        for path in unrelated:
+            path.write_text("dokunma", encoding="utf-8")
+        result = self.bash(UNINSTALL)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for directory in (self.desktop, self.apps):
+            for name in DESKTOP_FILES:
+                self.assertFalse((directory / name).exists(), directory / name)
+        for path in unrelated:
+            self.assertEqual(path.read_text(encoding="utf-8"), "dokunma")
+        self.assertEqual(db.read_bytes(), b"veritabani")
+        self.assertIn(str(db), result.stdout)   # veritabanının yeri ekrana yazılır
+        files = {str(p.relative_to(self.tmp)) for p in self.tmp.rglob("*")
+                 if p.is_file() and "stubs" not in p.parts and p.name != "stub.log"}
+        self.assertEqual(files, {"home/Masaüstü/notlarim.txt", "home/Masaüstü/"
+                                 "aion2-ag-izleyici.desktop.bak",
+                                 "data/applications/baska.desktop",
+                                 "data/aion2-ag-izleyici/izleyici.db"})
+
+    def test_uninstall_is_idempotent_when_nothing_is_installed(self):
+        first = self.bash(UNINSTALL)
+        second = self.bash(UNINSTALL)
+        self.assertEqual((first.returncode, second.returncode), (0, 0), second.stderr)
+        self.assertEqual(list(self.tmp.rglob("*.desktop")), [])
+
+    def test_uninstall_without_desktop_folder_still_cleans_applications(self):
+        self.write_stub("xdg-user-dir", "exit 1")
+        env = self.env(XDG_DESKTOP_DIR=None)
+        self.assertEqual(self.bash(INSTALL, env=env).returncode, 0)
+        result = self.bash(UNINSTALL, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(self.tmp.rglob("*.desktop")), [])
+
+    def test_uninstall_does_not_follow_symlinks_or_remove_directories(self):
+        self.apps.mkdir(parents=True)
+        victim = self.tmp / "hedef.txt"
+        victim.write_text("kalmali", encoding="utf-8")
+        (self.apps / DESKTOP_FILES[0]).symlink_to(victim)   # bağın kendisi silinir, hedef kalır
+        (self.apps / DESKTOP_FILES[1]).mkdir()               # klasör silinmez
+        result = self.bash(UNINSTALL)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "kalmali")
+        self.assertTrue((self.apps / DESKTOP_FILES[1]).is_dir())
+
+
+class ReadmeTest(unittest.TestCase):
+    """README, kodun gerçek davranışıyla tutarlı kalsın diye değişmez kısımlarını denetler."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+
+    def test_sections_in_order(self):
+        headings = [line[3:] for line in self.text.splitlines() if line.startswith("## ")]
+        self.assertEqual(headings, [
+            "Ne işe yarar", "Kurulum", "Açma", "Kapama", "Ölçmeyi duraklatma",
+            "Ekranda ne görürüm", "Kayıtlar nerede", "Uygulama neye dokunmaz",
+            "Bilinen sınırlar", "Kaldırma"])
+
+    def test_udp_sentence_is_the_one_from_the_discovery_document(self):
+        doc = (PROJECT_ROOT / "docs" / "kesif" / "udp-kesif.md").read_text(encoding="utf-8")
+        marker = 'README "Bilinen sınırlar" cümlesi (Görev 11\'de kullanılır): "'
+        sentence = doc.split(marker, 1)[1].split('"\n', 1)[0]
+        self.assertIn(sentence, self.text)
+
+    def test_facts_match_the_code(self):
+        self.assertIn(f"http://127.0.0.1:{cli.DEFAULT_PORT}", self.text)
+        index = (PROJECT_ROOT / "aion2_ag_izleyici" / "static" / "index.html").read_text(
+            encoding="utf-8")
+        for label in ("Durdur", "Başlat", "Uygulamayı kapat", "Ayarlar"):
+            self.assertIn(label, self.text)
+            if label != "Durdur":   # "Durdur" arayüzde app.js'te belirir
+                self.assertIn(f">{label}<", index)
+        self.assertIn("Durdur", (PROJECT_ROOT / "aion2_ag_izleyici" / "static" / "app.js"
+                                 ).read_text(encoding="utf-8"))
+        for path in ("scripts/install.sh", "scripts/uninstall.sh", "docs/veritabani.md",
+                     "bin/ag-izleyici"):
+            self.assertIn(path, self.text)
+            self.assertTrue((PROJECT_ROOT / path).is_file(), path)
+        self.assertIn("~/.local/share/aion2-ag-izleyici/izleyici.db", self.text)
+        self.assertIn("~/.local/state/aion2-ag-izleyici/", self.text)
+
+
+if __name__ == "__main__":
+    unittest.main()

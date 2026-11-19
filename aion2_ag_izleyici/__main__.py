@@ -1,22 +1,30 @@
 """Komut satırı girişi: `python3 -m aion2_ag_izleyici run`.
 
-Görev 11 `start`, `stop` ve `status` alt komutlarını ekler; her alt komut
+`start`, `stop` ve `status` masaüstü kısayollarının kullandığı komutlardır; her alt komut
 `build_parser` içinde kendi işlevini `set_defaults(func=...)` ile bağlar.
 """
 
 import argparse
+import contextlib
 import errno
+import http.client
+import json
 import logging
 import logging.handlers
 import os
+import shutil
 import signal
 import socket
+import subprocess
 import sys
 import threading
+import time
+import warnings
 import webbrowser
 from pathlib import Path
 from typing import Optional
 
+from . import APP_ID
 from .db import Database
 from .monitor import Monitor
 from .paths import db_path, state_dir
@@ -28,6 +36,12 @@ PID_FILE_NAME = "izleyici.pid"
 LOG_FILE_NAME = "izleyici.log"
 LOG_MAX_BYTES = 5 * 1024 * 1024
 LOG_BACKUPS = 2
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+START_WAIT_S = 10.0        # start: arka plandaki kopyanın yanıt vermesi için en çok bekleme
+STOP_WAIT_S = 10.0         # stop: kapanışın tamamlanması için en çok bekleme
+POLL_INTERVAL_S = 0.1
+NOTIFICATION_TITLE = "Ağ İzleyici"
 
 
 # --- günlük -----------------------------------------------------------------
@@ -200,6 +214,239 @@ def _run(port: int, open_browser: bool, pid_path: Path) -> int:
             signal.signal(sig, old)
 
 
+# --- health, start, stop, status ------------------------------------------------
+
+def health(port: int, timeout_s: float = 1.0) -> str:
+    """127.0.0.1:port kimde? "ours" (bizim uygulama), "other" (başka bir program dinliyor) veya
+    "none" (kimse dinlemiyor).
+
+    Bağlantı kurulamazsa "none"; bağlantı kurulup yanıt HTTP/JSON olarak bizden değilse ya da
+    zaman aşımına uğrarsa (HTTP konuşmayan yabancı servis) "other" döner.
+    """
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout_s)
+    try:
+        try:
+            conn.connect()
+        except OSError:
+            return "none"
+        try:
+            conn.request("GET", "/api/health")   # Host başlığı otomatik: 127.0.0.1:<port>
+            response = conn.getresponse()
+            body = response.read(64 * 1024)
+            status = response.status
+        except (OSError, http.client.HTTPException):
+            return "other"
+        if status != 200:
+            return "other"
+        try:
+            data = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            return "other"
+        return "ours" if isinstance(data, dict) and data.get("app") == APP_ID else "other"
+    finally:
+        conn.close()
+
+
+def _notify_failure(message: str) -> None:
+    """Hata mesajı stderr'e yazılır; `notify-send` varsa masaüstü bildirimi de gösterilir."""
+    print(message, file=sys.stderr)
+    if shutil.which("notify-send") is None:
+        return
+    try:
+        subprocess.run(["notify-send", NOTIFICATION_TITLE, message], check=False, timeout=5,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        pass   # bildirim gösterilemedi: mesaj zaten stderr'de
+
+
+@contextlib.contextmanager
+def _quiet_resource_warnings():
+    """Arka plana bilerek bırakılan alt süreç nesnesi çöpe giderken ResourceWarning vermesin."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ResourceWarning)
+        yield
+
+
+def _cmd_start(args: argparse.Namespace) -> int:
+    port = args.port
+    url = f"http://127.0.0.1:{port}"
+    state = health(port)
+    if state == "ours":
+        _open_browser(url)
+        return 0
+    if state == "other":
+        _notify_failure(_port_in_use_message(port))
+        return 1
+    log_path = state_dir() / LOG_FILE_NAME
+    failure = f"Ağ İzleyici başlatılamadı. Ayrıntı: {log_path}"
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "aion2_ag_izleyici", "run", "--no-browser",
+             "--port", str(port)],
+            start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, cwd=PROJECT_ROOT)
+    except OSError:
+        _notify_failure(failure)
+        return 1
+    deadline = time.monotonic() + START_WAIT_S
+    while True:
+        state = health(port)
+        exited = proc.poll() is not None
+        if state == "ours" or exited or time.monotonic() >= deadline:
+            break
+        time.sleep(POLL_INTERVAL_S)
+    if state != "ours" and exited:
+        state = health(port)   # çift tıklamada ikinci kopya portu kaybedip çıkar; ilk kopya bizimdir
+    with _quiet_resource_warnings():
+        proc = None   # alt süreç bilerek arka planda bırakılır; nesnesi burada atılır
+    if state == "ours":
+        _open_browser(url)
+        return 0
+    _notify_failure(failure)
+    return 1
+
+
+def _post_shutdown(port: int) -> bool:
+    """`POST /api/shutdown`; sunucu kabul ettiyse True."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request("POST", "/api/shutdown", body=b"{}",
+                     headers={"Content-Type": "application/json"})
+        response = conn.getresponse()
+        response.read(64 * 1024)
+        return response.status == 200
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        conn.close()
+
+
+def _read_pid(pid_path: Path) -> Optional[int]:
+    """PID dosyasındaki pozitif tam sayı; yoksa, okunamıyorsa veya bozuksa None.
+
+    Bozuk içerik dosyanın eski/yalan olduğunu gösterir ve dosya silinir; okunamayan dosyaya
+    dokunulmaz.
+    """
+    try:
+        text = pid_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):   # dosya yok ya da okunamıyor
+        return None
+    text = text.strip()
+    if text.isascii() and text.isdigit() and len(text) <= 10 and int(text) > 0:
+        return int(text)
+    _remove_quietly(pid_path)
+    return None
+
+
+def _remove_quietly(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def _cmdline(pid: int) -> Optional[list[str]]:
+    """/proc/<pid>/cmdline parçaları; süreç yoksa (veya zombi/boşsa) None."""
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return None
+    parts = [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+    return parts or None
+
+
+def _is_ours(tokens: Optional[list[str]]) -> bool:
+    return bool(tokens) and any("aion2_ag_izleyici" in token for token in tokens)
+
+
+def _port_of(tokens: list[str]) -> int:
+    """Bir `run` komut satırındaki port (verilmediyse varsayılan)."""
+    for index, token in enumerate(tokens):
+        value = None
+        if token == "--port" and index + 1 < len(tokens):
+            value = tokens[index + 1]
+        elif token.startswith("--port="):
+            value = token[len("--port="):]
+        if value is not None:
+            try:
+                return int(value)
+            except ValueError:
+                return -1
+    return DEFAULT_PORT
+
+
+def _verified_instance(pid: Optional[int], port: int) -> Optional[int]:
+    """Sinyal göndermek güvenli mi? PID, /proc cmdline'ı ile doğrulanmış, bu portta `run`
+    çalıştıran bir Ağ İzleyici süreci ise kendisi; değilse None."""
+    if pid is None or pid <= 0 or pid == os.getpid():
+        return None
+    tokens = _cmdline(pid)
+    if not _is_ours(tokens) or "run" not in tokens or _port_of(tokens) != port:
+        return None
+    return pid
+
+
+def _wait_stopped(port: int, pid: Optional[int]) -> bool:
+    deadline = time.monotonic() + STOP_WAIT_S
+    while True:
+        gone = pid is None or not _is_ours(_cmdline(pid))
+        if gone and health(port, timeout_s=0.5) == "none":
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(POLL_INTERVAL_S)
+
+
+def _cmd_stop(args: argparse.Namespace) -> int:
+    port = args.port
+    pid_path = state_dir() / PID_FILE_NAME
+    pid = _read_pid(pid_path)
+    if pid is not None and not _is_ours(_cmdline(pid)):
+        _remove_quietly(pid_path)   # böyle bir Ağ İzleyici süreci yok: eski PID dosyası
+    verified = _verified_instance(pid, port)
+    state = health(port)
+    waited_pid = None
+    if state == "ours" and _post_shutdown(port):
+        pass
+    elif verified is not None:
+        try:
+            os.kill(verified, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except OSError as exc:
+            print(f"Ağ İzleyici kapatılamadı ({exc.strerror}).", file=sys.stderr)
+            return 1
+        waited_pid = verified
+    elif state == "ours":
+        print("Ağ İzleyici kapatılamadı: kapatma isteği kabul edilmedi.", file=sys.stderr)
+        return 1
+    else:
+        print("Ağ İzleyici zaten kapalı.")
+        return 0
+    if not _wait_stopped(port, waited_pid):
+        print("Ağ İzleyici kapanmadı.", file=sys.stderr)
+        return 1
+    if waited_pid is not None and _read_pid(pid_path) == waited_pid:
+        _remove_quietly(pid_path)
+    print("Ağ İzleyici kapatıldı.")
+    return 0
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    port = args.port
+    state = health(port)
+    if state == "ours":
+        print(f"Ağ İzleyici çalışıyor: http://127.0.0.1:{port}")
+        return 0
+    if state == "other":
+        print(f"{port} portu başka bir program tarafından kullanılıyor; Ağ İzleyici bu portta "
+              "çalışmıyor.", file=sys.stderr)
+        return 1
+    print("Ağ İzleyici kapalı.")
+    return 0
+
+
 # --- komut satırı -----------------------------------------------------------------
 
 def _port_arg(text: str) -> int:
@@ -221,6 +468,14 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--no-browser", action="store_true",
                      help="Tarayıcıyı otomatik açma")
     run.set_defaults(func=_cmd_run)
+    for name, func, help_text in (
+            ("start", _cmd_start, "Arka planda açar ve tarayıcıyı gösterir (açıksa yalnızca tarayıcıyı açar)"),
+            ("stop", _cmd_stop, "Çalışan kopyayı kapatır"),
+            ("status", _cmd_status, "Açık mı kapalı mı gösterir")):
+        sub_parser = sub.add_parser(name, help=help_text)
+        sub_parser.add_argument("--port", type=_port_arg, default=DEFAULT_PORT,
+                                help=f"Port (varsayılan {DEFAULT_PORT})")
+        sub_parser.set_defaults(func=func)
     return parser
 
 
