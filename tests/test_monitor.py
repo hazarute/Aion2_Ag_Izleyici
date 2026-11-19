@@ -836,6 +836,67 @@ class MonitorEmptySsTest(MonitorTestBase):
         self.assertEqual(self.events("connection"), [])
 
 
+class MonitorStopRaceTest(MonitorTestBase):
+    """N2: Durdur'a basıldığında süren tur sonradan olay açmaz."""
+
+    def _wait_for(self, predicate, seconds=5.0):
+        deadline = time.monotonic() + seconds
+        while not predicate():
+            if time.monotonic() >= deadline:
+                self.fail("beklenen durum oluşmadı")
+            threading.Event().wait(0.005)
+
+    def test_stop_during_inflight_breaching_tick_leaves_no_open_event(self):
+        entered, gate = threading.Event(), threading.Event()
+        calls = []
+
+        def gated_tcp(ip, port):
+            calls.append(ip)
+            if len(calls) == 1:
+                entered.set()
+                gate.wait(10.0)
+            return ProbeResult(True, 900.0, None)      # kırmızı gecikme
+
+        self.mon._readers.tcp = gated_tcp
+        self.addCleanup(gate.set)
+        self.addCleanup(self.mon.stop)
+        self.mon.start()
+        self.assertTrue(entered.wait(5.0))              # tur probun içinde
+        stopper = threading.Thread(target=self.mon.stop)
+        with mock.patch.object(monitor_mod, "_STOP_JOIN_S", 0.05):   # bekleme kısa: tur sürerken geçilir
+            stopper.start()
+            self._wait_for(self.mon._stop_event.is_set)
+            threading.Event().wait(0.2)                 # stop() bekleme süresini geçmiş olsun
+        gate.set()                                      # tur şimdi bitebilir
+        stopper.join(15.0)
+        self.assertFalse(stopper.is_alive())
+        thread = self.mon._thread
+        thread.join(5.0)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(self.events("latency_ms"), [])           # tur olay açmadı
+        self.assertEqual([e for e in self.events() if e["end_ms"] is None], [])
+        # Tur ölçüm satırlarını yine de yazdı.
+        self.assertTrue(self.db.series_since(0))
+        # Başlat sonrası her şey normal: sonraki ihlal olağan bir olay açar.
+        self.advance(ACTIVE_MIN_INTERVAL_S)             # sahte saat: hız sınırı dolsun
+        self.mon.start()
+        self._wait_for(lambda: self.events("latency_ms"))
+        [event] = self.events("latency_ms")
+        self.assertIsNone(event["end_ms"])
+        self.mon.stop()
+        self.assertIsNotNone(self.events("latency_ms")[0]["end_ms"])
+
+    def test_stop_gives_up_waiting_for_a_stuck_tick_but_still_closes_events(self):
+        self.tcp_rtt = 900.0
+        self.tick()                                    # açık olay
+        self.assertIsNone(self.events("latency_ms")[0]["end_ms"])
+        with mock.patch.object(monitor_mod, "_STOP_LOCK_WAIT_S", 0.05):
+            with self.mon._tick_lock:                  # takılmış tur
+                with self.assertLogs("aion2_ag_izleyici", level="WARNING"):
+                    self.mon.stop()                    # asılmaz, uyarır
+        self.assertIsNotNone(self.events("latency_ms")[0]["end_ms"])
+
+
 class MonitorRestartTest(MonitorTestBase):
     def test_start_right_after_stop_mid_tick_keeps_monitoring(self):
         entered, gate = threading.Event(), threading.Event()

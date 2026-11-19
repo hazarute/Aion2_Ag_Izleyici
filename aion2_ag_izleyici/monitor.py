@@ -18,8 +18,8 @@ from typing import Optional
 
 from .db import Database, MeasurementRow
 from .events import EventTracker
-from .probes import (ProbeResult, Resolver, dns_udp_probe, icmp_probe,
-                     tcp_connect_probe)
+from .probes import (PROBE_TIMEOUT_S, ProbeResult, Resolver, dns_udp_probe,
+                     icmp_probe, tcp_connect_probe)
 from .settings import apply_update, merge_settings
 from .ss_parser import find_game_sockets, parse_ss_tinp
 from .stats import (JITTER_WINDOW, LOSS_WINDOW, classify, jitter_ms, loss_pct,
@@ -37,6 +37,7 @@ PURGE_EVERY_S = 3600
 
 _MAX_WORKERS = 4
 _STOP_JOIN_S = 1.0
+_STOP_LOCK_WAIT_S = PROBE_TIMEOUT_S + 3.0   # takılmış bir tur web iş parçacığını asmasın
 _RESTART_JOIN_S = 6.0
 _EMPTY_SS_LIMIT = 3
 _GAME_IP_MESSAGE = ("Bu adres oyunun kendi bağlantısı; oyun bağlantıları "
@@ -178,6 +179,7 @@ class Monitor:
         self._warp_read_s: Optional[float] = None
         self._last_purge_s: Optional[float] = None
         self._stop_event = threading.Event()
+        self._stopping = False   # stop() başladı: süren tur olay açmaz; start() kaldırır
         self._thread: Optional[threading.Thread] = None
         for target in db.list_targets(include_disabled=True):
             self._remember(target["kind"], target["host"], target["port"], target["id"])
@@ -312,7 +314,13 @@ class Monitor:
                 self._safe_events(self._events.instant, None, "warp", now_ms, detail)
         return self._warp
 
+    def _events_blocked(self) -> bool:
+        """Durdur sırasında hâlâ süren ölçüm turu olay yazamaz (ölçüm satırlarını yazabilir)."""
+        return self._stopping and threading.current_thread() is self._thread
+
     def _safe_events(self, fn, *args) -> None:
+        if self._events_blocked():
+            return
         try:
             fn(*args)
         except Exception:
@@ -528,6 +536,7 @@ class Monitor:
                 self.ensure_default_targets()
             except Exception:
                 log.exception("Varsayılan hedefler eklenemedi")
+            self._stopping = False
             self._stop_event = threading.Event()
             self._thread = threading.Thread(target=self._run, args=(self._stop_event,),
                                             name="ag-izleyici-olcum", daemon=True)
@@ -535,12 +544,21 @@ class Monitor:
 
     def stop(self) -> None:
         with self._lifecycle_lock:
+            self._stopping = True       # süren tur, bayrak kalkana dek olay açmaz
             self._stop_event.set()
             thread = self._thread
             if thread is not None:
                 thread.join(timeout=_STOP_JOIN_S)
-        # Duraklama olayları açık bırakmaz; Başlat sonrası ihlal yeni olay açar.
-        self._safe_events(self._events.close_all, int(self._clock() * 1000))
+        # Duraklama olayları açık bırakmaz; Başlat sonrası ihlal yeni olay açar. Süren tur
+        # bitene kadar (en çok _STOP_LOCK_WAIT_S) beklenir; takılmışsa yine de kapatılır.
+        locked = self._tick_lock.acquire(timeout=_STOP_LOCK_WAIT_S)
+        try:
+            if not locked:
+                log.warning("Süren ölçüm turu zamanında bitmedi; açık olaylar yine de kapatılıyor")
+            self._safe_events(self._events.close_all, int(self._clock() * 1000))
+        finally:
+            if locked:
+                self._tick_lock.release()
 
     def is_running(self) -> bool:
         thread = self._thread
