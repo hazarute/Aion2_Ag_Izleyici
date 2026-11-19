@@ -2,10 +2,122 @@
 <html lang="tr">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>Aion 2 Ağ İzleyici</title>
+<link rel="stylesheet" href="static/vendor/uPlot.min.css">
+<link rel="stylesheet" href="static/style.css">
 </head>
 <body>
-<h1>Aion 2 Ağ İzleyici</h1>
-<p>Arayüz henüz hazır değil.</p>
+
+<header id="topbar">
+  <h1>Aion 2 Ağ İzleyici</h1>
+  <button type="button" id="toggle-btn" class="primary">Başlat</button>
+  <label class="field">Ölçüm aralığı (sn)
+    <input type="number" id="interval-input" min="1" max="60" step="1" value="2">
+  </label>
+  <label class="field">Süre penceresi
+    <select id="window-select"></select>
+  </label>
+  <span id="warp-badge" class="badge warp-unknown">WARP: Bilinmiyor</span>
+  <span class="spacer"></span>
+  <button type="button" id="settings-btn" aria-expanded="false" aria-controls="settings-panel">Ayarlar</button>
+  <button type="button" id="quit-btn" class="danger">Uygulamayı kapat</button>
+</header>
+
+<div id="offline-banner" class="banner" role="alert" hidden>Uygulamaya ulaşılamıyor. Kapatılmış olabilir.</div>
+<div id="closed-note" class="banner info" role="status" hidden>Ağ İzleyici kapatıldı. Bu sekmeyi kapatabilirsin.</div>
+<div id="error-box" class="error-box" role="alert" hidden>
+  <span id="error-text"></span>
+  <button type="button" id="error-close" class="small">Kapat</button>
+</div>
+
+<section id="settings-panel" class="panel" hidden>
+  <h2>Ayarlar</h2>
+  <div id="settings-error" class="error-box" role="alert" hidden></div>
+  <div id="settings-ok" class="ok-box" role="status" hidden></div>
+
+  <h3>Eşikler</h3>
+  <div id="threshold-grid" class="threshold-grid"></div>
+
+  <h3>Saklama</h3>
+  <div class="row">
+    <label class="field">Ölçümleri sakla (gün)
+      <input type="number" id="retention-measurements" min="1" max="90" step="1">
+    </label>
+    <label class="field">Olayları sakla (gün)
+      <input type="number" id="retention-events" min="7" max="365" step="1">
+    </label>
+  </div>
+  <div class="row">
+    <button type="button" id="settings-save" class="primary">Kaydet</button>
+  </div>
+
+  <h3>Hedef ekle</h3>
+  <div class="row">
+    <label class="field">Tür
+      <select id="new-kind">
+        <option value="tcp">TCP bağlantısı</option>
+        <option value="dns">UDP DNS</option>
+        <option value="icmp">Ping</option>
+      </select>
+    </label>
+    <label class="field">Adres
+      <input type="text" id="new-host" maxlength="253" autocomplete="off" spellcheck="false">
+    </label>
+    <label class="field" id="new-port-field">Port
+      <input type="number" id="new-port" min="1" max="65535" step="1">
+    </label>
+    <label class="field">Ad
+      <input type="text" id="new-name" maxlength="100" autocomplete="off">
+    </label>
+    <button type="button" id="target-add" class="primary">Ekle</button>
+  </div>
+  <ul id="manual-targets" class="manual-targets"></ul>
+
+  <p class="muted">Veritabanı yolu: <span id="db-path"></span></p>
+</section>
+
+<main>
+  <section id="strips" aria-label="Bağlantı şeritleri"></section>
+  <p id="strips-empty" class="empty" hidden>Henüz izlenecek bir hedef yok. Ölçüm başlayınca şeritler burada görünür.</p>
+</main>
+
+<section id="events-section" class="panel">
+  <h2>Olay listesi</h2>
+  <div class="row">
+    <label class="field">Başlangıç
+      <input type="datetime-local" id="range-from">
+    </label>
+    <label class="field">Bitiş
+      <input type="datetime-local" id="range-to">
+    </label>
+    <button type="button" id="events-filter">Filtrele</button>
+    <button type="button" id="events-csv">Olayları CSV indir</button>
+    <button type="button" id="measurements-csv">Ölçümleri CSV indir</button>
+  </div>
+  <div id="events-error" class="error-box" role="alert" hidden></div>
+  <div class="table-wrap">
+    <table id="events-table">
+      <thead>
+        <tr>
+          <th>Başlangıç</th>
+          <th>Bitiş</th>
+          <th>Bağlantı</th>
+          <th>Ölçü</th>
+          <th>En kötü değer</th>
+          <th>Eşik</th>
+          <th>Ayrıntı</th>
+        </tr>
+      </thead>
+      <tbody id="events-body"></tbody>
+    </table>
+  </div>
+  <p id="events-empty" class="empty" hidden>Bu aralıkta olay yok.</p>
+  <p id="events-note" class="muted" hidden></p>
+</section>
+
+<script src="static/vendor/uPlot.iife.min.js"></script>
+<script src="static/app.js"></script>
 </body>
 </html>

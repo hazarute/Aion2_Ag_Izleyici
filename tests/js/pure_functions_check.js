@@ -1,0 +1,138 @@
+"use strict";
+// app.js'in saf işlevlerini node ile dener (tarayıcı veya ağ yok).
+// Kullanım: node pure_functions_check.js <app.js yolu>
+const assert = require("node:assert/strict");
+const path = require("node:path");
+
+const app = require(path.resolve(process.argv[2]));
+
+// tier -> sınıf (bilinmeyen değer güvenli sınıfa düşer, sunucu metni sınıfa girmez)
+assert.equal(app.tierClass("yellow"), "tier-yellow");
+assert.equal(app.tierClass("red"), "tier-red");
+assert.equal(app.tierClass("idle"), "tier-idle");
+assert.equal(app.tierClass("ok"), "tier-ok");
+assert.equal(app.tierClass("unknown"), "tier-unknown");
+assert.equal(app.tierClass('"><x'), "tier-unknown");
+assert.equal(app.tierClass("constructor"), "tier-unknown");
+assert.equal(app.levelClass("red"), "level-red");
+assert.equal(app.levelClass("info"), "");
+assert.equal(app.levelClass("__proto__"), "");
+
+// WARP göstergesi
+assert.deepEqual(app.warpInfo("connected"), ["WARP: Bağlı", "warp-connected"]);
+assert.deepEqual(app.warpInfo("disconnected"), ["WARP: Bağlı değil", "warp-disconnected"]);
+assert.deepEqual(app.warpInfo("connecting"), ["WARP: Bağlanıyor", "warp-connecting"]);
+assert.deepEqual(app.warpInfo("unknown"), ["WARP: Bilinmiyor", "warp-unknown"]);
+assert.deepEqual(app.warpInfo("garip"), ["WARP: Bilinmiyor", "warp-unknown"]);
+
+// sayı biçimleri
+assert.equal(app.fmtMs(12.34), "12,3");
+assert.equal(app.fmtMs(123.6), "124");
+assert.equal(app.fmtMs(0), "0");
+assert.equal(app.fmtMs(null), "—");
+assert.equal(app.fmtPct(0), "0");
+assert.equal(app.fmtPct(12.5), "12,5");
+assert.equal(app.fmtPct(null), "—");
+assert.equal(app.fmtEventValue("latency_ms", 250.04), "250 ms");
+assert.equal(app.fmtEventValue("loss_pct", 10), "%10");
+assert.equal(app.fmtEventValue("warp", null), "—");
+assert.equal(app.metricLabel("latency_ms"), "Gecikme");
+assert.equal(app.metricLabel("loss_pct"), "Paket kaybı");
+assert.equal(app.metricLabel("jitter_ms"), "Titreme");
+assert.equal(app.metricLabel("warp"), "WARP");
+assert.equal(app.metricLabel("connection"), "Bağlantı");
+
+// tarih
+assert.equal(app.eventTimeText("2026-11-19T15:37:02+03:00"), "2026-11-19 15:37:02");
+assert.equal(app.eventTimeText(null), "");
+const d = new Date(2026, 10, 19, 5, 7, 59);
+assert.equal(app.formatLocalMinute(d), "2026-11-19T05:07");
+const range = app.defaultRange(d.getTime());
+assert.equal(range.to, "2026-11-19T05:07");
+assert.equal(range.from, app.formatLocalMinute(new Date(d.getTime() - 24 * 3600 * 1000)));
+assert.equal(app.minuteValue("2026-11-19T05:07:33"), "2026-11-19T05:07");
+assert.equal(app.minuteValue(""), "");
+assert.equal(app.minuteValue("saçma"), "");
+
+// sorgu ve sayı ayrıştırma
+assert.equal(app.buildQuery({ from: "2026-11-19T05:07", to: "" }), "?from=2026-11-19T05%3A07");
+assert.equal(app.buildQuery({ a: "", b: null }), "");
+assert.equal(app.parseWholeNumber(" 12 "), 12);
+assert.equal(app.parseWholeNumber("1.5"), null);
+assert.equal(app.parseWholeNumber(""), null);
+assert.equal(app.parseWholeNumber("-3"), null);
+assert.equal(app.parseThreshold("0,5"), 0.5);
+assert.equal(app.parseThreshold("100"), 100);
+assert.equal(app.parseThreshold("abc"), null);
+assert.equal(app.parseThreshold(""), null);
+
+// şerit sırası: ana bağlantı, diğer oyun, router, internet, Discord, elle eklenen
+const targets = [
+  { id: 9, kind: "tcp", source: "manual", host: "127.0.0.1", port: 22, name: "Elle" },
+  { id: 5, kind: "tcp", source: "default", host: "gateway.discord.gg", port: 443, name: "Discord" },
+  { id: 3, kind: "dns", source: "default", host: "8.8.8.8", port: null, name: "Google" },
+  { id: 2, kind: "dns", source: "default", host: "1.1.1.1", port: null, name: "Cloudflare" },
+  { id: 1, kind: "icmp", source: "default", host: "192.168.1.1", port: null, name: "Router" },
+  { id: 12, kind: "game", source: "auto", host: "193.202.112.7", port: 13328, name: "Ana" },
+  { id: 11, kind: "game", source: "auto", host: "193.202.112.8", port: 7777, name: "Diğer" },
+  { id: 10, kind: "game", source: "auto", host: "193.202.112.9", port: 7778, name: "Diğer 2" },
+];
+const order = app.sortTargets(targets, 13328).map((t) => t.id);
+assert.deepEqual(order, [12, 10, 11, 1, 2, 3, 5, 9]);
+assert.equal(targets[0].id, 9, "girdi dizisi değişmemeli");
+
+// satır birleştirme ve pencere kırpma
+const a = [[1000, 5, 1, 0, 1, "ok"], [2000, 6, 1, 0, 1, "ok"]];
+const merged = app.mergeRows(a, [[2000, 6, 1, 0, 1, "ok"], [3000, 7, 1, 0, 1, "ok"]]);
+assert.deepEqual(merged.map((r) => r[0]), [1000, 2000, 3000], "aynı satır iki kez eklenmemeli");
+assert.equal(app.mergeRows(a, []), a);
+assert.deepEqual(app.mergeRows([], [[5, 1, 1, 0, 1, "ok"]]).map((r) => r[0]), [5]);
+assert.deepEqual(app.trimRows(merged, 2000).map((r) => r[0]), [2000, 3000]);
+assert.deepEqual(app.trimRows(merged, 9000), []);
+assert.equal(app.trimRows(merged, 0), merged);
+
+// grafik verisi: başarısız örnek boşluk olur, kırmızı çizgi zamanları
+const rows = [
+  [1000, 10, 2, 0, 1, "ok"],
+  [2000, null, null, 100, 0, "red"],
+  [3000, 250, 60, 0, 1, "red"],
+  [4000, 20, null, 0, 1, "yellow"],
+];
+const [xs, lat, jit] = app.buildChartData(rows);
+assert.deepEqual(xs, [1, 2, 3, 4]);
+assert.deepEqual(lat, [10, null, 250, 20]);
+assert.deepEqual(jit, [2, null, 60, null]);
+assert.deepEqual(app.redTimes(rows), [2, 3]);
+
+// şerit görünümü
+const game = { id: 12, kind: "game", port: 13328 };
+const router = { id: 1, kind: "icmp", port: null };
+const now = 1_000_000;
+let view = app.stripView(game, [], now, true);
+assert.equal(view.visible, false, "verisi olmayan oyun şeridi gizlenir");
+view = app.stripView(router, [], now, true);
+assert.equal(view.visible, true);
+assert.equal(view.last, null);
+view = app.stripView(game, [[now - 5000, 10, 1, 0, 1, "yellow"]], now, true);
+assert.equal(view.visible, true);
+assert.equal(view.tier, "yellow");
+assert.equal(view.stale, false);
+view = app.stripView(game, [[now - 31000, 10, 1, 0, 1, "ok"]], now, true);
+assert.equal(view.stale, true, "30 sn'den eski oyun verisi: bağlantı yok");
+view = app.stripView(game, [[now - 31000, 10, 1, 0, 1, "ok"]], now, false);
+assert.equal(view.stale, false, "durdurulmuşken bağlantı yok denmez");
+view = app.stripView(router, [[now - 600000, 10, 1, 0, 1, "ok"]], now, true);
+assert.equal(view.stale, false, "oyun dışı şerit soluklaşmaz");
+view = app.stripView(game, [[now - 1000, 10, 1, 0, 1, "idle"]], now, true);
+assert.equal(view.idle, true);
+assert.equal(view.stale, false);
+
+// adres metni
+assert.equal(app.addressText({ host: "1.1.1.1", port: null }), "1.1.1.1");
+assert.equal(app.addressText({ host: "gateway.discord.gg", port: 443 }), "gateway.discord.gg:443");
+assert.equal(app.addressText({ host: "::1", port: 22 }), "[::1]:22");
+
+// elle eklenen hedef imzası yalnızca elle eklenenlere bağlıdır
+assert.equal(app.manualSignature(targets), JSON.stringify([[9, "Elle", "127.0.0.1", 22]]));
+
+console.log("saf işlevler: tamam");
