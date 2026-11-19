@@ -180,6 +180,25 @@ assert.equal(app.staleThresholdSeconds(60), 125);
   assert.equal(app.dropFutureRows(mixed, undefined), mixed);
 }
 
+// olay aralığı: canlı mı, kullanıcı seçimi mi ("Filtrele" kararı)
+{
+  const now = new Date(2026, 10, 19, 5, 7, 59).getTime();
+  const def = app.defaultRange(now);
+  // hiçbir şey değişmedi ya da boş: varsayılan son 24 saat
+  assert.deepEqual(app.rangeState(def.from, def.to, now), { custom: false, liveEnd: true });
+  assert.deepEqual(app.rangeState("", "", now), { custom: false, liveEnd: true });
+  // Bitiş şu anki dakika: bitiş canlı kalır, ama seçilen Başlangıç korunur
+  assert.deepEqual(app.rangeState("2026-11-19T02:00", def.to, now), { custom: true, liveEnd: true });
+  assert.deepEqual(app.rangeState("2026-11-19T02:00", "", now), { custom: true, liveEnd: true });
+  // Bitiş geçmişte ya da gelecekte: donmuş özel aralık
+  assert.deepEqual(app.rangeState(def.from, "2026-11-19T05:00", now), { custom: true, liveEnd: false });
+  assert.deepEqual(app.rangeState(def.from, "2026-11-19T06:00", now), { custom: true, liveEnd: false });
+  assert.deepEqual(app.rangeState("2026-11-18T00:00", "2026-11-18T12:00", now), { custom: true, liveEnd: false });
+  // saniyeli değer aynı dakika sayılır; bozuk metin boş sayılır
+  assert.deepEqual(app.rangeState(def.from, "2026-11-19T05:07:33", now), { custom: false, liveEnd: true });
+  assert.deepEqual(app.rangeState("saçma", "saçma", now), { custom: false, liveEnd: true });
+}
+
 // adres metni
 assert.equal(app.addressText({ host: "1.1.1.1", port: null }), "1.1.1.1");
 assert.equal(app.addressText({ host: "gateway.discord.gg", port: 443 }), "gateway.discord.gg:443");

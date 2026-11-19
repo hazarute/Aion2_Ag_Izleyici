@@ -146,6 +146,18 @@ function buildQuery(params) {
 }
 
 // Dizinin tamsayı yazımı ise sayıyı, değilse null döner (sunucu Türkçe hata verir).
+// "Filtrele" kararı. custom: kullanıcı kendi aralığını seçti (varsayılan son 24 saat değil);
+// liveEnd: Bitiş şu anki dakika ya da boş, yani aralığın sonu canlı kalır (yeni olaylar görünür,
+// seçilen Başlangıç korunur). Bitiş geçmişte/gelecekteyse aralık donar.
+function rangeState(fromText, toText, nowMs) {
+  const standard = defaultRange(nowMs);
+  const to = minuteValue(toText);
+  const from = minuteValue(fromText);
+  const liveEnd = to === "" || to === standard.to;
+  const defaultStart = from === "" || from === standard.from;
+  return { custom: !(liveEnd && defaultStart), liveEnd: liveEnd };
+}
+
 function parseWholeNumber(text) {
   const trimmed = String(text === null || text === undefined ? "" : text).trim();
   return /^\d{1,9}$/.test(trimmed) ? Number(trimmed) : null;
@@ -371,7 +383,7 @@ if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     tierClass, levelClass, warpInfo, fmtNum, fmtMs, fmtPct, fmtEventValue, metricLabel,
     eventTimeText, formatLocalMinute, defaultRange, minuteValue, buildQuery,
-    parseWholeNumber, parseThreshold, targetRank, sortTargets, mergeRows, trimRows,
+    rangeState, parseWholeNumber, parseThreshold, targetRank, sortTargets, mergeRows, trimRows,
     buildChartData, redTimes, stripView, addressText, eventTargetView, seriesNeedsReload, dropFutureRows, manualSignature, staleThresholdSeconds, formatClockLabel, xAxisLabels,
     autostartView, autostartNotice,
   };
@@ -415,7 +427,8 @@ if (typeof document !== "undefined") {
       reloadGen: 1,             // artınca seriler baştan çekilir
       loadedGen: 0,
       eventsSeq: 0,
-      rangeCustom: false,
+      rangeCustom: false,       // kullanıcı kendi tarih aralığını seçti
+      rangeLiveEnd: true,       // seçili aralığın sonu "şimdi"yi izler
       thresholdCells: {},
       thresholdsBuilt: false,
       manualSig: "",
@@ -1317,14 +1330,12 @@ if (typeof document !== "undefined") {
     function currentRange() {
       const from = $("range-from");
       const to = $("range-to");
-      if (!app.rangeCustom) {
-        const range = defaultRange(serverNow());
-        if (document.activeElement !== from) {
-          from.value = range.from;
-        }
-        if (document.activeElement !== to) {
-          to.value = range.to;
-        }
+      const range = defaultRange(serverNow());
+      if (!app.rangeCustom && document.activeElement !== from) {
+        from.value = range.from;
+      }
+      if ((!app.rangeCustom || app.rangeLiveEnd) && document.activeElement !== to) {
+        to.value = range.to;
       }
       return { from: minuteValue(from.value), to: minuteValue(to.value) };
     }
@@ -1414,8 +1425,32 @@ if (typeof document !== "undefined") {
       link.remove();
     }
 
+    function updateRangeHint() {
+      show($("events-range-hint"), app.rangeCustom && !app.rangeLiveEnd);
+    }
+
     function markRangeCustom() {
       app.rangeCustom = true;
+      app.rangeLiveEnd = false;
+      updateRangeHint();
+    }
+
+    function onFilter() {
+      const state = rangeState($("range-from").value, $("range-to").value, serverNow());
+      app.rangeCustom = state.custom;
+      app.rangeLiveEnd = state.liveEnd;
+      updateRangeHint();
+      loadEvents();
+    }
+
+    function onBackToLive() {
+      app.rangeCustom = false;
+      app.rangeLiveEnd = true;
+      const range = defaultRange(serverNow());
+      $("range-from").value = range.from;
+      $("range-to").value = range.to;
+      updateRangeHint();
+      loadEvents();
     }
 
     /* ---------- başlangıç ---------- */
@@ -1435,10 +1470,8 @@ if (typeof document !== "undefined") {
       $("range-to").addEventListener("input", markRangeCustom);
       $("range-from").addEventListener("change", markRangeCustom);
       $("range-to").addEventListener("change", markRangeCustom);
-      $("events-filter").addEventListener("click", function () {
-        markRangeCustom();
-        loadEvents();
-      });
+      $("events-filter").addEventListener("click", onFilter);
+      $("events-live").addEventListener("click", onBackToLive);
       $("events-csv").addEventListener("click", function () { downloadCsv("api/export/events.csv"); });
       $("measurements-csv").addEventListener("click", function () { downloadCsv("api/export/measurements.csv"); });
       window.addEventListener("resize", function () {
@@ -1462,6 +1495,7 @@ if (typeof document !== "undefined") {
       updateKindFields();
       $("toggle-btn").disabled = true;
       currentRange();
+      updateRangeHint();
       schedulePoll(0);
       app.eventsTimer = setTimeout(runEventsPoll, 0);
     }

@@ -103,9 +103,11 @@
       <input type="datetime-local" id="range-to">
     </label>
     <button type="button" id="events-filter">Filtrele</button>
+    <button type="button" id="events-live">Son 24 saate dön</button>
     <button type="button" id="events-csv">Olayları CSV indir</button>
     <button type="button" id="measurements-csv">Ölçümleri CSV indir</button>
   </div>
+  <p id="events-range-hint" class="muted" hidden>Seçili aralık gösteriliyor; yeni olaylar için "Son 24 saate dön"a bas.</p>
   <div id="events-error" class="error-box" role="alert" hidden></div>
   <div class="table-wrap">
     <table id="events-table">

@@ -156,5 +156,66 @@ const cellTexts = (row) => row.children.map((cell) => cell.textContent);
   assert.equal(seriesUrls().length, 1, "döngü yok: tek artımlı çekim");
   assert.equal(sinceOf(seriesUrls()[0]), stepped - 1000, "gelecekteki eski satır son örnek olmaz");
 
+  // --- F2: Filtrele aralığı dondurmaz (canlı bitiş) ve "Son 24 saate dön" geri alır ---
+  const from = stub("range-from");
+  const to = stub("range-to");
+  const hint = stub("events-range-hint");
+  const live = stub("events-live");
+  serverNow = Date.now();
+  seriesReply = () => ({ now_ms: serverNow, series: {} });
+  const fmt = (ms) => {
+    const d = new Date(ms);
+    const p = (n) => String(n).padStart(2, "0");
+    return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + "T" +
+      p(d.getHours()) + ":" + p(d.getMinutes());
+  };
+  const lastEventsUrl = () => decodeURIComponent(eventsCalls().slice(-1)[0].url);
+  await runTimers();
+  await runTimers();                                   // saat farkı yeni now_ms ile oturur
+  assert.equal(hint.hidden, true, "varsayılan aralıkta ipucu yok");
+  assert.equal(to.value, fmt(Date.now()), "bitiş şu an");
+
+  // Bitiş şu anki dakika olarak Filtrele: canlı kalır, ipucu çıkmaz.
+  from.value = fmt(Date.now() - 3 * 3600 * 1000);
+  to.value = fmt(Date.now());
+  from.fire("input");
+  stub("events-filter").fire("click");
+  await settle();
+  assert.equal(hint.hidden, true, "bitiş canlıyken ipucu yok");
+  assert.equal(from.value, fmt(Date.now() - 3 * 3600 * 1000), "seçilen başlangıç korunur");
+  assert.ok(lastEventsUrl().includes("from=" + from.value));
+  // Zaman ilerlesin (bir dakika): bitiş seçicisi ve istek canlı sürer.
+  const realNow = Date.now;
+  Date.now = () => realNow() + 5 * 60 * 1000;
+  serverNow = Date.now();
+  await runTimers();
+  assert.equal(to.value, fmt(Date.now()), "bitiş zamanla ilerler");
+  assert.equal(from.value, fmt(realNow() - 3 * 3600 * 1000), "başlangıç seçilen yerde kalır");
+  Date.now = realNow;
+  serverNow = Date.now();
+
+  // Geçmişte bir Bitiş seçilip Filtrele: aralık donar, ipucu görünür.
+  from.value = fmt(Date.now() - 5 * 3600 * 1000);
+  to.value = fmt(Date.now() - 2 * 3600 * 1000);
+  to.fire("input");
+  stub("events-filter").fire("click");
+  await settle();
+  assert.equal(hint.hidden, false);
+  const frozenTo = to.value;
+  await runTimers();
+  assert.equal(to.value, frozenTo, "özel aralık donuk");
+  assert.ok(lastEventsUrl().includes("to=" + frozenTo));
+
+  // "Son 24 saate dön": seçiciler varsayılana döner, ipucu kapanır, liste hemen yenilenir.
+  const before = eventsCalls().length;
+  live.fire("click");
+  await settle();
+  assert.equal(hint.hidden, true);
+  assert.equal(to.value, fmt(Date.now()));
+  assert.equal(from.value, fmt(Date.now() - 24 * 3600 * 1000));
+  assert.equal(eventsCalls().length, before + 1, "liste yenilendi");
+  await runTimers();
+  assert.equal(to.value, fmt(Date.now()), "yeniden canlı");
+
   console.log("olay listesi arayüzü: tamam");
 })().catch((error) => { console.error(error); process.exit(1); });

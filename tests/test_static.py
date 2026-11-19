@@ -177,6 +177,16 @@ class StaticFilesTest(unittest.TestCase):
         for label in labels:
             self.assertIn(label, text, label)
 
+    def test_events_range_back_to_live_button_and_hint(self):
+        html = read("index.html")
+        self.assertRegex(html, r'<button type="button" id="events-live">Son 24 saate dön</button>')
+        self.assertRegex(
+            html, r'<p id="events-range-hint" class="muted" hidden>Seçili aralık gösteriliyor; '
+                  r'yeni olaylar için "Son 24 saate dön"a bas\.</p>')
+        # düğme Filtrele'nin yanında, ipucu seçicilerin altında
+        self.assertLess(html.index('id="events-filter"'), html.index('id="events-live"'))
+        self.assertLess(html.index('id="events-live"'), html.index('id="events-range-hint"'))
+
     def settings_panel_html(self):
         html = read("index.html")
         start = html.index('<section id="settings-panel"')
