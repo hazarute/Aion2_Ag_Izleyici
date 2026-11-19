@@ -47,3 +47,11 @@ Sade yorum:
 - Tek "diğer" paket 212.102.63.140:27029 adresine gitti. Bu adresin ne olduğunu bilmiyoruz (port numarası Steam'in sık kullandığı aralıkta, ama bu bir tahmin).
 - Bilinmeyen: dinleme sırasında karakterin ne kadar hareket ettiği bu kayıttan anlaşılamaz. Oyun dünyasında sunucuya giden UDP olsaydı 75 saniyede en az birkaç paket görülmesi beklenirdi; hiç görülmedi.
 - Sonuç: bu ölçümde oyundan UDP trafiği yok. UDP ölçüm yolu eklemek için bir gerekçe bulunamadı.
+
+## Karar (2026-11-19): UDP "bilinen sınır" olarak belgelenir
+
+Seçenek (a). Kullanıcı karakterin ölçüm sırasında sürekli hareket ettiğini (toplama, NPC kesme, ışınlanma, yakında başka oyuncular) doğruladı ve kararı daha güçlü bir modele (Opus) bıraktı; Opus değerlendirmesi de (a) yönünde. Plan Görev 5'ten değişmeden devam eder; ilk sürümde UDP ölçüm yolu yoktur.
+
+Kalan risk: tek ve kısa örnek; zindan, büyük baskın ve sesli sohbet denenmedi; dinleme yalnızca WARP arayüzünde yapıldı. UDP'ye yeniden bakmayı gerektirecek işaret: kullanıcı donma yaşadığı anda oyunun ana TCP bağlantısının RTT'si ve yeniden gönderim sayısı sakin kalıyorsa ve bu tekrar ediyorsa. O zaman aynı dinleme zindan/baskında bir kez daha yapılabilir.
+
+README "Bilinen sınırlar" cümlesi (Görev 11'de kullanılır): "Uygulama yalnızca oyunun TCP bağlantılarını ölçer; 2026-11-19'daki ölçümde oyunun sunucularıyla UDP trafiği görülmedi, ancak zindan, baskın veya sesli sohbet gibi durumlarda UDP kullanılıyorsa bu uygulama onu göremez."
