@@ -29,7 +29,7 @@ Uygulama zaten açıksa simgeye yeniden tıklamak ikinci bir kopya başlatmaz, y
 
 Sayfayı kendin açmak istersen adres: `http://127.0.0.1:8765`
 
-Bir sorun olursa (örneğin bu port (bilgisayarın bir programa ayırdığı numaralı kapı) başka bir program tarafından kullanılıyorsa) bilgisayarında bildirim aracı varsa ekranda kısa bir bildirim görürsün; terminalden açtıysan mesaj terminale de yazılır. Ayrıntılar günlük dosyalarındadır: açılış sırasındaki hatalar `izleyici-baslatma.log`, uygulamanın çalışırken yazdığı notlar `izleyici.log` dosyasındadır; ikisi de `~/.local/state/aion2-ag-izleyici/` klasöründedir (aşağıda "Kayıtlar nerede" bölümüne bak).
+Bir sorun olursa (örneğin bu port (bilgisayarın bir programa ayırdığı numaralı kapı) başka bir program tarafından kullanılıyorsa) bilgisayarında bildirim aracı varsa ekranda kısa bir bildirim görürsün; terminalden açtıysan mesaj terminale de yazılır. Port başka bir programa aitse bildirim ve terminal mesajı dışında hiçbir günlük dosyasına bir şey yazılmaz. Diğer başlatma sorunlarının ayrıntıları günlük dosyalarındadır: açılış sırasındaki hatalar `izleyici-baslatma.log`, uygulamanın çalışırken yazdığı notlar `izleyici.log` dosyasındadır; ikisi de `~/.local/state/aion2-ag-izleyici/` klasöründedir (aşağıda "Kayıtlar nerede" bölümüne bak).
 
 Terminalden de kullanabilirsin: `bin/ag-izleyici start` açar, `bin/ag-izleyici stop` kapatır, `bin/ag-izleyici status` açık mı kapalı mı söyler.
 
@@ -85,7 +85,7 @@ Altında her bağlantı için bir **şerit** vardır. Şeritler şu sırayla diz
 
 Eşikleri (gecikme 100/200 ms, paket kaybı %1/%10, titreme 30/50 ms varsayılan) ve kayıtların saklanma süresini **Ayarlar** bölümünden değiştirebilir, kendi hedeflerini ekleyebilirsin.
 
-Şeritlerin altındaki **Olay listesi**, eşiklerin aşıldığı anları ve WARP durum değişikliklerini tarih aralığıyla süzerek gösterir. **Olayları CSV indir** ve **Ölçümleri CSV indir** düğmeleri kayıtları CSV (Excel veya LibreOffice'te açılan basit tablo dosyası) olarak indirir. Olay listesinde ve olay CSV'sinde her olayın hedef adının yanında adresi de (`adres` sütunu) bulunur; böylece aynı adı taşıyan birden çok oyun bağlantısı birbirinden ayırt edilir.
+Şeritlerin altındaki **Olay listesi**, eşiklerin aşıldığı anları ve WARP durum değişikliklerini tarih aralığıyla süzerek gösterir. **Olayları CSV indir** ve **Ölçümleri CSV indir** düğmeleri kayıtları CSV (Excel veya LibreOffice'te açılan basit tablo dosyası) olarak indirir. Olay listesinde ve olay CSV'sinde her olayın hedef adının yanında adresi de (`adres` sütunu) bulunur; böylece aynı adı taşıyan birden çok oyun bağlantısı birbirinden ayırt edilir. Tarih aralığını seçip **Filtrele**'ye basarsan ve **Bitiş** geçmişte kalıyorsa liste o aralıkta sabit kalır (ekranda bir ipucu çıkar); yeni olayları görmek için **Son 24 saate dön** düğmesine bas.
 
 ## Kayıtlar nerede
 

@@ -23,6 +23,7 @@ from pathlib import Path
 from unittest import mock
 
 from aion2_ag_izleyici import __main__ as cli
+from aion2_ag_izleyici import web
 from aion2_ag_izleyici.autostart import UNIT_NAME, AutostartError
 from aion2_ag_izleyici.db import Database
 
@@ -1057,6 +1058,18 @@ class ReadmeTest(unittest.TestCase):
         self.assertIn("~/.local/share/aion2-ag-izleyici/izleyici.db", self.text)
         self.assertIn("~/.local/state/aion2-ag-izleyici/", self.text)
 
+    def test_port_busy_sentence_does_not_promise_a_log(self):
+        # `start` ile port başka programa aitse yalnızca bildirim/stderr olur; günlüğe yazılmaz.
+        self.assertIn("Port başka bir programa aitse bildirim ve terminal mesajı dışında "
+                      "hiçbir günlük dosyasına bir şey yazılmaz", self.text)
+        self.assertNotIn("Ayrıntılar günlük dosyalarındadır:", self.text)
+
+    def test_events_csv_address_column_is_documented(self):
+        self.assertIn("`adres` sütunu", self.text)
+        header = web._EVENT_HEADER
+        self.assertEqual(header[3], "adres")
+        self.assertEqual(header[2], "hedef")
+
     def autostart_section(self):
         start = self.text.index("## Açılışta otomatik başlatma")
         end = self.text.index("\n## ", start + 1)
@@ -1108,6 +1121,41 @@ class ReadmeTest(unittest.TestCase):
 
     def test_autostart_section_does_not_claim_a_single_file(self):
         self.assertNotIn("tek bir dosya", self.autostart_section())
+
+
+class DatabaseDocTest(unittest.TestCase):
+    """docs/veritabani.md kodla çelişmesin."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = (PROJECT_ROOT / "docs" / "veritabani.md").read_text(encoding="utf-8")
+
+    def test_example_query_2_groups_by_address_too(self):
+        self.assertIn("GROUP BY target_name, host, port, warp", self.text)
+        self.assertNotIn("GROUP BY target_name, warp", self.text)
+
+    def test_retention_sentence_is_truthful(self):
+        self.assertNotIn("bu sürelerden eski kayıt bulunmaz", self.text)
+        self.assertIn("saatte bir", self.text)
+        self.assertIn("uygulama kapalıyken temizlik yapılmaz", self.text)
+
+    def test_rate_limit_sentence_matches_the_code(self):
+        from aion2_ag_izleyici import monitor
+        self.assertEqual(monitor.ACTIVE_MIN_INTERVAL_S, 2.0)
+        self.assertEqual(monitor.PURGE_EVERY_S, 3600)
+        self.assertIn("en çok 2 saniyede bir", self.text)
+        self.assertIn("ölçüm aralığı 1 saniyeyse", self.text)
+
+    def test_events_documentation_mentions_merge_and_deleted_target(self):
+        from aion2_ag_izleyici import events
+        self.assertEqual(events.MERGE_GAP_MS, 10_000)
+        self.assertIn("10 saniye", self.text)
+        self.assertIn("Silinen hedef:", self.text)
+        self.assertIn("en az 5 örnek", self.text)   # kayıp kademesi (MIN_LOSS_SAMPLES)
+        from aion2_ag_izleyici import monitor
+        self.assertEqual(monitor.MIN_LOSS_SAMPLES, 5)
+        self.assertIn("en az 3 veri parçası", self.text)   # MIN_EVAL_SEGS
+        self.assertEqual(monitor.MIN_EVAL_SEGS, 3)
 
 
 if __name__ == "__main__":

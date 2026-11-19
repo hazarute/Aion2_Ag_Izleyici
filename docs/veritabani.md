@@ -72,10 +72,13 @@ Uygulama dosyanın yanında `izleyici.db-wal` ve `izleyici.db-shm` dosyalarını
 - `rtt_ms` = bağlantı kurma ya da yanıt gelme süresi. `ok=0` ise yanıt gelmemiştir.
 - `jitter_ms` = son ölçümlerin ardışık farklarının mutlak değer ortalaması.
 - `loss_pct` = son denemelerin kaçının yanıtsız kaldığı, yüzde.
+- Genel internet adreslerine (ör. `1.1.1.1`, `8.8.8.8`, `gateway.discord.gg`) aktif ölçüm en çok 2 saniyede bir yapılır. Bu yüzden ölçüm aralığı 1 saniyeyse bu hedeflerin satırı her turda değil, iki turda bir yazılır. Ev router'ı gibi yerel adresler her turda ölçülür.
 
 **`tier` değerleri:** `ok` (sorun yok), `yellow` (dikkat eşiği aşıldı), `red` (kötü eşiği aşıldı), `unknown` (kademe belirlenemedi), `idle` (boşta, değerlendirilmedi). Eşikler kullanıcı ayarlarındadır (`settings` tablosu), bu yüzden eşikler sonradan değişirse eski satırların `tier` değeri o günkü eşiğe göredir.
 
-**`idle`:** Oyun bağlantısında trafik durduğunda çekirdeğin RTT değerleri eski kalır ve gerçeği yansıtmaz. Satırda son paket uzun süre önce alınmışsa ve o turda hiç veri gönderilmemişse `idle=1`, `tier='idle'` yazılır. Boşta satırlar olay üretmez; ortalama alırken `idle = 0` ile filtrelemek doğru sonuç verir.
+**`idle`:** Oyun bağlantısında trafik durduğunda ya da çok seyrekleştiğinde çekirdeğin RTT değerleri eski kalır ve gerçeği yansıtmaz. Bir turda en az 3 veri parçası gönderilmeyen oyun satırı `idle=1`, `tier='idle'` olarak yazılır (bağlantının ilk görüldüğü turda fark hesaplanamaz; o zaman son paket 10 saniyeden önce alınmışsa boşta sayılır). Boşta satırlar olay üretmez; ortalama alırken `idle = 0` ile filtrelemek doğru sonuç verir.
+
+**Kayıp kademesi:** Bir hedefin `loss_pct` değeri her satıra yazılır, ama kademe ve olaylar için ancak kayıp penceresinde en az 5 örnek birikince dikkate alınır (ölçümün ilk turlarında tek başarısız örnek %100 okunurdu). O zamana kadar kademe yalnızca gecikme ve titremeye bakar.
 
 ### `events`: eşik aşımı ve durum değişikliği olayları
 
@@ -91,7 +94,11 @@ Uygulama dosyanın yanında `izleyici.db-wal` ve `izleyici.db-shm` dosyalarını
 | `threshold` | Aşılan eşik değeri. |
 | `detail` | Serbest metin açıklama; boş olabilir. |
 
-Ardışık kötü ölçümler tek olayda birleşir; değer eşiğin altına inince olay kapanır. Uygulama beklenmedik biçimde kapanırsa açık kalan olaylar sonraki açılışta hedefin son ölçüm zamanıyla kapatılır.
+Ardışık kötü ölçümler tek olayda birleşir; değer eşiğin altına inince olay kapanır (`end_ms` = eşiğin altındaki ilk örneğin zamanı). Olay kapandıktan sonra 10 saniye içinde değer yeniden kırmızı eşiği aşarsa yeni olay açılmaz, aynı olay yeniden açılır ve aradaki kısa düzelme olayın aralığına dahil olur; `worst_value` en kötü değeri tutar. 10 saniyeden uzun aradan sonraki ihlal yeni olaydır. Bu birleştirme yalnızca uygulama çalışırken bellekte tutulur; uygulama yeniden başlarsa yeni olay açılır.
+
+Olayın hangi bağlantıya ait olduğu `target_name` ve `host`/`port` ile (`v_events` görünümünde) bulunur. Elle eklenen hedef silinirse hedefin açık olayı kapatılır, `target_id` `NULL` olur ve silinen hedefin adı `detail` alanına `Silinen hedef: <ad> (<host>:<port>)` olarak yazılır (`detail` doluysa ` | ` ile eklenir). Ölçüm duraklatılınca (Durdur) açık olaylar da kapatılır.
+
+Uygulama beklenmedik biçimde kapanırsa açık kalan olaylar sonraki açılışta hedefin son ölçüm zamanıyla kapatılır.
 
 ### `settings`: uygulama ayarları
 
@@ -106,7 +113,7 @@ Görünümler tabloları birleştirir ve okunur sütunlar ekler. Ham tablolar ye
 
 ## Saklama
 
-Ölçümler varsayılan olarak 7 gün, olaylar 90 gün tutulur (ayar panelinden değişir); eskiler uygulama tarafından otomatik silinir. Bu yüzden veritabanında bu sürelerden eski kayıt bulunmaz.
+Ölçümler varsayılan olarak 7 gün, olaylar 90 gün tutulur (ayar panelinden değişir). Eski kayıtları uygulama siler, ama bunu yalnızca ölçüm çalışırken yapar: ölçümün her başlangıcındaki ilk turda ve sonra saatte bir. Bu yüzden çalışan bir uygulamada bu sürelerden yaklaşık bir saate kadar eski kayıt görülebilir; uygulama kapalıyken temizlik yapılmaz, uzun süre kapalı kalmış bir veritabanında sürelerden çok daha eski kayıtlar bulunabilir ve bunlar bir sonraki ölçüm başlangıcında silinir. Olaylardan yalnızca bitmiş olanlar silinir.
 
 ## Şemanın kendisi
 
@@ -151,12 +158,14 @@ ORDER BY start_ms;
 ### 2. WARP bağlıyken ve değilken hedef başına ortalama gecikme
 
 ```sql
-SELECT target_name, warp, ROUND(AVG(rtt_ms), 1) AS ort_rtt_ms, COUNT(*) AS olcum
+SELECT target_name, host, port, warp, ROUND(AVG(rtt_ms), 1) AS ort_rtt_ms, COUNT(*) AS olcum
 FROM v_measurements
 WHERE ok = 1 AND idle = 0 AND warp IN ('connected', 'disconnected')
-GROUP BY target_name, warp
-ORDER BY target_name, warp;
+GROUP BY target_name, host, port, warp
+ORDER BY target_name, host, port, warp;
 ```
+
+(Oyun bağlantılarının çoğu aynı adı, "Oyun bağlantısı"nı taşır; yalnızca `target_name` ile gruplamak farklı sunucuların satırlarını tek satırda karıştırır. Bu yüzden `host` ve `port` da gruplanır.)
 
 ### 3. Belirli bir dakikadaki bütün ölçümler
 
