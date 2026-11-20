@@ -16,9 +16,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Optional
 
-from .db import Database, MeasurementRow
+from .db import Database, GameFlowRow, MeasurementRow
 from .diagnosis import DiagnosisTracker, ProbeView, TickView
 from .events import EventTracker
+from .host_readers import HostSampler
 from .probes import (PROBE_TIMEOUT_S, ProbeResult, Resolver, dns_udp_probe,
                      icmp_probe, tcp_connect_probe)
 from .settings import apply_update, merge_settings
@@ -26,6 +27,7 @@ from .ss_parser import find_game_sockets, parse_ss_tinp
 from .stats import (JITTER_WINDOW, LOSS_WINDOW, classify, jitter_ms, loss_pct,
                     passive_loss_pct, worst_tier)
 from .system_readers import read_default_gateway, read_ss, read_warp_status
+from .thresholds import AlertTracker
 
 log = logging.getLogger("aion2_ag_izleyici")
 
@@ -51,6 +53,11 @@ _HOSTNAME_LABEL_RE = re.compile(r"^[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_
 _METRIC_KEYS = (("latency_ms", "rtt_ms"), ("loss_pct", "loss_pct"),
                 ("jitter_ms", "jitter_ms"))
 _MAIN_SEEN_LIMIT = 64       # hatırlanan ana bağlantı 4'lüsü sayısı
+_MAIN_ALERT_KEY = "ana"
+_HOST_ALERT_KEY = "bilgisayar"
+_GPU_ALERT_KEY = "ekran kartı"
+_NIC_ALERT_FALLBACK_KEY = "ağ kartı"
+_HOST_PSI_METRICS = ("cpu_psi", "mem_psi", "io_psi")
 
 
 @dataclass
@@ -177,7 +184,8 @@ def _is_private(ip: str) -> bool:
 class Monitor:
     def __init__(self, db: Database, readers: Optional[Readers] = None,
                  clock: Callable[[], float] = time.time,
-                 mono: Callable[[], float] = time.monotonic):
+                 mono: Callable[[], float] = time.monotonic,
+                 host_sampler: Optional[HostSampler] = None):
         self._db = db
         self._readers = readers if readers is not None else Readers()
         self._clock = clock
@@ -185,6 +193,17 @@ class Monitor:
         self._events = EventTracker(db)
         self._diagnosis: Optional[DiagnosisTracker] = (
             DiagnosisTracker(db) if getattr(db, "diagnostics_enabled", False) else None)
+        self._host_sampler = host_sampler
+        # Faz 2 uyarı takibi; yol takipçisi gibi dış bileşenler bunu paylaşır.
+        self.alerts: Optional[AlertTracker] = (
+            AlertTracker(db, on_red=self._fan_out_red)
+            if getattr(db, "faz2_enabled", False) else None)
+        self._red_listeners: list[Callable[[int, int, str], None]] = []
+        self._listener_lock = threading.Lock()
+        self._tick_game: Optional[list] = None   # bu turun oyun soketleri; None = ss okunamadı
+        self._last_game_pids: list[int] = []
+        self._flow_state: dict[tuple[str, int], tuple] = {}
+        self._last_host_mono: Optional[float] = None
         self._state_lock = threading.RLock()   # önbellekler ve oyun IP kümesi
         self._tick_lock = threading.Lock()     # turlar birbirini beklesin
         self._target_ids: dict[tuple, int] = {}
@@ -215,6 +234,44 @@ class Monitor:
                 db.close_dangling_diagnostics()
             except Exception:
                 log.exception("Açık kalmış tanılar kapatılamadı")
+        if self.alerts is not None:
+            try:
+                db.close_dangling_alerts()
+            except Exception:
+                log.exception("Açık kalmış uyarılar kapatılamadı")
+
+    # --- Faz 2 dış arayüzü --------------------------------------------------
+
+    def add_red_listener(self, fn: Callable[[int, int, str], None]) -> None:
+        """Kırmızı uyarı (ilk geçiş) olunca `fn(alert_id, ts_ms, layer)` çağrılır."""
+        with self._listener_lock:
+            self._red_listeners.append(fn)
+
+    def _fan_out_red(self, alert_id: int, ts_ms: int, layer: str) -> None:
+        with self._listener_lock:
+            listeners = list(self._red_listeners)
+        for fn in listeners:
+            try:
+                fn(alert_id, ts_ms, layer)
+            except Exception:
+                log.warning("Kırmızı uyarı dinleyicisi başarısız oldu", exc_info=True)
+
+    def game_ips_snapshot(self) -> set[str]:
+        """Oyun karşı adreslerinin kopyası (aktif paket gönderilmeyecek adresler)."""
+        with self._state_lock:
+            return set(self._game_ips)
+
+    def game_peers_between(self, from_ms: int, to_ms: int) -> set[tuple[str, int]]:
+        """Aralıkta `game_flow` satırı yazılmış oyun karşı adresleri (IP, port)."""
+        if not getattr(self._db, "faz2_enabled", False):
+            return set()
+        with self._db._lock:
+            rows = self._db.conn.execute(
+                "SELECT DISTINCT t.host, t.port FROM game_flow f "
+                "JOIN targets t ON t.id = f.target_id "
+                "WHERE t.kind = 'game' AND f.ts_ms >= ? AND f.ts_ms <= ?",
+                (from_ms, to_ms)).fetchall()
+        return {(host, port) for host, port in rows}
 
     # --- ayarlar ----------------------------------------------------------
 
@@ -325,6 +382,7 @@ class Monitor:
             mono_s = self._mono()
             cfg = self.settings()
             warp = self._read_warp(mono_s, now_ms)
+            self._tick_game = None
             samples = self._game_samples(now_ms, mono_s, warp, cfg)
             active_targets = self._list_active_targets()
             active = self._active_samples(mono_s, active_targets)
@@ -332,6 +390,7 @@ class Monitor:
             self._persist(rows, mono_s, now_ms, cfg)
             self._last_tick_ms = now_ms
             self._feed_diagnosis(now_ms, warp, active_targets, active)
+            self._feed_faz2(now_ms, mono_s, cfg, active_targets, active)
             return rows
 
     def _read_warp(self, mono_s: float, now_ms: int) -> str:
@@ -399,6 +458,115 @@ class Monitor:
         except Exception:
             log.exception("Tanı kaydı yazılamadı")
 
+    # Faz 2: akış, bilgisayar ve katman uyarıları
+
+    def _feed_faz2(self, now_ms: int, mono_s: float, cfg: dict, targets: list[dict],
+                   active: list[_Sample]) -> None:
+        """Ölçüm turunun sonunda akış satırlarını, bilgisayar örneğini ve uyarıları besler.
+
+        Her adım ayrı korunur: biri patlarsa diğerleri ve tur sürer. Durdur sırasında hiçbir
+        şey yazılmaz.
+        """
+        if self._events_blocked() or not getattr(self._db, "faz2_enabled", False):
+            return
+        for step in (lambda: self._feed_game_flow(now_ms, mono_s),
+                     lambda: self._feed_connection_alerts(now_ms, targets, active),
+                     lambda: self._feed_host(now_ms, mono_s, cfg)):
+            try:
+                step()
+            except Exception:
+                log.exception("Genişletilmiş ölçüm kaydı yazılamadı")
+
+    @staticmethod
+    def _rate_bps(previous: Optional[int], current: Optional[int],
+                  elapsed_s: float) -> Optional[float]:
+        if previous is None or current is None or current < previous or elapsed_s <= 0:
+            return None
+        return (current - previous) * 8 / elapsed_s
+
+    def _feed_game_flow(self, now_ms: int, mono_s: float) -> None:
+        if self._tick_game is None:      # ss okunamadı: bu tur akış satırı yok
+            return
+        rows, state = [], {}
+        for target_id, key, sock, _sample, _is_main in self._tick_game:
+            four = (sock.local_ip, sock.local_port, sock.peer_ip, sock.peer_port)
+            previous = self._flow_state.get(key)
+            in_bps = out_bps = None
+            if previous is not None and previous[0] == four:
+                elapsed = mono_s - previous[3]
+                in_bps = self._rate_bps(previous[1], sock.bytes_received, elapsed)
+                out_bps = self._rate_bps(previous[2], sock.bytes_acked, elapsed)
+            state[key] = (four, sock.bytes_received, sock.bytes_acked, mono_s)
+            rows.append(GameFlowRow(
+                now_ms, target_id, sock.bytes_received, sock.bytes_acked, in_bps, out_bps,
+                sock.lastsnd_ms, sock.minrtt_ms, sock.delivery_rate_bps))
+        self._flow_state = state
+        if rows:
+            self._db.insert_game_flow(rows)
+
+    def _feed_connection_alerts(self, now_ms: int, targets: list[dict],
+                                active: list[_Sample]) -> None:
+        if self.alerts is None:
+            return
+        main = [(sample, sock) for _tid, _key, sock, sample, is_main in (self._tick_game or [])
+                if is_main and not sample.grace]
+        if main:    # birden çok ana soket varsa en yeni trafik alan olan
+            sample, sock = min(main, key=lambda m: m[1].lastrcv_ms
+                               if m[1].lastrcv_ms is not None else float("inf"))
+            self._observe_connection("main", _MAIN_ALERT_KEY, "Oyun ana bağlantısı", sample,
+                                     now_ms, evaluate_quality=not sample.idle)
+        by_id = {s.target_id: s for s in active}
+        for t in targets:
+            sample = by_id.get(t["id"])
+            if sample is None or t["source"] != "default":
+                continue
+            if t["kind"] == "icmp":
+                layer = "router"
+            elif t["kind"] in ("dns", "tcp"):
+                layer = "internet"
+            else:
+                continue
+            self._observe_connection(layer, t["name"], t["name"], sample, now_ms)
+
+    def _observe_connection(self, layer: str, key: str, detail: str, sample: _Sample,
+                            now_ms: int, evaluate_quality: bool = True) -> None:
+        if evaluate_quality:
+            loss = sample.loss_pct if sample.loss_samples >= MIN_LOSS_SAMPLES else None
+            for metric, value in (("latency_ms", sample.rtt_ms),
+                                  ("jitter_ms", sample.jitter_ms), ("loss_pct", loss)):
+                self.alerts.observe(now_ms, layer, metric, key, value, sample.target_id, detail)
+        if layer == "main":
+            self.alerts.observe(now_ms, layer, "silence_ms", key, sample.lastrcv_ms,
+                                sample.target_id, detail)
+
+    def _game_pids(self, names: list[str]) -> list[int]:
+        """Yalnız oyun süreçlerinin pid'leri (wineserver gibi eşlik edenler hariç)."""
+        if self._tick_game is None:
+            return self._last_game_pids
+        wanted = set(names)
+        pids = sorted({pid for _t, _k, sock, _s, _m in self._tick_game
+                       for name, pid in zip(sock.processes, sock.pids) if name in wanted})
+        self._last_game_pids = pids
+        return pids
+
+    def _feed_host(self, now_ms: int, mono_s: float, cfg: dict) -> None:
+        sampler = self._host_sampler
+        if sampler is None or not sampler.due(mono_s):
+            return
+        sample = sampler.sample(now_ms, self._game_pids(cfg["game_process_names"]))
+        previous_mono, self._last_host_mono = self._last_host_mono, mono_s
+        self._db.insert_host_sample(sample)
+        if self.alerts is None:
+            return
+        for metric in _HOST_PSI_METRICS:
+            self.alerts.observe(now_ms, "host", metric, _HOST_ALERT_KEY, getattr(sample, metric))
+        self.alerts.observe(now_ms, "host", "gpu_temp_c", _GPU_ALERT_KEY, sample.gpu_temp_c)
+        if previous_mono is not None and mono_s > previous_mono:
+            errors = sample.rx_err + sample.rx_drop + sample.tx_err + sample.tx_drop
+            self.alerts.observe(now_ms, "nic", "errors_per_min",
+                                sample.iface or _NIC_ALERT_FALLBACK_KEY,
+                                errors * 60 / (mono_s - previous_mono))
+
     # oyun (pasif)
 
     def _read_game_sockets(self, cfg: dict) -> Optional[dict]:
@@ -436,6 +604,7 @@ class Monitor:
         main_port = cfg["game_main_port"]
         samples, peers, idle_ids = [], {}, set()
         first_read = not self._sockets_read_once
+        game_view: list[tuple] = []    # Faz 2 beslemesi: (hedef, anahtar, soket, örnek, ana mı)
         main_now: list[tuple] = []     # bu turdaki ana bağlantı soketleri (4'lü, "ip:port")
         new_main: list[str] = []       # bu turda yeni görülen ana soketlerin adresleri
         for (ip, port), sock in sockets.items():
@@ -449,6 +618,7 @@ class Monitor:
                 self._main_grace(sample, four, f"{ip}:{port}", first_read, new_main,
                                  now_ms, mono_s, warp)
             samples.append(sample)
+            game_view.append((target_id, (ip, port), sock, sample, is_main))
             peers[(ip, port)] = target_id
             if sample.idle:
                 idle_ids.add(target_id)
@@ -465,6 +635,7 @@ class Monitor:
         self._socket_state = {k: v for k, v in self._socket_state.items() if k in sockets}
         self._finish_main_tracking(main_now, new_main, now_ms)
         self._sockets_read_once = True
+        self._tick_game = game_view
         return samples
 
     def _main_grace(self, sample: _Sample, four: tuple, address: str, first_read: bool,
@@ -689,11 +860,23 @@ class Monitor:
             now_ms = int(self._clock() * 1000)
             self._safe_events(self._events.close_all, now_ms)
             # Tanılar son ölçüm turunun zamanıyla kapanır (duraklamaya yayılmaz).
+            self._close_alerts(now_ms if self._last_tick_ms is None else self._last_tick_ms)
             self._safe_diag("close_all", now_ms if self._last_tick_ms is None
                             else self._last_tick_ms)
+            if locked:   # Başlat sonrası hızlar duraklamayı kapsamasın: sayaçlar sıfırdan başlar
+                self._flow_state = {}
+                self._last_host_mono = None
         finally:
             if locked:
                 self._tick_lock.release()
+
+    def _close_alerts(self, ts_ms: int) -> None:
+        if self.alerts is None:
+            return
+        try:
+            self.alerts.close_all(ts_ms)
+        except Exception:
+            log.exception("Uyarılar kapatılamadı")
 
     def is_running(self) -> bool:
         thread = self._thread
@@ -707,5 +890,6 @@ class Monitor:
         self.stop()
         now_ms = int(self._clock() * 1000)
         self._events.close_all(now_ms)
+        self._close_alerts(now_ms if self._last_tick_ms is None else self._last_tick_ms)
         self._safe_diag("close_all", now_ms if self._last_tick_ms is None
                         else self._last_tick_ms)

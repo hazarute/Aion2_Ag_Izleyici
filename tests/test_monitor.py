@@ -10,6 +10,7 @@ from unittest import mock
 
 from aion2_ag_izleyici import monitor as monitor_mod
 from aion2_ag_izleyici.db import Database
+from aion2_ag_izleyici.host_readers import HostSample
 from aion2_ag_izleyici.monitor import (ACTIVE_MIN_INTERVAL_S, MAIN_GRACE_S, MIN_EVAL_SEGS,
                                        MIN_LOSS_SAMPLES, WARP_REFRESH_S, Monitor, Readers)
 from aion2_ag_izleyici.probes import ProbeResult, Resolver
@@ -1353,6 +1354,384 @@ class MonitorRestartTest(MonitorTestBase):
         thread = self.mon._thread
         self.mon.start()
         self.assertIs(self.mon._thread, thread)
+
+
+def _flow_line(peer, port, rx, acked, lastrcv=17, segs=100, local="172.16.0.2:5000",
+               rtt="20.0/5.0", lastsnd=28, minrtt="8.7", rate="2000000bps",
+               users='("GameThread",pid=84298,fd=2),("wineserver",pid=84184,fd=3)') -> str:
+    """Bayt sayaçları, lastsnd, minrtt ve delivery_rate taşıyan tek oyun soketi."""
+    return (f'ESTAB      0      0   {local}   {peer}:{port} users:({users})\n'
+            f'\t cubic rtt:{rtt} bytes_acked:{acked} bytes_received:{rx} data_segs_out:{segs} '
+            f'lastsnd:{lastsnd} lastrcv:{lastrcv} minrtt:{minrtt} delivery_rate {rate} '
+            f'retrans:0/0\n')
+
+
+class FakeHostSampler:
+    """HostSampler yerine: 10 sn aralık kuralı, kuyruktan örnek, çağrı kaydı."""
+
+    def __init__(self, **overrides):
+        self.overrides = overrides
+        self.last_mono = None
+        self.pids_seen = []
+
+    def due(self, mono_s):
+        return self.last_mono is None or mono_s - self.last_mono >= 10.0
+
+    def sample(self, ts_ms, game_pids):
+        self.last_mono = self._mono()
+        self.pids_seen.append(list(game_pids))
+        values = dict(ts_ms=ts_ms, iface="eth0", cpu_psi=1.0, mem_psi=0.0, io_psi=0.0,
+                      rx_bps=1000.0, tx_bps=500.0, rx_err=0, rx_drop=0, tx_err=0, tx_drop=0,
+                      game_cpu_pct=10.0, game_state="S", gpu_util_pct=5.0, gpu_temp_c=50.0,
+                      gpu_clock_mhz=300.0)
+        values.update(self.overrides)
+        return HostSample(**values)
+
+    _mono = staticmethod(lambda: 0.0)
+
+
+class MonitorFaz2TestBase(MonitorTestBase):
+    def make_monitor(self, sampler=None, db=None):
+        if sampler is not None:
+            sampler._mono = lambda: self.mono
+        mon = Monitor(db or self.db, self._readers(), clock=lambda: self.now,
+                      mono=lambda: self.mono, host_sampler=sampler)
+        mon.ensure_default_targets()
+        return mon
+
+    def alerts(self, layer=None, metric=None):
+        return [a for a in self.db.alerts_between(0, 10**13)
+                if (layer is None or a["layer"] == layer)
+                and (metric is None or a["metric"] == metric)]
+
+    def flow(self):
+        cur = self.db.conn.execute(
+            "SELECT ts_ms, target_id, bytes_in, bytes_out, in_bps, out_bps, lastsnd_ms, "
+            "minrtt_ms, delivery_bps FROM game_flow ORDER BY id")
+        return cur.fetchall()
+
+
+class MonitorGameFlowTest(MonitorFaz2TestBase):
+    PEER, PORT = "193.202.112.94", 13328
+
+    def line(self, rx, acked, local="172.16.0.2:5000", **kw):
+        return _flow_line(self.PEER, self.PORT, rx, acked, local=local, **kw)
+
+    def test_game_flow_rows_with_rates(self):
+        self.ss_text = self.line(1000, 400)
+        self.tick()
+        self.ss_text = self.line(2000, 900, lastsnd=30, minrtt="9.5", rate="3000000bps")
+        self.tick(2.0)
+        first, second = [r for r in self.flow() if r[1] == self.tid(self.PEER)]
+        main_id = self.tid(self.PEER)
+        self.assertEqual(first, (int((self.now - 2) * 1000), main_id, 1000, 400, None, None,
+                                 28, 8.7, 2_000_000.0))
+        self.assertEqual(second, (int(self.now * 1000), main_id, 2000, 900, 4000.0, 2000.0,
+                                  30, 9.5, 3_000_000.0))
+
+    def test_rate_resets_when_four_tuple_changes_or_counter_goes_back(self):
+        self.ss_text = self.line(1000, 400)
+        self.tick()
+        self.ss_text = self.line(5000, 800, local="172.16.0.2:5001")   # yeni 4'lü
+        self.tick()
+        self.ss_text = self.line(6000, 900, local="172.16.0.2:5001")
+        self.tick()
+        self.ss_text = self.line(100, 950, local="172.16.0.2:5001")    # alınan sayaç geri gitti
+        self.tick()
+        rows = [r for r in self.flow() if r[1] == self.tid(self.PEER)]
+        self.assertEqual([(r[4], r[5]) for r in rows],
+                         [(None, None), (None, None), (4000.0, 400.0), (None, 200.0)])
+
+    def test_game_flow_has_one_row_per_game_socket_and_none_for_manual_targets(self):
+        self.tick()
+        ids = {r[1] for r in self.flow()}
+        self.assertEqual(ids, {self.tid(ip) for ip in GAME_IPS})
+
+    def test_game_peers_between_and_ips_snapshot(self):
+        self.tick()
+        start = int(self.now * 1000)
+        self.tick()
+        self.assertEqual(self.mon.game_peers_between(start, start),
+                         {(MAIN_IP, 13328), (TLS_IP, 443), (IDLE_IP, 443)})
+        self.assertEqual(self.mon.game_peers_between(0, start - 1), set())
+        snapshot = self.mon.game_ips_snapshot()
+        self.assertEqual(snapshot, GAME_IPS)
+        snapshot.add("1.2.3.4")
+        self.assertNotIn("1.2.3.4", self.mon.game_ips_snapshot())
+
+
+class MonitorAlertFeedTest(MonitorFaz2TestBase):
+    PEER, PORT = "193.202.112.94", 13328
+
+    def line(self, rx, lastrcv, segs=100, rtt="20.0/5.0", local="172.16.0.2:5000"):
+        return _flow_line(self.PEER, self.PORT, rx, 100, lastrcv=lastrcv, segs=segs, rtt=rtt,
+                          local=local)
+
+    def test_main_silence_alert_opens_red_at_3000ms_even_when_idle(self):
+        self.ss_text = self.line(1000, 500)
+        self.tick()
+        self.assertEqual(self.alerts("main"), [])
+        self.ss_text = self.line(1000, 3000)                     # veri yok, sessiz < 10 sn
+        row = self.row_for(self.tick(), self.PEER)
+        self.assertFalse(row.idle)
+        [alert] = self.alerts("main", "silence_ms")
+        self.assertEqual((alert["level"], alert["key"], alert["worst_value"]), ("red", "ana", 3000))
+        self.ss_text = self.line(1000, 15_000, rtt="900.0/400.0")   # artık boşta
+        row = self.row_for(self.tick(), self.PEER)
+        self.assertTrue(row.idle)
+        [alert] = self.alerts("main", "silence_ms")
+        self.assertEqual(alert["worst_value"], 15_000)
+        self.assertIsNone(alert["end_ms"])
+        self.assertEqual(self.alerts("main", "latency_ms"), [])    # boştaki bayat RTT uyarı açmaz
+        self.assertEqual(self.alerts("main", "jitter_ms"), [])
+
+    def test_main_latency_jitter_and_loss_use_the_event_rules(self):
+        self.ss_text = self.line(1000, 20)
+        self.tick()
+        self.ss_text = self.line(1100, 20, segs=110, rtt="200.0/60.0")
+        self.tick()
+        [latency] = self.alerts("main", "latency_ms")
+        self.assertEqual((latency["level"], latency["worst_value"]), ("red", 200.0))
+        self.assertEqual(self.alerts("main", "jitter_ms")[0]["level"], "red")
+        # Kayıp, MIN_LOSS_SAMPLES doldurulana kadar beslenmez.
+        self.assertEqual(self.alerts("main", "loss_pct"), [])
+        for i in range(MIN_LOSS_SAMPLES + 1):
+            self.ss_text = _flow_line(self.PEER, self.PORT, 1200 + i, 100, lastrcv=20,
+                                      segs=120 + 10 * i, rtt="20.0/5.0").replace(
+                "retrans:0/0", f"retrans:0/{5 * (i + 1)}")
+            self.tick()
+        self.assertTrue(self.alerts("main", "loss_pct"))
+
+    def test_grace_samples_do_not_alert(self):
+        self.ss_text = NON_GAME_TEXT
+        self.tick()                                              # ilk okuma: oyun yok
+        self.ss_text = self.line(1000, 5000, rtt="4461.0/1200.0")
+        row = self.row_for(self.tick(), self.PEER)
+        self.assertEqual(row.tier, "unknown")
+        self.assertEqual(self.alerts("main"), [])
+        self.ss_text = self.line(1000, 5000, rtt="4461.0/1200.0")
+        self.tick(MAIN_GRACE_S + 1)                              # geçiş bitti: aynı değer uyarı açar
+        self.assertTrue(self.alerts("main", "latency_ms"))
+
+    def test_default_targets_feed_router_and_internet_layers(self):
+        self.tcp_rtt = 500.0
+        self.tick()
+        [router] = self.alerts("router", "latency_ms")             # sahte ICMP 10 ms >= 5 ms
+        self.assertEqual((router["key"], router["level"]), ("Ev router'ı", "yellow"))
+        [discord] = self.alerts("internet", "latency_ms")
+        self.assertEqual((discord["key"], discord["level"]), ("Discord", "red"))
+
+    def test_side_and_manual_targets_do_not_alert(self):
+        self.resolve_map["example.org"] = "93.184.216.34"
+        self.mon.add_manual_target("tcp", "example.org", 443, "Elle eklenen")
+        self.tcp_rtt = 500.0
+        self.ss_text = (self.line(1000, 20) +
+                        _flow_line(TLS_IP, 443, 10, 10, lastrcv=3000, segs=10, rtt="900.0/400.0",
+                                   local="172.16.0.2:6000"))
+        self.tick()
+        self.ss_text = (self.line(1100, 20, segs=120) +
+                        _flow_line(TLS_IP, 443, 20, 20, lastrcv=3500, segs=30, rtt="900.0/400.0",
+                                   local="172.16.0.2:6000"))
+        self.tick()
+        keys = {(a["layer"], a["key"]) for a in self.alerts()}
+        self.assertIn(("internet", "Discord"), keys)
+        self.assertNotIn(("internet", "Elle eklenen"), keys)
+        self.assertEqual({a["layer"] for a in self.alerts()} - {"router", "internet", "main"}, set())
+        self.assertEqual(self.alerts("main"), [])         # yan bağlantı 3 sn sessiz ve 900 ms: uyarı yok
+
+    def test_alert_closes_after_two_clear_samples(self):
+        self.ss_text = self.line(1000, 3500)
+        self.tick()
+        self.ss_text = self.line(1000, 100)
+        self.tick()
+        self.tick()
+        [alert] = self.alerts("main", "silence_ms")
+        self.assertIsNotNone(alert["end_ms"])
+
+
+class MonitorHostFeedTest(MonitorFaz2TestBase):
+    def host_rows(self):
+        return self.db.conn.execute(
+            "SELECT ts_ms, iface, cpu_psi FROM host_samples ORDER BY id").fetchall()
+
+    def test_host_sample_written_every_10s_only(self):
+        sampler = FakeHostSampler()
+        self.mon = self.make_monitor(sampler)
+        for _ in range(11):
+            self.tick(2.0)
+        self.assertEqual(len(self.host_rows()), 3)       # t=2, 12, 22 sn (11 tur x 2 sn)
+        self.assertEqual(self.host_rows()[0][1:], ("eth0", 1.0))
+
+    def test_only_game_process_pids_are_passed_to_the_sampler(self):
+        sampler = FakeHostSampler()
+        self.mon = self.make_monitor(sampler)
+        self.tick()
+        self.assertEqual(sampler.pids_seen, [[84298]])    # wineserver (84184) hariç
+
+    def test_host_layers_and_nic_errors_per_minute_are_fed(self):
+        sampler = FakeHostSampler(cpu_psi=60.0, mem_psi=6.0, io_psi=1.0, gpu_temp_c=90.0,
+                                  rx_err=2, tx_drop=3)
+        self.mon = self.make_monitor(sampler)
+        self.tick(2.0)
+        self.assertEqual(self.alerts("nic"), [])          # ilk örnekte artış yok: beslenmez
+        self.tick(10.0)                                   # 10 sn sonra: 5 artış -> 30 / dk
+        levels = {(a["layer"], a["metric"], a["key"]): (a["level"], a["worst_value"])
+                  for a in self.alerts() if a["layer"] in ("host", "nic")}
+        self.assertEqual(levels, {
+            ("host", "cpu_psi", "bilgisayar"): ("red", 60.0),
+            ("host", "mem_psi", "bilgisayar"): ("yellow", 6.0),
+            ("host", "gpu_temp_c", "ekran kartı"): ("red", 90.0),
+            ("nic", "errors_per_min", "eth0"): ("red", 30.0),
+        })
+
+    def test_no_sampler_still_feeds_game_flow_and_alerts(self):
+        self.tick()
+        self.assertTrue(self.flow())
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM host_samples").fetchone()[0], 0)
+
+    def test_sampler_error_does_not_break_tick_or_other_feeds(self):
+        sampler = FakeHostSampler()
+        sampler.sample = mock.Mock(side_effect=RuntimeError("örnek"))
+        self.mon = self.make_monitor(sampler)
+        with self.assertLogs("aion2_ag_izleyici", level="ERROR"):
+            rows = self.tick()
+        self.assertTrue(rows)
+        self.assertTrue(self.flow())
+
+
+class MonitorRedListenerTest(MonitorFaz2TestBase):
+    def red_main(self, lastrcv):
+        self.ss_text = _flow_line("193.202.112.94", 13328, 1000, 100, lastrcv=lastrcv)
+        self.tick()
+
+    def test_red_listener_called_once_per_alert_and_errors_swallowed(self):
+        calls, good = [], []
+
+        def bad(alert_id, ts_ms, layer):
+            calls.append("bad")
+            raise RuntimeError("dinleyici")
+
+        self.mon.add_red_listener(bad)
+        self.mon.add_red_listener(lambda a, t, layer: good.append((a, t, layer)))
+        self.red_main(500)
+        self.assertEqual(good, [])                         # henüz kırmızı yok
+        with self.assertLogs("aion2_ag_izleyici", level="WARNING"):
+            self.red_main(3000)
+        [alert] = self.alerts("main", "silence_ms")
+        self.assertEqual(good, [(alert["id"], int(self.now * 1000), "main")])
+        self.assertEqual(calls, ["bad"])
+        self.red_main(4000)                                # sürüyor: yeniden çağrılmaz
+        self.assertEqual(len(good), 1)
+
+
+class MonitorFaz2DisabledTest(MonitorFaz2TestBase):
+    def test_faz2_disabled_db_keeps_faz1_behaviour(self):
+        self.db.faz2_enabled = False
+        sampler = FakeHostSampler()
+        mon = self.make_monitor(sampler)
+        self.assertIsNone(mon.alerts)
+        self.now += 2
+        self.mono += 2
+        with mock.patch.object(Database, "insert_game_flow") as flow:
+            rows = mon.tick()
+        self.assertTrue(rows)
+        flow.assert_not_called()
+        self.assertEqual(sampler.pids_seen, [])
+        mon.stop()
+        mon.shutdown()
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM game_flow").fetchone()[0], 0)
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM alerts").fetchone()[0], 0)
+        self.assertEqual(mon.game_peers_between(0, 10**13), set())
+
+    def test_feed_error_does_not_break_tick(self):
+        with mock.patch.object(Database, "insert_game_flow", side_effect=RuntimeError("akış")), \
+                self.assertLogs("aion2_ag_izleyici", level="ERROR"):
+            rows = self.tick()
+        self.assertTrue(rows)
+        self.assertEqual(len(self.db.series_since(0)), len(rows))
+        self.assertTrue(self.alerts("router"))             # öbür beslemeler sürer
+        self.assertTrue(self.tick())
+
+    def test_alert_feed_error_does_not_break_tick(self):
+        with mock.patch.object(self.mon.alerts, "observe", side_effect=RuntimeError("uyarı")), \
+                self.assertLogs("aion2_ag_izleyici", level="ERROR"):
+            rows = self.tick()
+        self.assertTrue(rows)
+        self.assertTrue(self.flow())
+
+    def test_feed_skipped_while_stopping(self):
+        sampler = FakeHostSampler()
+        self.mon = self.make_monitor(sampler)
+        with mock.patch.object(Monitor, "_events_blocked", return_value=True):
+            rows = self.tick()
+        self.assertTrue(rows)                              # ölçüm satırları yine yazılır
+        self.assertEqual(self.flow(), [])
+        self.assertEqual(self.alerts(), [])
+        self.assertEqual(sampler.pids_seen, [])
+
+    def test_stop_closes_open_alerts(self):
+        self.ss_text = _flow_line("193.202.112.94", 13328, 1000, 100, lastrcv=3500)
+        self.tick()
+        self.assertIsNone(self.alerts("main", "silence_ms")[0]["end_ms"])
+        tick_ms = int(self.now * 1000)
+        self.advance(5)
+        self.mon.stop()
+        self.assertEqual([a["end_ms"] for a in self.alerts("main", "silence_ms")], [tick_ms])
+        self.assertEqual([a for a in self.alerts() if a["end_ms"] is None], [])
+
+    def test_shutdown_closes_open_alerts(self):
+        self.tick()
+        self.assertTrue([a for a in self.alerts() if a["end_ms"] is None])
+        self.mon.shutdown()
+        self.assertEqual([a for a in self.alerts() if a["end_ms"] is None], [])
+
+    def test_dangling_alerts_closed_on_init(self):
+        alert_id = self.db.open_alert("main", "silence_ms", "ana", "red", 1000, 4000.0, 3000.0)
+        self.make_monitor()
+        [row] = [a for a in self.alerts() if a["id"] == alert_id]
+        self.assertIsNotNone(row["end_ms"])
+
+    def test_flow_rates_do_not_span_a_stop_start_pause(self):
+        self.ss_text = _flow_line("193.202.112.94", 13328, 1000, 100)
+        self.tick()
+        self.mon.stop()
+        self.ss_text = _flow_line("193.202.112.94", 13328, 9000, 900)
+        self.tick(120.0)
+        rows = [r for r in self.flow() if r[1] == self.tid("193.202.112.94")]
+        self.assertEqual([r[4] for r in rows], [None, None])
+
+
+class MonitorFaz1EventsUnchangedTest(MonitorFaz2TestBase):
+    def run_scenario(self, db, faz2):
+        db.faz2_enabled = faz2
+        now = [1_000_000.0]
+        mono = [50_000.0]
+        state = {"rtt": 10.0}
+        readers = self._readers()
+        readers.tcp = lambda ip, port: ProbeResult(True, state["rtt"], None)
+        mon = Monitor(db, readers, clock=lambda: now[0], mono=lambda: mono[0],
+                      host_sampler=FakeHostSampler() if faz2 else None)
+        mon.ensure_default_targets()
+        script = [(10.0, FIXTURE), (10.0, FIXTURE), (600.0, TLS_ACTIVE), (600.0, TLS_ACTIVE),
+                  (10.0, FIXTURE), (10.0, FIXTURE), (10.0, _without_peer(FIXTURE, MAIN_IP)),
+                  (10.0, FIXTURE)]
+        for step, (rtt, text) in enumerate(script):
+            state["rtt"] = 400.0 if step in (2, 3) else rtt
+            readers.ss = lambda text=text: text
+            now[0] += 2
+            mono[0] += 2
+            mon.tick()
+        mon.stop()
+        return db.events_between(0, 10**13), db.series_since(0)
+
+    def test_faz1_events_unchanged(self):
+        with tempfile.TemporaryDirectory() as other:
+            plain_db = Database(Path(other) / "izleyici.db")
+            self.addCleanup(plain_db.close)
+            plain = self.run_scenario(plain_db, faz2=False)
+            extended = self.run_scenario(self.db, faz2=True)
+        self.assertTrue(plain[0])                          # senaryo gerçekten olay üretiyor
+        self.assertEqual(extended, plain)
 
 
 if __name__ == "__main__":
