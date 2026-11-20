@@ -626,6 +626,16 @@ class Database:
                 f"INSERT INTO host_samples ({', '.join(_HOST_SAMPLE_FIELDS)}) "
                 f"VALUES ({', '.join('?' * len(_HOST_SAMPLE_FIELDS))})", values)
 
+    def host_samples_between(self, from_ms: int, to_ms: int) -> list[dict]:
+        """[from_ms, to_ms] içindeki bilgisayar örnekleri, eskiden yeniye (sütun adlarıyla)."""
+        if not self.faz2_enabled:
+            return []
+        with self._lock:
+            cur = self.conn.execute(
+                f"SELECT {', '.join(_HOST_SAMPLE_FIELDS)} FROM host_samples "
+                "WHERE ts_ms BETWEEN ? AND ? ORDER BY ts_ms, id", (from_ms, to_ms))
+            return _dicts(cur)
+
     # uyarılar
 
     def open_alert(self, layer: str, metric: str, key: str, level: str, start_ms: int,

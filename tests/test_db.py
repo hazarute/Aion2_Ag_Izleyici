@@ -856,6 +856,19 @@ class Faz2ApiTest(unittest.TestCase):
         self.assertEqual(row, (1000, "enp5s0", 1.5, 0.0, 0.2, 1e6, 2e5, 1, 2, 3, 4, 55.0, "R",
                                70.0, 61.0, 1800.0))
 
+    def test_host_samples_between_oldest_first_and_bounded(self):
+        from types import SimpleNamespace
+        for ts in (3000, 1000, 2000, 9000):
+            self.db.insert_host_sample(SimpleNamespace(
+                ts_ms=ts, iface="enp5s0", cpu_psi=ts / 1000, mem_psi=0.0, io_psi=0.0, rx_bps=1.0,
+                tx_bps=2.0, rx_err=0, rx_drop=0, tx_err=0, tx_drop=0, game_cpu_pct=None,
+                game_state=None, gpu_util_pct=None, gpu_temp_c=None, gpu_clock_mhz=None))
+        rows = self.db.host_samples_between(1000, 3000)
+        self.assertEqual([r["ts_ms"] for r in rows], [1000, 2000, 3000])
+        self.assertEqual(rows[0]["cpu_psi"], 1.0)
+        self.assertIsNone(rows[0]["game_state"])
+        self.assertEqual(self.db.host_samples_between(4000, 5000), [])
+
     def test_alert_open_update_close_and_dangling(self):
         tid = self.db.upsert_target("tcp", "1.2.3.4", 443, "A", "manual")
         a = self.db.open_alert("main", "rtt_ms", "oyun", "yellow", 1000, 120.0, 100.0,

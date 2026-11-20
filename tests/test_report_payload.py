@@ -1,0 +1,399 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+from aion2_ag_izleyici import report_payload as rp
+from aion2_ag_izleyici.db import Database, MeasurementRow
+from aion2_ag_izleyici.report_payload import (
+    IPV4_RE, IPV6_RE, Masker, build_payload, estimate_tokens, fit_payload, is_quiet)
+
+HOUR = 497_222 * 3_600_000          # tam saat başı (epoch)
+END = HOUR + 3_600_000
+MAIN_IP = "193.202.112.94"
+SIDE_IP = "45.10.20.30"
+GATEWAY_IP = "192.168.1.1"
+DISCORD_HOST = "gateway.discord.gg"
+
+
+def _all_strings(obj):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            yield from _all_strings(k)
+            yield from _all_strings(v)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            yield from _all_strings(v)
+    elif isinstance(obj, str):
+        yield obj
+
+
+def _host_sample(ts, **kw):
+    base = dict(ts_ms=ts, iface="enp5s0", cpu_psi=1.0, mem_psi=0.0, io_psi=0.0, rx_bps=1.0,
+                tx_bps=1.0, rx_err=0, rx_drop=0, tx_err=0, tx_drop=0, game_cpu_pct=10.0,
+                game_state="S", gpu_util_pct=10.0, gpu_temp_c=60.0, gpu_clock_mhz=1000.0)
+    base.update(kw)
+    return NS(**base)
+
+
+class PayloadTestBase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.db = Database(Path(self._tmp.name) / "izleyici.db")
+        self.addCleanup(self.db.close)
+        self.main = self.db.upsert_target("game", MAIN_IP, 13328, "Oyun ana bağlantısı", "auto")
+        self.side = self.db.upsert_target("game", SIDE_IP, 7777, "Oyun bağlantısı", "auto")
+        self.router = self.db.upsert_target("icmp", GATEWAY_IP, None, "Ev router'ı", "default")
+        self.discord = self.db.upsert_target("tcp", DISCORD_HOST, 443, "Discord", "default")
+
+    def meas(self, ts, target, **kw):
+        base = dict(ts_ms=ts, target_id=target, ok=True, rtt_ms=10.0, jitter_ms=1.0,
+                    loss_pct=0.0, warp="disconnected", tier="ok")
+        base.update(kw)
+        return MeasurementRow(**base)
+
+
+class PayloadStatsTest(PayloadTestBase):
+    def test_payload_shape_and_stats(self):
+        # ana bağlantı: 1..100 ms, saniyede bir; sarı (>=80) 21 örnek, kırmızı (>=150) yok
+        self.db.insert_measurements(
+            [self.meas(HOUR + 10_000 + i * 1000, self.main, rtt_ms=float(i + 1))
+             for i in range(100)])
+        self.db.insert_host_sample(_host_sample(HOUR + 20_000, cpu_psi=25.0))
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual(set(payload), {
+            "saat", "oyun_acik_dk", "warp", "ozet", "anlar", "tek_satir_anlar", "toplam_an",
+            "son_24_saat", "sinirlar", "paket_kaydi"})
+        latency = payload["ozet"]["main"]["latency_ms"]
+        self.assertEqual(latency, {"ortanca": 50.5, "p95": 95.0, "en_kotu": 100.0,
+                                   "sari_yuzde": 21.0, "kirmizi_yuzde": 0.0, "ornek": 100})
+        self.assertEqual(payload["ozet"]["host"]["cpu_psi"]["sari_yuzde"], 100.0)
+        self.assertEqual(payload["sinirlar"]["main"]["latency_ms"], [80, 150])
+        self.assertEqual(payload["sinirlar"]["paket"]["sessizlik_ms"], [1500, 3000])
+        self.assertTrue(payload["saat"].startswith("20"))
+
+    def test_samples_outside_hour_are_not_counted_in_summary(self):
+        self.db.insert_measurements([
+            self.meas(HOUR - 30_000, self.main, rtt_ms=500.0),
+            self.meas(HOUR + 5000, self.main, rtt_ms=20.0),
+            self.meas(END + 30_000, self.main, rtt_ms=500.0)])
+        latency = build_payload(self.db, HOUR, END)["ozet"]["main"]["latency_ms"]
+        self.assertEqual((latency["ornek"], latency["en_kotu"]), (1, 20.0))
+
+    def test_idle_main_samples_skip_quality_but_keep_silence(self):
+        self.db.insert_measurements([
+            self.meas(HOUR + 1000, self.main, rtt_ms=900.0, idle=True, lastrcv_ms=4000),
+            self.meas(HOUR + 2000, self.main, rtt_ms=20.0, lastrcv_ms=100)])
+        ozet = build_payload(self.db, HOUR, END)["ozet"]["main"]
+        self.assertEqual(ozet["latency_ms"]["ornek"], 1)
+        self.assertEqual((ozet["silence_ms"]["ornek"], ozet["silence_ms"]["kirmizi_yuzde"]),
+                         (2, 50.0))
+
+    def test_warp_changes_and_game_minutes(self):
+        self.db.insert_measurements([
+            self.meas(HOUR + 60_000, self.main, warp="disconnected"),
+            self.meas(HOUR + 120_000, self.main, warp="connected"),
+            self.meas(HOUR + 125_000, self.main, warp="connected"),
+            self.meas(HOUR + 120_500, self.router, warp="connected")])
+        self.db.insert_host_sample(_host_sample(HOUR + 300_000, game_state="S"))
+        self.db.insert_host_sample(_host_sample(HOUR + 310_000, game_state=None))
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual(payload["warp"]["baslangic"], "disconnected")
+        self.assertEqual(payload["warp"]["durum"], "connected")
+        self.assertEqual(len(payload["warp"]["degisimler"]), 1)
+        self.assertEqual(payload["warp"]["degisimler"][0]["durum"], "connected")
+        self.assertEqual(payload["oyun_acik_dk"], 3)        # dakika 1, 2 ve 5
+
+    def test_nic_errors_per_minute_use_sample_spacing(self):
+        self.db.insert_host_sample(_host_sample(HOUR + 10_000))
+        self.db.insert_host_sample(_host_sample(HOUR + 20_000, rx_err=2, tx_drop=1))
+        nic = build_payload(self.db, HOUR, END)["ozet"]["nic"]["errors_per_min"]
+        self.assertEqual((nic["en_kotu"], nic["ornek"]), (18.0, 2))   # 3 hata / 10 sn
+
+
+class MomentsTest(PayloadTestBase):
+    def _alert(self, layer, level, start_s, dur_s, metric="latency_ms", key="ana", worst=100.0):
+        alert = self.db.open_alert(layer, metric, key, level, HOUR + start_s * 1000, worst, 80.0)
+        self.db.close_alert(alert, HOUR + (start_s + dur_s) * 1000)
+        return alert
+
+    def test_moments_ordering_and_top5_windows(self):
+        self._alert("main", "yellow", 100, 500)            # en uzun ama sarı
+        self._alert("main", "red", 700, 10, metric="loss_pct", worst=20.0)
+        self._alert("main", "red", 800, 100, metric="silence_ms", worst=4000.0)
+        for i in range(5):
+            self._alert("host", "yellow", 1000 + i * 100, 20 + i, metric="cpu_psi",
+                        key="bilgisayar")
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual(payload["toplam_an"], 8)
+        ids = [m["an_id"] for m in payload["anlar"]]
+        self.assertEqual(ids, ["a1", "a2", "a3", "a4", "a5"])
+        first, second, third = payload["anlar"][:3]
+        self.assertEqual((first["metrik"], first["seviye"], first["sure_sn"]),
+                         ("silence_ms", "kirmizi", 100))
+        self.assertEqual((second["metrik"], second["sure_sn"]), ("loss_pct", 10))
+        self.assertEqual((third["metrik"], third["seviye"], third["sure_sn"]),
+                         ("latency_ms", "sari", 500))
+        for moment in payload["anlar"]:
+            self.assertEqual(len(moment["pencere"]), 12)
+            self.assertEqual(moment["paket"], "yok")
+            self.assertIn("yol_takibi", moment)
+            self.assertEqual(moment["kaynak"], "uyari")
+        self.assertEqual(len(payload["tek_satir_anlar"]), 3)
+        self.assertTrue(payload["tek_satir_anlar"][0].startswith("a6 uyari host"))
+        self.assertFalse(is_quiet(payload))
+
+    def test_events_and_diagnostics_are_moments(self):
+        ev = self.db.open_event(self.router, "latency_ms", "red", HOUR + 5000, 40.0, 20.0, "yavaş")
+        self.db.close_event(ev, HOUR + 15_000)
+        diag = self.db.open_diagnostic("lan_down", HOUR + 60_000, "connected", "Ev ağı kesildi",
+                                       {"router_rtt_ms": None}, None)
+        self.db.close_diagnostic(diag, HOUR + 90_000)
+        payload = build_payload(self.db, HOUR, END)
+        by_source = {m["kaynak"]: m for m in payload["anlar"]}
+        self.assertEqual(by_source["olay"]["katman"], "router")
+        self.assertEqual(by_source["olay"]["hedef"], "router")
+        self.assertEqual(by_source["olay"]["en_kotu"], 40.0)
+        self.assertEqual(by_source["tani"]["metrik"], "lan_down")
+        self.assertEqual(by_source["tani"]["kanit"], {"router_rtt_ms": None})
+
+    def test_open_alert_duration_runs_to_hour_end(self):
+        self.db.open_alert("main", "latency_ms", "ana", "red", END - 120_000, 200.0, 150.0)
+        [moment] = build_payload(self.db, HOUR, END)["anlar"]
+        self.assertEqual(moment["sure_sn"], 120)
+
+    def test_window_buckets_10s(self):
+        start = HOUR + 600_000
+        self.db.open_alert("main", "latency_ms", "ana", "red", start, 200.0, 150.0)
+        rows = []
+        for offset in range(-60, 60):
+            rtt = 100.0 + offset if offset < 0 else 300.0 + offset
+            rows.append(self.meas(start + offset * 1000, self.main, rtt_ms=rtt))
+        self.db.insert_measurements(rows)
+        [moment] = build_payload(self.db, HOUR, END)["anlar"]
+        window = moment["pencere"]
+        self.assertEqual([s["t"] for s in window], list(range(-60, 60, 10)))
+        # -60..-51 sn: değerler 40..49 -> ortanca 44.5; +0..+9 sn: 300..309 -> 304.5
+        self.assertEqual(window[0]["main"]["latency_ms"], 44.5)
+        self.assertEqual(window[6]["main"]["latency_ms"], 304.5)
+        self.assertEqual(window[11]["main"]["latency_ms"], 354.5)
+
+    def test_route_trace_and_packet_summary_attach_to_nearest_moment(self):
+        start = HOUR + 600_000
+        self.db.open_alert("main", "latency_ms", "ana", "red", start, 200.0, 150.0)
+        hops = [NS(hop=1, addr=GATEWAY_IP, rtt_ms=1.0, loss_pct=0.0),
+                NS(hop=2, addr="100.64.3.1", rtt_ms=2.0, loss_pct=0.0),
+                NS(hop=3, addr="203.0.113.9", rtt_ms=30.0, loss_pct=50.0),
+                NS(hop=4, addr="203.0.113.10", rtt_ms=40.0, loss_pct=50.0)]
+        self.db.insert_route_trace(start + 30_000, "frankfurt", "198.51.100.7", "connected",
+                                   "alert", True, hops)
+        self.db.insert_route_trace(start + 3_000_000, "turkiye", "198.51.100.8", "connected",
+                                   "periodic", True, hops[:1])
+        self.db.insert_pcap_snapshot(None, start - 30_000, start + 30_000, "x.pcap", "partial",
+                                     {"paket": 120, "yeniden_gonderim": 3})
+        payload = build_payload(self.db, HOUR, END)
+        [moment] = payload["anlar"]
+        trace = moment["yol_takibi"]
+        self.assertEqual((trace["hedef"], trace["tetik"], trace["ilk_kotu_durak"]),
+                         ("frankfurt", "alert", 3))
+        self.assertEqual([h["n"] for h in trace["kotu_duraklar"]], [3, 4])
+        self.assertEqual(moment["paket"], {"durum": "kismi",
+                                           "istatistik": {"paket": 120, "yeniden_gonderim": 3}})
+        self.assertEqual(payload["paket_kaydi"], "kurulu")
+
+    def test_missing_pcap_says_yok(self):
+        self.db.open_alert("main", "latency_ms", "ana", "red", HOUR + 1000, 200.0, 150.0)
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual(payload["anlar"][0]["paket"], "yok")
+        self.assertEqual(payload["paket_kaydi"], "yok")
+        self.assertEqual(build_payload(self.db, HOUR, END, pcap_installed=True)["paket_kaydi"],
+                         "kurulu")
+        # kayıt satırı var ama boş (none): an için yine "yok"
+        self.db.insert_pcap_snapshot(None, HOUR, HOUR + 5000, "", "none", {})
+        self.assertEqual(build_payload(self.db, HOUR, END)["anlar"][0]["paket"], "yok")
+
+    def test_previous_reports_summaries_capped_at_six(self):
+        for i in range(8):
+            start = HOUR - (i + 1) * 3_600_000
+            rid = self.db.create_report(start, "pending", {"x": 1})
+            self.db.complete_report(rid, "groq", "m", {"genel_durum": "iyi", "ozet": f"özet {i}"},
+                                    "iyi", f"özet {i}")
+        failed = self.db.create_report(HOUR - 3_600_000 * 20, "pending", None)
+        self.db.fail_report(failed, "x")
+        previous = build_payload(self.db, HOUR, END)["son_24_saat"]["onceki_raporlar"]
+        self.assertEqual(len(previous), 6)
+        self.assertEqual(previous[-1]["ozet"], "özet 0")     # en yeni sonda
+        self.assertEqual(previous[-1]["genel_durum"], "iyi")
+
+
+class NoLeakTest(PayloadTestBase):
+    def test_payload_contains_no_ip_addresses(self):
+        start = HOUR + 600_000
+        ipv6 = "2001:db8:85a3::8a2e:370:7334"
+        custom_host = "oyun.ornek.internal"          # bilinen bir alan adı uzantısı değil
+        self.db.upsert_target("tcp", custom_host, 443, "Özel", "manual")
+        self.db.open_alert("main", "latency_ms", "ana", "red", start, 200.0, 150.0,
+                           target_id=self.main, detail=f"{MAIN_IP}:13328 yavaş")
+        ev = self.db.open_event(self.main, "connection", "info", start + 1000, None, None,
+                                f"Oyun ana bağlantısı kapandı: {MAIN_IP}:13328 ve {ipv6} "
+                                f"({DISCORD_HOST}, {custom_host}) /home/hazars/.local/share/x.db")
+        self.db.close_event(ev, start + 5000)
+        diag = self.db.open_diagnostic(
+            "main_reconnect", start + 2000, "connected",
+            f"Ana bağlantı değişti ({MAIN_IP}:13328 → {SIDE_IP}:7777); ilk 30 sn değerlendirilmedi.",
+            {"onceki": f"{MAIN_IP}:13328", "yeni": f"{SIDE_IP}:7777",
+             "hedefler": [{"ad": DISCORD_HOST, "cozulen_adres": "203.0.113.77"}], "v6": ipv6},
+            12.0)
+        self.db.close_diagnostic(diag, start + 9000)
+        hops = [NS(hop=1, addr="10.0.0.1", rtt_ms=1.0, loss_pct=60.0),
+                NS(hop=2, addr="100.64.3.1", rtt_ms=2.0, loss_pct=60.0),
+                NS(hop=3, addr="198.51.100.20", rtt_ms=60.0, loss_pct=60.0),
+                NS(hop=4, addr="2001:db8::5", rtt_ms=61.0, loss_pct=60.0)]
+        self.db.insert_route_trace(start, "frankfurt", "198.51.100.7", "connected", "alert",
+                                   True, hops)
+        self.db.insert_pcap_snapshot(None, start - 1000, start + 1000, "/home/hazars/x.pcap",
+                                     "full", {"karsi": f"{SIDE_IP}:7777", "yol": "/home/hazars/x"})
+        self.db.insert_measurements([self.meas(start, self.main), self.meas(start, self.discord)])
+        rid = self.db.create_report(HOUR - 3_600_000, "pending", None)
+        self.db.complete_report(rid, "groq", "m",
+                                {"genel_durum": "iyi", "ozet": f"{MAIN_IP} sorunluydu"}, "iyi", "x")
+
+        payload = build_payload(self.db, HOUR, END, pcap_installed=True)
+        text = json.dumps(payload, ensure_ascii=False)
+        self.assertIn("main_reconnect", text)
+        self.assertEqual(IPV4_RE.findall(text), [])
+        self.assertEqual(IPV6_RE.findall(text), [])
+        for target in self.db.list_targets(include_disabled=True):
+            self.assertNotIn(target["host"], text)
+        for needle in (DISCORD_HOST, "/home/", "hazars", "203.0.113.77", "198.51.100"):
+            self.assertNotIn(needle, text)
+        self.assertIn("ana_sunucu_A", text)
+        self.assertIn("durak_1_ev", text)
+        self.assertIn("durak_2_saglayici", text)
+        fitted = json.dumps(fit_payload(payload, limit=400), ensure_ascii=False)
+        self.assertEqual(IPV4_RE.findall(fitted) + IPV6_RE.findall(fitted), [])
+
+
+class MaskerTest(unittest.TestCase):
+    def test_masker_consistent_labels(self):
+        masker = Masker()
+        a = masker.label("193.202.112.94", "ana_sunucu")
+        self.assertEqual(a, "ana_sunucu_A")
+        self.assertEqual(masker.label("193.202.112.94", "yan_sunucu"), a)    # aynı ip, aynı etiket
+        self.assertEqual(masker.label("45.10.20.30", "ana_sunucu"), "ana_sunucu_B")
+        self.assertEqual(masker.label("192.168.1.1", "durak"), "durak_1_ev")
+        self.assertEqual(masker.label("100.64.9.9", "durak"), "durak_2_saglayici")
+        self.assertEqual(masker.label("8.8.4.4", "durak"), "durak_3")
+        self.assertEqual(masker.label("8.8.4.4", "durak"), "durak_3")
+        self.assertEqual(masker.label("not-an-ip", "durak"), "[adres]")
+
+    def test_scrub_replaces_known_and_unknown_addresses(self):
+        masker = Masker(hostnames=["gateway.discord.gg", "tr.example.test"])
+        known = masker.label("193.202.112.94", "ana_sunucu")
+        text = ("193.202.112.94:13328 → 10.1.2.3:99; v6 fe80::1%eth0 ve [2001:db8::1]:443; "
+                "saat 14:00:00; GATEWAY.discord.gg:443 /home/hazars/a b ~/x/y root tr.example.test")
+        out = masker.scrub(text)
+        self.assertIn(f"{known} → [adres]; v6 [adres] ve [[adres]]:443", out)
+        self.assertIn("saat 14:00:00", out)
+        self.assertIn("[ad]:443 [yol] b [yol]", out)
+        self.assertNotIn("discord", out.lower())
+        self.assertEqual(IPV4_RE.findall(out) + IPV6_RE.findall(out), [])
+
+    def test_scrub_obj_walks_nested_structures_and_keys(self):
+        masker = Masker()
+        out = masker.scrub_obj({"1.2.3.4": ["a 5.6.7.8", {"k": "/home/x/y"}, 3, None]})
+        self.assertEqual(out, {"[adres]": ["a [adres]", {"k": "[yol]"}, 3, None]})
+
+    def test_time_and_mac_strings_are_not_ipv6(self):
+        for text in ("2026-11-20T14:00:00+03:00", "aa:bb:cc:dd:ee:ff", "12:30"):
+            self.assertEqual(IPV6_RE.findall(text), [], text)
+        for text in ("2001:db8::1", "::1", "fe80::1%eth0", "1:2:3:4:5:6:7:8", "2001:db8:85a3::8a2e"):
+            self.assertEqual(len(IPV6_RE.findall(text)), 1, text)
+
+
+class FitPayloadTest(PayloadTestBase):
+    def _busy_payload(self):
+        for i in range(25):
+            alert = self.db.open_alert("host", "cpu_psi", "bilgisayar", "red",
+                                       HOUR + 60_000 + i * 60_000, 60.0, 50.0,
+                                       detail="x" * 150)
+            self.db.close_alert(alert, HOUR + 90_000 + i * 60_000)
+        rows = []
+        for i in range(3500):
+            rows.append(self.meas(HOUR + i * 1000, self.main, rtt_ms=float(20 + i % 40)))
+            rows.append(self.meas(HOUR + i * 1000, self.router, rtt_ms=float(2 + i % 9)))
+        self.db.insert_measurements(rows)
+        for i in range(0, 3500, 10):
+            self.db.insert_host_sample(_host_sample(HOUR + i * 1000, cpu_psi=float(i % 70)))
+        return build_payload(self.db, HOUR, END)
+
+    def test_fit_payload_under_limit(self):
+        payload = self._busy_payload()
+        original = json.dumps(payload, sort_keys=True)
+        self.assertGreater(estimate_tokens(payload), 6000)
+        fitted = fit_payload(payload)
+        self.assertLessEqual(estimate_tokens(fitted), 6000)
+        self.assertEqual(json.dumps(payload, sort_keys=True), original)    # girdi değişmez
+        self.assertEqual(fitted["saat"], payload["saat"])
+        self.assertIn("ozet", fitted)
+        self.assertTrue(fitted["tek_satir_anlar"])
+        for limit in (3000, 1500, 600):
+            small = fit_payload(payload, limit=limit)
+            self.assertLessEqual(estimate_tokens(small), limit)
+
+    def test_fit_payload_returns_unchanged_copy_when_small(self):
+        self.db.open_alert("main", "latency_ms", "ana", "red", HOUR + 1000, 200.0, 150.0)
+        payload = build_payload(self.db, HOUR, END)
+        fitted = fit_payload(payload)
+        self.assertEqual(fitted, payload)
+        self.assertIsNot(fitted, payload)
+
+    def test_fit_order_demotes_windows_then_trims_then_summarises(self):
+        payload = self._busy_payload()
+        windowed = lambda p: len(p["anlar"])
+        # 1) pencereli an sayısı 5'ten aşağı iner; fazlası tek satıra gider
+        step1 = fit_payload(payload, limit=estimate_tokens(payload) - 1)
+        self.assertLess(windowed(step1), windowed(payload))
+        self.assertEqual(windowed(step1) + len(step1["tek_satir_anlar"]), payload["toplam_an"])
+        self.assertEqual(len(step1["anlar"][0]["pencere"]), 12)
+        # 2) tek pencereli ana inildiğinde pencere ±30 sn'ye iner
+        one_window = dict(payload, anlar=payload["anlar"][:1],
+                          tek_satir_anlar=[rp._line(m) for m in payload["anlar"][1:]]
+                          + payload["tek_satir_anlar"])
+        limit = estimate_tokens(one_window) - 1
+        step2 = fit_payload(payload, limit=limit)
+        self.assertEqual(len(step2["anlar"]), 1)
+        self.assertEqual([s["t"] for s in step2["anlar"][0]["pencere"]],
+                         [-30, -20, -10, 0, 10, 20])
+        # 3) yalnız özet + tek satırlar
+        tiny = fit_payload(payload, limit=700)
+        self.assertTrue(tiny["kisaltildi"])
+        self.assertEqual(set(tiny), {"saat", "oyun_acik_dk", "kisaltildi", "ozet",
+                                     "tek_satir_anlar"})
+
+
+class QuietTest(PayloadTestBase):
+    def test_quiet_hour(self):
+        self.db.insert_measurements([self.meas(HOUR + 5000, self.router),
+                                     self.meas(HOUR + 5000, self.discord)])
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual(payload["oyun_acik_dk"], 0)
+        self.assertEqual((payload["anlar"], payload["tek_satir_anlar"]), ([], []))
+        self.assertTrue(is_quiet(payload))
+
+    def test_game_open_or_any_moment_is_not_quiet(self):
+        self.db.insert_measurements([self.meas(HOUR + 5000, self.main)])
+        self.assertFalse(is_quiet(build_payload(self.db, HOUR, END)))
+
+    def test_alert_without_game_is_not_quiet(self):
+        self.db.open_alert("router", "latency_ms", "Ev router'ı", "red", HOUR + 1000, 50.0, 20.0)
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual(payload["oyun_acik_dk"], 0)
+        self.assertFalse(is_quiet(payload))
+        self.assertEqual(payload["anlar"][0]["hedef"], "router")
+
+
+if __name__ == "__main__":
+    unittest.main()
