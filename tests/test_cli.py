@@ -323,8 +323,9 @@ class _FakeTracer:
     def request_extra(self, alert_id, ts_ms, layer):
         pass
 
-    def step(self, mono_s):
+    def step(self, mono_s, should_continue=None):
         self.steps += 1
+        self.should_continue = should_continue
         self.stepped.set()
 
 
@@ -465,6 +466,7 @@ class BackgroundThreadsTest(CliTestBase):
         self.assertEqual(tracer.steps, 0)
         monitor.is_running.return_value = True
         self.assertTrue(tracer.stepped.wait(5))
+        self.assertEqual(tracer.should_continue, monitor.is_running)   # iz sürerken duraklatma izlenir
         stop.set()
         thread.join(5)
         self.assertFalse(thread.is_alive())

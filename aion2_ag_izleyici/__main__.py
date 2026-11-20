@@ -89,7 +89,7 @@ def _run_route_tracer(tracer: RouteTracer, monitor: Monitor, stop_event: threadi
     while not stop_event.is_set():
         if monitor.is_running():
             try:
-                tracer.step(time.monotonic())
+                tracer.step(time.monotonic(), should_continue=monitor.is_running)
             except Exception:
                 log.warning("Yol takibi turu başarısız oldu", exc_info=True)
         stop_event.wait(tracer.POLL_S)

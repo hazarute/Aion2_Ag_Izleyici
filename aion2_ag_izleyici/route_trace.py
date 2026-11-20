@@ -141,8 +141,12 @@ def _probe_once(sock, dest_ip: str, seq: int, timeout_s: float,
 
 def trace(dest_ip: str, max_hops: int = MAX_HOPS, probes: int = PROBES_PER_HOP,
           timeout_s: float = PROBE_TIMEOUT_S, sock_factory=_icmp_socket,
-          clock=time.monotonic) -> tuple[list[RouteHop], bool]:
+          clock=time.monotonic,
+          should_continue: Callable[[], bool] | None = None) -> tuple[list[RouteHop], bool]:
     """`dest_ip`'ye durak durak takip yapar; (duraklar, hedefe ulaşıldı mı) döner.
+
+    `should_continue` her durağın başında sorulur; False dönerse takip orada biter ve o ana
+    kadar toplananlar döner (ölçüm duraklatılınca aktif paket gitmesin diye).
 
     Yetkisiz ICMP soketi açılamazsa (`OSError`) istisna fırlatır; çağıran yakalar.
     """
@@ -152,6 +156,8 @@ def trace(dest_ip: str, max_hops: int = MAX_HOPS, probes: int = PROBES_PER_HOP,
     seq = random.randrange(1, 0x8000)
     try:
         for ttl in range(1, max_hops + 1):
+            if should_continue is not None and not should_continue():
+                break
             sock.setsockopt(socket.SOL_IP, socket.IP_TTL, ttl)
             addrs: list[str] = []
             rtts: list[float] = []
@@ -279,7 +285,10 @@ class RouteTracer:
                 log.warning("Yol takibi turu başarısız oldu", exc_info=True)
             stop_event.wait(self.POLL_S)
 
-    def step(self, mono_s: float) -> None:
+    def step(self, mono_s: float,
+             should_continue: Callable[[], bool] = lambda: True) -> None:
+        """Vakti gelmişse hedefleri izler. `should_continue` False olursa sürmekte olan takip
+        yarıda kalır; yarım takip için satır yazılmaz, uyarılara dokunulmaz."""
         trigger = None
         with self._lock:
             if (self._last_periodic_s is None
@@ -297,8 +306,10 @@ class RouteTracer:
         if trigger is None:
             return
         for label, host in ROUTE_TARGETS:
+            if not should_continue():
+                return
             try:
-                self._trace_target(label, host, trigger)
+                self._trace_target(label, host, trigger, should_continue)
             except Exception:
                 log.warning("Yol takibi başarısız oldu (%s)", label, exc_info=True)
                 try:
@@ -318,14 +329,17 @@ class RouteTracer:
                     samples.setdefault(hop["hop"], []).append(hop["rtt_ms"])
         return {hop: statistics.median(values) for hop, values in samples.items()}, reached
 
-    def _trace_target(self, label: str, host: str, trigger: str) -> None:
+    def _trace_target(self, label: str, host: str, trigger: str,
+                      should_continue: Callable[[], bool] = lambda: True) -> None:
         ts_ms = int(self._clock() * 1000)
         ip = self._resolver.resolve(host)
         if ip is None or ip in self._game_ips():
             self._alerts.close_key(ts_ms, "route", None, label)
             return
         baseline, baseline_reached = self._baseline(label, ts_ms)
-        hops, reached = self._tracer(ip)
+        hops, reached = self._tracer(ip, should_continue=should_continue)
+        if not should_continue():
+            return
         self._db.insert_route_trace(ts_ms, label, ip, self._warp(), trigger, reached, hops)
         result = analyze_trace(hops, baseline, reached, baseline_reached)
         detail = ("" if result["first_bad_hop"] is None

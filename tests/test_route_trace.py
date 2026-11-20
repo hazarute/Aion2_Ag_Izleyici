@@ -5,6 +5,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from aion2_ag_izleyici import route_trace
 from aion2_ag_izleyici.db import Database
@@ -146,6 +147,22 @@ class TraceTest(unittest.TestCase):
             self.assertIsNone(hop.addr)
             self.assertIsNone(hop.rtt_ms)
             self.assertEqual(hop.loss_pct, 100.0)
+
+    def test_trace_stops_before_next_hop_when_should_continue_turns_false(self):
+        script = {1: [("exceeded", "192.168.1.1", 1.0)] * 3,
+                  2: [("exceeded", "10.0.0.1", 5.0)] * 3,
+                  3: [("reply", 20.0)] * 3}
+        checks = []
+
+        def should_continue():
+            checks.append(1)
+            return len(checks) <= 2             # 3. durak başlamadan önce durdur
+        (hops, reached), sock = run_trace(script, max_hops=10, should_continue=should_continue)
+        self.assertFalse(reached)
+        self.assertEqual([h.hop for h in hops], [1, 2])
+        self.assertEqual({ttl for ttl, _ in sock.sent}, {1, 2})
+        self.assertEqual(len(checks), 3)
+        self.assertTrue(sock.closed)
 
     def test_trace_loss_and_rtt_per_hop(self):
         script = {
@@ -465,6 +482,41 @@ class TracerTest(unittest.TestCase):
         self.make(tracer=truncated).step(0.0)
         self.assertEqual([a for a in self.db.alerts_between(0, 2 ** 62)
                           if a["layer"] == "route"], [])
+
+    def test_tracer_receives_should_continue_and_runs_normally_when_true(self):
+        received = []
+
+        def tracer_fn(dest_ip, **kwargs):
+            received.append(kwargs.get("should_continue"))
+            return list(self.hops), True
+
+        self.make(tracer=tracer_fn).step(0.0, should_continue=lambda: True)
+        self.assertEqual(len(received), 2)
+        self.assertTrue(all(callable(r) and r() for r in received))
+        self.assertEqual(len(self.stored()), 2)
+
+    def test_paused_during_trace_writes_no_row_and_touches_no_alerts(self):
+        paused = {"value": False}
+
+        def pausing(dest_ip, **_kw):
+            paused["value"] = True              # iz sürerken ölçüm duraklatıldı
+            return [RouteHop(1, "192.168.1.1", 2.0, 0.0),
+                    RouteHop(2, "10.0.0.1", 300.0, 90.0)], False
+
+        tracer = self.make(tracer=pausing)
+        with mock.patch.object(self.alerts, "observe") as observe, \
+                mock.patch.object(self.alerts, "close_key") as close_key:
+            tracer.step(0.0, should_continue=lambda: not paused["value"])
+        self.assertEqual(self.stored(), [])
+        observe.assert_not_called()
+        close_key.assert_not_called()
+        self.assertEqual(self.db.alerts_between(0, 2 ** 62), [])
+
+    def test_paused_before_first_target_traces_nothing(self):
+        tracer = self.make()
+        tracer.step(0.0, should_continue=lambda: False)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.stored(), [])
 
     def open_loss_alert(self, label):
         self.hops = [RouteHop(1, "192.168.1.1", 2.0, 0.0), RouteHop(2, "10.0.0.1", 10.0, 50.0),
