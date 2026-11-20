@@ -16,6 +16,8 @@ UNIT_LINES = (
     "[Unit]",
     "Description=Aion 2 Ağ İzleyici paket başlığı kaydı (yalnız başlık, dönen 20x10 MB)",
     "After=network-online.target",
+    "StartLimitIntervalSec=300",   # brief'e bilinçli ek: kaybolan ring klasörü sonsuz yeniden başlatma döngüsü yapmasın
+    "StartLimitBurst=5",
     "[Service]",
     EXECSTART,
     "Restart=on-failure",
@@ -93,6 +95,24 @@ class InstallScriptTest(unittest.TestCase):
         # klasör kullanıcının kendisi tarafından açılır: üst klasörler de kullanıcının olur
         self.assertIn("runuser -u", text)
 
+    def test_root_never_follows_user_controlled_symlinks(self):
+        text = self.text
+        # izin ve sahiplik denetimi kullanıcı olarak yapılır, root olarak değil
+        self.assertIn('runuser -u "$KULLANICI" -- chmod 700 "$RING_DIR"', text)
+        self.assertNotRegex(text, r"(?m)^\s*chmod 700")
+        # yoldaki her parça için sembolik bağ denetimi; bulunursa kurulum durur
+        self.assertIn('[ -L "$CURRENT" ]', text)
+        self.assertIn("sembolik bağ", text)
+        self.assertLess(text.index('[ -L "$CURRENT" ]'), text.index("mkdir -p"))
+        # klasör açıldıktan sonra sahibi kullanıcı değilse durur
+        self.assertIn('stat -c %U -- "$RING_DIR"', text)
+        self.assertLess(text.index('stat -c %U -- "$RING_DIR"'), text.index("chmod 700"))
+
+    def test_prints_ring_path_and_sudo_e_hint(self):
+        self.assertIn('echo "Kayıt klasörü: $RING_DIR"', self.text)
+        self.assertIn("sudo -E bash scripts/paket-kaydi-kur.sh", self.text)
+        self.assertIn("XDG_STATE_HOME", self.text)
+
     def test_enables_service_and_reports_success(self):
         text = self.text
         self.assertIn("systemctl daemon-reload", text)
@@ -126,11 +146,22 @@ class UninstallScriptTest(unittest.TestCase):
         self.assertIn('rm -rf -- "$RING_DIR"', text)
         # yalnız ring klasörü silinir; saklanan anlık görüntüler korunur ve bu söylenir
         self.assertNotRegex(text, r"rm -rf[^\n]*saved")
-        self.assertNotRegex(text, r"rm -rf[^\n]*pcap\"?\s*$")
+        self.assertNotRegex(text, r"(?m)rm -rf[^\n]*pcap\"?\s*$")
         self.assertIn("saved", text)
         self.assertIn("korunur", text)
         # silinecek yol ring klasörü gibi görünmüyorsa hiçbir şey silinmez
-        self.assertIn("*/pcap/ring)", text)
+        self.assertIn("/*/aion2-ag-izleyici/pcap/ring)", text)
+
+    def test_uninstall_deletes_as_owner_and_refuses_symlinks_and_root_owned(self):
+        text = self.text
+        self.assertIn('[ -L "$RING_DIR" ]', text)
+        self.assertIn('[ -L "$CURRENT" ]', text)
+        self.assertIn('stat -c %U -- "$RING_DIR"', text)
+        self.assertIn('[ "$OWNER" = "root" ]', text)
+        self.assertIn('runuser -u "$OWNER" -- rm -rf -- "$RING_DIR"', text)
+        # root olarak doğrudan rm -rf yok
+        self.assertNotRegex(text, r"(?m)^\s*rm -rf")
+        self.assertIn("sembolik bağ", text)
 
     def test_unit_is_removed_before_daemon_reload_and_ring_last(self):
         text = self.text

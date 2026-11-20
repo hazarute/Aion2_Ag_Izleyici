@@ -35,7 +35,8 @@ def db_path() -> Path:
 
 def pcap_ring_dir() -> Path:
     """Paket kaydı servisinin dönen arabellek klasörü. Uygulama oluşturmaz: klasörü kurulum
-    betiği (root) açar; yoksa paket kaydı kurulu sayılmaz."""
+    betiği kullanıcı olarak (runuser ile, sahibi kullanıcı, izin 700) açar; yoksa paket kaydı
+    kurulu sayılmaz."""
     return state_dir() / "pcap" / "ring"
 
 

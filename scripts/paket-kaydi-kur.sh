@@ -63,15 +63,42 @@ case "$RING_DIR" in
     exit 1 ;;
 esac
 
-# Klasörü kullanıcının kendisi açar; böylece üst klasörler de ona ait olur (root'a değil).
+# Yolun üzerinde sembolik bağ (başka bir klasöre yönlendiren kısayol) varsa durulur: kullanıcının
+# kontrol ettiği bir yol, root'un başka bir klasöre dokunmasına yol açmamalı. Kontrol, kullanıcının
+# ev klasöründen aşağıya doğru her parça için yapılır (ev klasörü dışındaysa durum klasöründen).
+if [ "${RING_DIR#"$HOME_DIR"/}" != "$RING_DIR" ]; then
+  LINK_BASE="$HOME_DIR"
+else
+  LINK_BASE="$STATE_BASE"
+fi
+CURRENT="$LINK_BASE"
+IFS=/ read -r -a PARTS <<< "${RING_DIR#"$LINK_BASE"/}"
+for PART in "${PARTS[@]}"; do
+  CURRENT="$CURRENT/$PART"
+  if [ -L "$CURRENT" ]; then
+    echo "Kayıt klasörünün yolunda sembolik bağ (başka klasöre yönlendiren kısayol) var, güvenlik için kurulum yapılmıyor: $CURRENT" >&2
+    echo "Bu kısayolu kaldırıp betiği yeniden çalıştır." >&2
+    exit 1
+  fi
+done
+
+# Klasörü ve izni kullanıcının kendisi ayarlar (root değil); üst klasörler de ona ait olur.
 # tcpdump -Z ile dosyaları da bu kullanıcı olarak yazar, uygulama bunları okuyabilir.
 runuser -u "$KULLANICI" -- mkdir -p "$RING_DIR"
-chmod 700 "$RING_DIR"
+if [ "$(stat -c %U -- "$RING_DIR")" != "$KULLANICI" ]; then
+  echo "Kayıt klasörü '$KULLANICI' kullanıcısına ait değil, kurulum yapılmıyor: $RING_DIR" >&2
+  exit 1
+fi
+runuser -u "$KULLANICI" -- chmod 700 "$RING_DIR"
+echo "Kayıt klasörü: $RING_DIR"
+echo "Uygulamanın kullandığı klasör farklıysa (XDG_STATE_HOME ayarlıysa) betiği 'sudo -E bash scripts/paket-kaydi-kur.sh' ile çalıştır."
 
 cat > "$UNIT_FILE" <<UNIT
 [Unit]
 Description=Aion 2 Ağ İzleyici paket başlığı kaydı (yalnız başlık, dönen 20x10 MB)
 After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
 [Service]
 ExecStart=/usr/bin/tcpdump -i any -n -p -s 96 -U -Z ${KULLANICI} -C 10 -W 20 -w ${RING_DIR}/kayit.pcap "tcp port 13328 or (udp and not port 53 and not port 443 and not port 123 and not port 5353)"
 Restart=on-failure
