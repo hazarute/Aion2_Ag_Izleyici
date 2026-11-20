@@ -1,3 +1,4 @@
+import http.client
 import io
 import json
 import logging
@@ -120,6 +121,35 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(load_providers(self.path), [])
         self._write({"providers": []})
         self.assertEqual(load_providers(self.path), [])
+
+    def test_non_utf8_config_yields_no_providers(self):
+        self.path.write_bytes(b'{"providers": "\xff\xfe\x80"}')
+        os.chmod(self.path, 0o600)
+        with self.assertLogs("aion2_ag_izleyici", level="WARNING") as logs:
+            self.assertEqual(load_providers(self.path), [])
+        self.assertTrue(any("ai.json" in m for m in logs.output))
+
+    def test_non_https_base_url_entries_are_skipped_with_warning(self):
+        self._write(
+            {
+                "providers": [
+                    {"name": "semasiz", "base_url": "api.groq.com/openai/v1",
+                     "model": "m", "api_key": FAKE_KEY},
+                    {"name": "http", "base_url": "http://x/v1",
+                     "model": "m", "api_key": FAKE_KEY},
+                    {"name": "iyi", "base_url": "https://x/v1",
+                     "model": "m", "api_key": FAKE_KEY},
+                ]
+            }
+        )
+        with self.assertLogs("aion2_ag_izleyici", level="WARNING") as logs:
+            got = load_providers(self.path)
+        self.assertEqual([p.name for p in got], ["iyi"])
+        text = "\n".join(logs.output)
+        self.assertIn("semasiz", text)
+        self.assertIn("http", text)
+        self.assertNotIn(FAKE_KEY, text)
+        self.assertNotIn("api.groq.com", text)
 
     def test_config_order_is_chain_order_and_keyless_entries_skipped(self):
         self._write(
@@ -252,6 +282,27 @@ class CallProviderTests(unittest.TestCase):
             "network",
         )
         self.assertEqual(run(ConnectionResetError("reset")).outcome, "network")
+        self.assertEqual(run(http.client.IncompleteRead(b"ab", 10)).outcome, "network")
+        self.assertEqual(run(http.client.BadStatusLine("junk")).outcome, "network")
+
+    def test_incomplete_read_during_body_is_network(self):
+        class _Dropping(_FakeResponse):
+            def read(self):
+                raise http.client.IncompleteRead(b"par")
+
+        with self.assertLogs("aion2_ag_izleyici", level="WARNING"):
+            res = call_provider(
+                _cfg(), "s", "u", opener=lambda r, timeout=None: _Dropping({})
+            )
+        self.assertEqual(res.outcome, "network")
+
+    def test_schemeless_base_url_is_http_error_not_exception(self):
+        cfg = ProviderConfig("g", "example.invalid/v1", "m", FAKE_KEY)
+        # Gerçek urlopen ile bile ValueError dışarı sızmaz (ağ erişimi yok: istek kurulamaz).
+        with self.assertLogs("aion2_ag_izleyici", level="WARNING") as logs:
+            res = call_provider(cfg, "s", "u")
+        self.assertEqual(res.outcome, "http_error")
+        self.assertNotIn(FAKE_KEY, "\n".join(logs.output))
 
     def test_unusable_success_body_is_invalid(self):
         for body in (b"<html>", {"choices": []}, {"choices": [{"message": {}}]}, [1]):

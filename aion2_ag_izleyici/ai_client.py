@@ -4,6 +4,7 @@ API anahtarı yalnız ``ProviderConfig.api_key`` içinde yaşar; repr'e, günlü
 hata mesajına ve sonuç nesnelerine yazılmaz.
 """
 
+import http.client
 import json
 import logging
 import os
@@ -20,8 +21,9 @@ log = logging.getLogger("aion2_ag_izleyici")
 USER_AGENT = "aion2-ag-izleyici/1.0"
 
 # ai.json örneği için anahtarsız şablon (liste sırası = zincir sırası).
-# Uç noktalar ve model adları servislerin resmi belgelerinden doğrulandı
-# (README "Yapay zekâ değerlendirmesi" bölümüne bakın).
+# Uç noktalar belgelerden doğrulandı; model adlarının ücretsiz katman uygunluğu
+# ve bazı servislerde json_object desteği kısmen doğrulanamadı
+# (README "Yapay zekâ servisi ayarı (anahtar dosyası)" bölümüne bakın).
 DEFAULT_PROVIDERS = [
     {
         "name": "groq",
@@ -119,6 +121,9 @@ def load_providers(path: Path) -> list[ProviderConfig]:
     except FileNotFoundError:
         log.info("ai.json bulunamadı; yapay zekâ değerlendirmesi kapalı.")
         return []
+    except UnicodeDecodeError:
+        log.warning("ai.json geçerli değil (UTF-8 metin değil); değerlendirme kapalı.")
+        return []
     except OSError as exc:
         log.warning("ai.json okunamadı (%s); yapay zekâ değerlendirmesi kapalı.", type(exc).__name__)
         return []
@@ -142,6 +147,12 @@ def load_providers(path: Path) -> list[ProviderConfig]:
         name, base_url = _str(entry.get("name")), _str(entry.get("base_url"))
         model, api_key = _str(entry.get("model")), _str(entry.get("api_key"))
         if not (name and base_url and model and api_key):
+            continue
+        if not base_url.startswith("https://"):
+            log.warning(
+                "ai.json: '%s' servisinin adresi https:// ile başlamıyor; servis atlandı.",
+                name,
+            )
             continue
         timeout = entry.get("timeout_s", 60.0)
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
@@ -191,24 +202,24 @@ def call_provider(
         },
         ensure_ascii=False,
     ).encode("utf-8")
-    req = urllib.request.Request(
-        cfg.base_url.rstrip("/") + "/chat/completions",
-        data=body,
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {cfg.api_key}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            # Python'un varsayılan istemci adı bazı servislerde engelleniyor.
-            "User-Agent": USER_AGENT,
-        },
-    )
     start = time.monotonic()
 
     def fail(outcome, rate=None):
         return AttemptResult(outcome, _elapsed_ms(start), None, None, None, rate or {})
 
     try:
+        req = urllib.request.Request(
+            cfg.base_url.rstrip("/") + "/chat/completions",
+            data=body,
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {cfg.api_key}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                # Python'un varsayılan istemci adı bazı servislerde engelleniyor.
+                "User-Agent": USER_AGENT,
+            },
+        )
         with opener(req, timeout=cfg.timeout_s) as resp:
             raw = resp.read()
             rate = _rate_info(resp.headers)
@@ -229,11 +240,15 @@ def call_provider(
             "Yapay zekâ servisi %s: bağlantı hatası (%s).", cfg.name, _safe(exc.reason, cfg)
         )
         return fail("network")
-    except OSError as exc:
+    except (OSError, http.client.HTTPException) as exc:
         log.warning(
             "Yapay zekâ servisi %s: bağlantı hatası (%s).", cfg.name, type(exc).__name__
         )
         return fail("network")
+    except ValueError:
+        # Geçersiz adres (ör. şemasız base_url) gibi istek kurulamayan durumlar.
+        log.warning("Yapay zekâ servisi %s: istek kurulamadı (adres geçersiz).", cfg.name)
+        return fail("http_error")
 
     try:
         data = json.loads(raw)
