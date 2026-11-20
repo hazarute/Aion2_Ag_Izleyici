@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from .ai_client import SYSTEM_PROMPT, ProviderConfig, load_providers, run_chain
-from .report_payload import build_payload, find_leaks, fit_payload, is_quiet
+from .report_payload import build_payload, estimate_tokens, find_leaks, fit_payload, is_quiet
 
 log = logging.getLogger("aion2_ag_izleyici")
 
@@ -199,8 +199,14 @@ class Reporter:
             except Exception:
                 log.warning("Yapay zekâ denemesi kaydedilemedi", exc_info=True)
 
+        def prepare(cfg: ProviderConfig) -> tuple[str, set[str]]:
+            body = payload
+            if cfg.max_input_tokens and estimate_tokens(payload) > cfg.max_input_tokens:
+                body = fit_payload(payload, cfg.max_input_tokens)
+            return json.dumps(body, ensure_ascii=False), _moment_ids(body)
+
         outcome = self._chain(providers, SYSTEM_PROMPT, json.dumps(payload, ensure_ascii=False),
-                              _moment_ids(payload), on_attempt)
+                              _moment_ids(payload), on_attempt, prepare=prepare)
         if outcome is None:
             count = self._failures.get(report_id, (0, 0))[0] + 1
             delay = RETRY_BACKOFF_MS[min(count, len(RETRY_BACKOFF_MS)) - 1]

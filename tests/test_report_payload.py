@@ -8,7 +8,7 @@ from types import SimpleNamespace as NS
 from aion2_ag_izleyici import report_payload as rp
 from aion2_ag_izleyici.db import Database, MeasurementRow
 from aion2_ag_izleyici.report_payload import (
-    IPV4_RE, IPV6_RE, Masker, build_payload, estimate_tokens, find_leaks, fit_payload, is_quiet)
+    DEFAULT_TOKEN_LIMIT, IPV4_RE, IPV6_RE, Masker, build_payload, estimate_tokens, find_leaks, fit_payload, is_quiet)
 
 HOUR = 497_222 * 3_600_000          # tam saat başı (epoch)
 END = HOUR + 3_600_000
@@ -490,9 +490,9 @@ class FitPayloadTest(PayloadTestBase):
     def test_fit_payload_under_limit(self):
         payload = self._busy_payload()
         original = json.dumps(payload, sort_keys=True)
-        self.assertGreater(estimate_tokens(payload), 6000)
+        self.assertGreater(estimate_tokens(payload), DEFAULT_TOKEN_LIMIT)
         fitted = fit_payload(payload)
-        self.assertLessEqual(estimate_tokens(fitted), 6000)
+        self.assertLessEqual(estimate_tokens(fitted), DEFAULT_TOKEN_LIMIT)
         self.assertEqual(json.dumps(payload, sort_keys=True), original)    # girdi değişmez
         self.assertEqual(fitted["saat"], payload["saat"])
         self.assertIn("ozet", fitted)

@@ -189,16 +189,31 @@ class ConfigTests(unittest.TestCase):
         with self.assertNoLogs("aion2_ag_izleyici", level="WARNING"):
             self.assertEqual(len(load_providers(self.path)), 1)
 
+    def test_max_input_tokens_is_read_and_bad_values_ignored(self):
+        base = {"base_url": "https://x/v1", "model": "m", "api_key": "k"}
+        self._write({"providers": [
+            dict(base, name="a", max_input_tokens=5000),
+            dict(base, name="b"),
+            dict(base, name="c", max_input_tokens=0),
+            dict(base, name="d", max_input_tokens="5000"),
+            dict(base, name="e", max_input_tokens=True),
+            dict(base, name="f", max_input_tokens=12.5),
+        ]})
+        got = {p.name: p.max_input_tokens for p in load_providers(self.path)}
+        self.assertEqual(got, {"a": 5000, "b": None, "c": None, "d": None, "e": None,
+                               "f": None})
+
     def test_default_providers_template_has_no_keys(self):
         self.assertEqual(
-            [d["name"] for d in DEFAULT_PROVIDERS], ["groq", "openrouter", "gemini"]
+            [d["name"] for d in DEFAULT_PROVIDERS], ["openrouter", "groq", "gemini"]
         )
         self.assertEqual(
-            DEFAULT_PROVIDERS[0]["base_url"], "https://api.groq.com/openai/v1"
+            DEFAULT_PROVIDERS[0]["base_url"], "https://openrouter.ai/api/v1"
         )
         self.assertEqual(
-            DEFAULT_PROVIDERS[1]["base_url"], "https://openrouter.ai/api/v1"
+            DEFAULT_PROVIDERS[1]["base_url"], "https://api.groq.com/openai/v1"
         )
+        self.assertEqual(DEFAULT_PROVIDERS[1]["max_input_tokens"], 5000)
         self.assertEqual(
             DEFAULT_PROVIDERS[2]["base_url"],
             "https://generativelanguage.googleapis.com/v1beta/openai",
@@ -486,6 +501,36 @@ class ChainTests(unittest.TestCase):
         self.assertEqual(calls, ["a", "b"])
         self.assertEqual(seen, ["timeout", "invalid"])
         self.assertIsNone(run_chain([], "S", "U", set(), lambda c, r: None, caller=caller))
+
+
+    def test_prepare_gives_each_provider_its_own_content_and_ids(self):
+        report = _good_report()
+        caller_seen = {}
+
+        def caller(cfg, system, user, opener=None):
+            caller_seen[cfg.name] = user
+            if cfg.name == "a":
+                return self._fail("http_error")
+            return self._ok(json.dumps(report))
+
+        def prepare(cfg):
+            return ("KISA" if cfg.name == "b" else "TAM"), {"a1"}
+
+        cfg, got = run_chain([_cfg("a"), _cfg("b")], "S", "YOK-SAYILIR", set(),
+                             lambda c, r: None, caller=caller, prepare=prepare)
+        self.assertEqual(caller_seen, {"a": "TAM", "b": "KISA"})
+        self.assertEqual(cfg.name, "b")
+        self.assertEqual(got, report)
+
+    def test_prepare_ids_are_used_for_validation(self):
+        caller, _ = self._caller({"a": self._ok(json.dumps(_good_report()))})
+        _, kept = run_chain([_cfg("a")], "S", "U", set(), lambda c, r: None,
+                            caller=caller, prepare=lambda cfg: ("U", {"a1"}))
+        self.assertEqual([m["an_id"] for m in kept["anlar"]], ["a1"])
+        caller, _ = self._caller({"a": self._ok(json.dumps(_good_report()))})
+        _, dropped = run_chain([_cfg("a")], "S", "U", {"a1"}, lambda c, r: None,
+                               caller=caller, prepare=lambda cfg: ("U", {"baska"}))
+        self.assertEqual(dropped["anlar"], [])  # kısa içerikte olmayan an kimliği atılır
 
 
 class SecretTests(unittest.TestCase):

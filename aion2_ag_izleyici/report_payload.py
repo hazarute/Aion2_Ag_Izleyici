@@ -632,8 +632,17 @@ def _line(moment: dict) -> str:
 
 # --- boyut -------------------------------------------------------------------------------
 
+# Ölçüm (2026-11-21, gerçek DB'deki ai_attempts.tokens_in ile ai_reports.payload uzunluğu):
+# Türkçe JSON içerikte OpenRouter ve Groq token başına ~1,95-2,2 karakter saydı. Tahmin
+# karakter/2 alınır; az da olsa fazla tahmin eder, sınır aşılmaz.
+CHARS_PER_TOKEN = 2
+# Genel içerik sınırı (tahmini token). Önceki tahminle (karakter/3, sınır 6000) aynı
+# ~18 000 karakterlik bütçe korunur; büyük bağlamlı servisler bu boyutu sorunsuz aldı.
+DEFAULT_TOKEN_LIMIT = 9000
+
+
 def estimate_tokens(payload) -> int:
-    return len(json.dumps(payload, ensure_ascii=False)) // 3
+    return len(json.dumps(payload, ensure_ascii=False)) // CHARS_PER_TOKEN
 
 
 def is_quiet(payload: dict) -> bool:
@@ -641,7 +650,7 @@ def is_quiet(payload: dict) -> bool:
             and not payload.get("tek_satir_anlar"))
 
 
-def fit_payload(payload: dict, limit: int = 6000) -> dict:
+def fit_payload(payload: dict, limit: int = DEFAULT_TOKEN_LIMIT) -> dict:
     """İçeriği `limit` tahmini token'a sığdırır; girdiyi değiştirmez."""
     p = copy.deepcopy(payload)
 

@@ -98,7 +98,7 @@ Kullanıcı A'yı ("1 saat arayla sarı/kırmızı anların tüm ağ verileri") 
 
 ### Servis zinciri
 
-- Varsayılan sıra: Groq → OpenRouter (`:free` modeller) → Google Gemini. Sıra, servis başına model adı ve zaman aşımı ayar dosyasından değiştirilebilir; anahtarı olmayan servis atlanır.
+- Varsayılan sıra: OpenRouter (`:free` modeller) → Groq → Google Gemini (2026-11-21 kullanıcı kararıyla değişti; önce Groq ilkti). Groq'a özet `max_input_tokens` 5000 sınırına kısaltılarak gider: tam özet ~9000 token, Groq ücretsiz katmanı dakikada 8000 token kabul ediyor (HTTP 413 ölçüldü). Sıra, servis başına model adı ve zaman aşımı ayar dosyasından değiştirilebilir; anahtarı olmayan servis atlanır.
 - Sıradakine geçme nedenleri: kota/hız sınırı cevabı, sunucu hatası, zaman aşımı, geçersiz cevap.
 - Hepsi başarısızsa saat özeti "bekliyor" durumunda saklanır, sonraki saatlerde yeniden denenir; 24 saatten eski bekleyenler "değerlendirilemedi" olur.
 - Her denemede kaydedilir: servis, model, sonuç, süre, kullanılan token (servis bildiriyorsa), servisin bildirdiği kalan kota (başlıklarda varsa).

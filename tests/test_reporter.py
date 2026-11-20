@@ -34,9 +34,11 @@ class FakeChain:
         self.outcomes = list(outcomes) if outcomes else []
         self.calls = []
 
-    def __call__(self, providers, system_prompt, user_content, valid_ids, on_attempt):
+    def __call__(self, providers, system_prompt, user_content, valid_ids, on_attempt,
+                 prepare=None):
         self.calls.append({"providers": providers, "system_prompt": system_prompt,
-                           "user_content": user_content, "valid_ids": valid_ids})
+                           "user_content": user_content, "valid_ids": valid_ids,
+                           "prepare": prepare})
         attempts, result = self.outcomes.pop(0) if self.outcomes else (["ok"], RESPONSE)
         for outcome in attempts:
             on_attempt(PROVIDER, attempt(outcome))
@@ -165,6 +167,30 @@ class QuietAndSendTest(ReporterTestBase):
         self.assertEqual(ids, {f"a{i}" for i in range(1, len(payload["anlar"])
                                                       + len(payload["tek_satir_anlar"]) + 1)})
 
+    def test_prepare_shortens_content_only_for_limited_provider(self):
+        hour = BASE + 9 * H
+        self.add_game_hour(hour)
+        for i in range(8):
+            alert = self.db.open_alert("router", "latency_ms", f"k{i}", "red",
+                                       hour + 60_000 + i * 10_000, 50.0, 20.0)
+            self.db.close_alert(alert, hour + 65_000 + i * 10_000)
+        self.reporter.step(NOW)
+        payload = self.by_hour()[hour]["payload"]
+        prepare = self.chain.calls[0]["prepare"]
+        full = json.dumps(payload, ensure_ascii=False)
+        self.assertEqual(prepare(PROVIDER), (full, rep._moment_ids(payload)))
+        limit = rep.estimate_tokens(payload) // 2
+        small = ProviderConfig("kucuk", "https://k.invalid/v1", "m", "k", max_input_tokens=limit)
+        text, ids = prepare(small)
+        self.assertLessEqual(rep.estimate_tokens(json.loads(text)), limit)
+        self.assertLess(len(text), len(full))
+        self.assertTrue(ids)
+        self.assertLessEqual(ids, rep._moment_ids(payload))
+        roomy = ProviderConfig("genis", "https://g.invalid/v1", "m", "k",
+                               max_input_tokens=rep.estimate_tokens(payload))
+        self.assertEqual(prepare(roomy)[0], full)        # sığıyorsa dokunulmaz
+        self.assertEqual(self.by_hour()[hour]["payload"], payload)   # saklanan içerik değişmez
+
     def test_payload_reports_packet_capture_from_the_availability_callback(self):
         hour = BASE + 9 * H
         self.add_game_hour(hour)
@@ -245,7 +271,7 @@ class QuietAndSendTest(ReporterTestBase):
         self.providers = [p1, p2]
         seen = []
 
-        def chain(providers, system_prompt, user_content, valid_ids, on_attempt):
+        def chain(providers, system_prompt, user_content, valid_ids, on_attempt, prepare=None):
             seen.append([p.name for p in providers])
             for cfg in providers:
                 if cfg.name == "p1":
@@ -325,7 +351,7 @@ class QuietAndSendTest(ReporterTestBase):
         hour = BASE + 9 * H
         self.add_game_hour(hour)
 
-        def boom(*_args):
+        def boom(*_args, **_kwargs):
             raise RuntimeError("servis çöktü")
         self.reporter._chain = boom
         with self.assertRaises(RuntimeError):

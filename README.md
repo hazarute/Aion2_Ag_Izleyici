@@ -97,8 +97,8 @@ Bu özellik **isteğe bağlıdır ve kapalı başlar**. Açarsan Ağ İzleyici, 
 
 **Açmak için gerekenler.** Aşağıdaki servislerden en az birinden ücretsiz bir API anahtarı alıp ayar dosyasına yazman gerekir. Üçünü de eklersen sırayla denenir: biri kota (servisin ücretsiz sunduğu kullanım sınırı) doldurduysa, yanıt vermezse ya da hata verirse sıradakine geçilir.
 
-1. **Groq:** tarayıcıda `console.groq.com` adresine git, hesap aç, **API Keys** bölümünden **Create API Key** düğmesine bas ve çıkan anahtarı kopyala.
-2. **OpenRouter:** `openrouter.ai` adresinde hesap aç, **Keys** bölümünden **Create Key** de ve anahtarı kopyala.
+1. **OpenRouter:** `openrouter.ai` adresinde hesap aç, **Keys** bölümünden **Create Key** de ve anahtarı kopyala.
+2. **Groq:** tarayıcıda `console.groq.com` adresine git, hesap aç, **API Keys** bölümünden **Create API Key** düğmesine bas ve çıkan anahtarı kopyala.
 3. **Google Gemini:** `aistudio.google.com` adresinde Google hesabınla gir, **Get API key** düğmesinden anahtar oluştur ve kopyala.
 
 Sonra ayar dosyasını oluştur. Terminalde şunları sırayla çalıştır:
@@ -114,17 +114,18 @@ chmod 600 ~/.config/aion2-ag-izleyici/ai.json
 ```json
 {
   "providers": [
-    {"name": "groq", "base_url": "https://api.groq.com/openai/v1",
-     "model": "openai/gpt-oss-120b", "api_key": "", "timeout_s": 60},
     {"name": "openrouter", "base_url": "https://openrouter.ai/api/v1",
      "model": "openrouter/free", "api_key": "", "timeout_s": 60},
+    {"name": "groq", "base_url": "https://api.groq.com/openai/v1",
+     "model": "openai/gpt-oss-120b", "api_key": "", "timeout_s": 60,
+     "max_input_tokens": 5000},
     {"name": "gemini", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
      "model": "gemini-3.8-flash", "api_key": "", "timeout_s": 60}
   ]
 }
 ```
 
-Dosyayı kaydettikten sonra uygulamayı kapatman gerekmez; yaklaşık bir dakika içinde değişiklik fark edilir. Liste sırası servislerin deneme sırasıdır. `api_key` alanı boş olan servis atlanır; hiç anahtar yoksa, dosya yoksa ya da dosya bozuksa değerlendirme kapalı kalır, uygulama normal çalışmaya devam eder ve günlüğe bir kez Türkçe uyarı yazılır.
+Dosyayı kaydettikten sonra uygulamayı kapatman gerekmez; yaklaşık bir dakika içinde değişiklik fark edilir. Liste sırası servislerin deneme sırasıdır. `max_input_tokens` alanı isteğe bağlıdır: o servise giden özet bu boyuta (yaklaşık token, yani yazının servisin saydığı küçük parçaları) kısaltılır. Kısaltmada en kötü anların ayrıntısı korunur, diğer anlar tek satıra iner. Groq'un ücretsiz katmanı dakikada 8000 token kabul ettiği ve tam özet (yaklaşık 9000 token) reddedildiği için Groq'ta bu alan 5000'dir. `api_key` alanı boş olan servis atlanır; hiç anahtar yoksa, dosya yoksa ya da dosya bozuksa değerlendirme kapalı kalır, uygulama normal çalışmaya devam eder ve günlüğe bir kez Türkçe uyarı yazılır.
 
 **Kotalar ve model adları sık değişir.** Servislerin ücretsiz kullanım sınırları ve model adları zamanla değişir; aşağıdakiler yazıldığı andaki belgelere göredir. Bir servis "model bulunamadı" derse `model` alanını servisin güncel belgesine göre düzelt. OpenRouter'daki `openrouter/free`, ücretsiz modellerden birini kendisi seçer; ücretsiz kullanımda günlük istek sınırı düşüktür (belgeye göre en az 10 kredi yüklemeden günde 50). Gemini modelinin ücretsiz katmanda bulunduğu belgede model bazında **doğrulanamadı**. Saatte bir istek bu sınırların hepsinin çok altındadır.
 

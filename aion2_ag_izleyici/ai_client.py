@@ -26,18 +26,21 @@ USER_AGENT = "aion2-ag-izleyici/1.0"
 # (README "Yapay zekâ servisi ayarı (anahtar dosyası)" bölümüne bakın).
 DEFAULT_PROVIDERS = [
     {
-        "name": "groq",
-        "base_url": "https://api.groq.com/openai/v1",
-        "model": "openai/gpt-oss-120b",
-        "api_key": "",
-        "timeout_s": 60,
-    },
-    {
         "name": "openrouter",
         "base_url": "https://openrouter.ai/api/v1",
         "model": "openrouter/free",
         "api_key": "",
         "timeout_s": 60,
+    },
+    {
+        "name": "groq",
+        "base_url": "https://api.groq.com/openai/v1",
+        "model": "openai/gpt-oss-120b",
+        "api_key": "",
+        "timeout_s": 60,
+        # Groq ücretsiz katmanı dakikada 8000 token kabul ediyor; tam rapor (~9000 token)
+        # reddediliyor (HTTP 413). Bu servise içerik bu tahmini sınıra kısaltılarak gider.
+        "max_input_tokens": 5000,
     },
     {
         "name": "gemini",
@@ -96,6 +99,7 @@ class ProviderConfig:
     model: str
     api_key: str = field(repr=False)
     timeout_s: float = 60.0
+    max_input_tokens: int | None = None   # tahmini token; None = genel sınır
 
 
 @dataclass(frozen=True)
@@ -157,7 +161,10 @@ def load_providers(path: Path) -> list[ProviderConfig]:
         timeout = entry.get("timeout_s", 60.0)
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
             timeout = 60.0
-        providers.append(ProviderConfig(name, base_url, model, api_key, float(timeout)))
+        limit = entry.get("max_input_tokens")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            limit = None
+        providers.append(ProviderConfig(name, base_url, model, api_key, float(timeout), limit))
     return providers
 
 
@@ -352,13 +359,18 @@ def run_chain(
     valid_ids: set[str],
     on_attempt: Callable[[ProviderConfig, AttemptResult], None],
     caller=call_provider,
+    prepare: Callable[[ProviderConfig], tuple[str, set[str]]] | None = None,
 ) -> tuple[ProviderConfig, dict] | None:
-    """Servisleri sırayla dener; ilk geçerli cevabı döndürür, hiçbiri olmazsa None."""
+    """Servisleri sırayla dener; ilk geçerli cevabı döndürür, hiçbiri olmazsa None.
+
+    `prepare` verilirse her servis için (içerik, geçerli an kimlikleri) ondan alınır;
+    böylece girdi sınırı küçük servise kısaltılmış içerik gider."""
     for cfg in providers:
-        result = caller(cfg, system_prompt, user_content)
+        content, ids = prepare(cfg) if prepare else (user_content, valid_ids)
+        result = caller(cfg, system_prompt, content)
         if result.outcome == "ok":
             try:
-                report = parse_report_response(result.text, valid_ids)
+                report = parse_report_response(result.text, ids)
             except ValueError as exc:
                 log.warning("Yapay zekâ servisi %s: cevap şemaya uymuyor (%s).", cfg.name, exc)
                 result = AttemptResult(
