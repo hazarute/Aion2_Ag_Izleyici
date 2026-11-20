@@ -591,14 +591,19 @@ class WebMutationTest(WebTestBase):
         self.assertTrue(self.shutdown_called.wait(1))
 
     def test_shutdown_callback_failure_is_logged_not_fatal(self):
+        called = threading.Event()
+
         def boom():
+            called.set()
             raise RuntimeError("kapanış hatası")
         self.server.on_shutdown = boom
         with self.assertLogs("aion2_ag_izleyici", level="ERROR"):
             status, body = self.post("/api/shutdown", {})
             self.assertEqual((status, body), (200, {"ok": True}))
-            # Günlük kaydı ayrı iş parçacığında yazılır; sunucunun yaşadığını da doğrular.
-            for _ in range(100):
+            # 200 cevabı iş parçacığı başlamadan gider: önce geri çağrının çalışmasını bekle,
+            # sonra günlük kaydını yazan iş parçacığının bitmesini.
+            self.assertTrue(called.wait(5))
+            for _ in range(250):
                 if not any(t.name == "ag-izleyici-kapanis" for t in threading.enumerate()):
                     break
                 threading.Event().wait(0.02)
