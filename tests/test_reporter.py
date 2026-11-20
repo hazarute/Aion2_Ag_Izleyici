@@ -495,6 +495,35 @@ class CachedLoaderTest(unittest.TestCase):
         loader()
         self.assertEqual(len(loads), 4)
 
+    def test_concurrent_callers_load_once_and_never_see_partial_state(self):
+        calls, errors, results = [], [], []
+        entered, release = threading.Event(), threading.Event()
+
+        def slow_load(path):
+            calls.append(path)
+            entered.set()
+            release.wait(5)
+            return [PROVIDER]
+        loader = cached_providers_loader(self.path, slow_load)
+
+        def call():
+            try:
+                results.append(loader())
+            except Exception as exc:               # KeyError gibi yarım durum hataları
+                errors.append(exc)
+        first = threading.Thread(target=call)
+        first.start()
+        self.assertTrue(entered.wait(5))
+        second = threading.Thread(target=call)
+        second.start()
+        second.join(0.2)                           # kilit varsa ikinci çağrı bekler
+        release.set()
+        first.join(5)
+        second.join(5)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(results, [[PROVIDER], [PROVIDER]])
+
     def test_real_loader_warns_once_for_broken_config(self):
         self.path.write_text("{bozuk", encoding="utf-8")
         self.path.chmod(0o600)

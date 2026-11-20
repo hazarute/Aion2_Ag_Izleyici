@@ -41,17 +41,19 @@ def cached_providers_loader(path: Path, load: Callable[[Path], list[ProviderConf
     tekrarlanırdı. Dosyanın (değişim zamanı, boyut, izin) üçlüsü aynıysa önceki sonuç döner.
     """
     state: dict = {}
+    lock = threading.Lock()     # zamanlayıcı ve HTTP iş parçacıkları birlikte çağırır
 
     def loader() -> list[ProviderConfig]:
-        try:
-            info = Path(path).stat()
-            key: Optional[tuple] = (info.st_mtime_ns, info.st_size, info.st_mode)
-        except OSError:
-            key = None
-        if "providers" not in state or state["key"] != key:
-            state["providers"] = load(path)
-            state["key"] = key
-        return state["providers"]
+        with lock:
+            try:
+                info = Path(path).stat()
+                key: Optional[tuple] = (info.st_mtime_ns, info.st_size, info.st_mode)
+            except OSError:
+                key = None
+            if "providers" not in state or state["key"] != key:
+                state["providers"] = load(path)
+                state["key"] = key
+            return state["providers"]
 
     return loader
 
