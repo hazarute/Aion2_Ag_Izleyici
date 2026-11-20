@@ -233,6 +233,17 @@ Bir hedefe giden yolun anlık görüntüsü. `route_traces` her takip için bir 
 | `route_hops.rtt_ms` | Durağın gecikmesi (ms); yanıt yoksa `NULL`. |
 | `route_hops.loss_pct` | Durağa yapılan denemelerde kayıp (yüzde). |
 
+**Hedefler ve seçim gerekçesi.** Yol takibi iki hedefe yapılır (`ROUTE_TARGETS`):
+
+| Etiket | Ana makine | Seçim ölçümü (3 ICMP echo, 2026-11-20) |
+|---|---|---|
+| `frankfurt` | `mirror.fra10.de.leaseweb.net` (Leaseweb Frankfurt, FRA-10 veri merkezi, tek konumlu, anycast değil) | 43,3 / 43,6 / 43,5 ms; takipte 14 durak, hedefe ulaşıldı |
+| `turkiye` | `www.ulakbim.gov.tr` (ULAKBİM, Ankara, ulusal akademik ağ; tarafsız, Türkiye içi) | 17,8 / 18,1 / 19,0 ms; takipte 10 durak, hedefe ulaşıldı |
+
+Frankfurt gecikmesi Türkiye hedefinden tutarlı biçimde yüksektir. Seçimden elenenler: `fra-de-ping.vultr.com` (42,6-42,8 ms, yedek aday), `speedtest.turk.net` (8,8-9,1 ms; ticari bir servis sağlayıcıya ait), `ftp.metu.edu.tr`, `ftp.linux.org.tr`, `www.itu.edu.tr`, `www.boun.edu.tr`, `speedtest.turktelekom.com.tr` (ICMP yanıtı yok). Seçilen adreslerin hiçbiri `targets` tablosundaki oyun adreslerinde yer almaz; oyun adreslerine hiçbir paket gönderilmez, çözülen hedef oyun adresi kümesindeyse o hedef atlanır.
+
+**Değerlendirme.** Bir durak, yalnız kendisi ve ondan sonraki yanıt veren tüm duraklar kötüyse kötü sayılır; tek bir ara durağın yanıtsızlığı ya da hız sınırı kötü sayılmaz. Kayıp: durakta `loss_pct > 0`. Artış: durak gecikmesi, aynı etiketin son 24 saatteki takiplerinden durak başına ortanca gecikmeyi sarı eşik (`hop_increase_ms`, 30 ms) kadar ya da fazla aşıyor. Uyarılar `route` katmanında, anahtar olarak hedef etiketiyle (`frankfurt`, `turkiye`) açılır. Takip, yetkisiz ICMP soketiyle (root gerekmez) her durakta 3 deneme, deneme başına 1 sn zaman aşımı ve en çok 20 durakla yapılır.
+
 #### `ai_reports` ve `ai_attempts`: yapay zekâ değerlendirmesi
 
 Saat başına en çok bir rapor satırı vardır (`hour_start_ms` benzersizdir). Yapay zekâ cevabı yalnızca veri olarak saklanır; hiçbir ayara uygulanmaz.
