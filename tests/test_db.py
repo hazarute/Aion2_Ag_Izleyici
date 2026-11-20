@@ -10,7 +10,7 @@ from unittest import mock
 
 from aion2_ag_izleyici import db as db_mod
 from aion2_ag_izleyici.db import (SCHEMA_VERSION, Database, DatabaseVersionError,
-                                  MeasurementRow)
+                                  GameFlowRow, MeasurementRow)
 
 DAY_MS = 86_400_000
 
@@ -33,9 +33,9 @@ class DatabaseTest(unittest.TestCase):
         return self.db.upsert_target("tcp", host, 443, "A", source)
 
     def test_schema_version(self):
-        self.assertEqual(SCHEMA_VERSION, 2)
-        self.assertEqual(self.db.conn.execute("PRAGMA user_version").fetchone()[0], 2)
-        self.assertEqual(self.db.get_schema_version(), 2)
+        self.assertEqual(SCHEMA_VERSION, 3)
+        self.assertEqual(self.db.conn.execute("PRAGMA user_version").fetchone()[0], 3)
+        self.assertEqual(self.db.get_schema_version(), 3)
 
     def test_wal_mode(self):
         self.assertEqual(self.db.conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
@@ -337,9 +337,9 @@ class SchemaMigrationTest(unittest.TestCase):
     def backups(self):
         return sorted(p.name for p in self.dir.iterdir() if ".v1-yedek" in p.name)
 
-    def test_new_database_opens_directly_as_v2_without_backup(self):
+    def test_new_database_opens_directly_as_v3_without_backup(self):
         db = self._open()
-        self.assertEqual(user_version(self.path), 2)
+        self.assertEqual(user_version(self.path), 3)
         self.assertTrue(db.diagnostics_enabled)
         self.assertLessEqual({"diagnostics", "idx_diag_start", "v_diagnostics"},
                              schema_names(db.conn))
@@ -361,13 +361,13 @@ class SchemaMigrationTest(unittest.TestCase):
             self.assertNotIn("diagnostics", schema_names(conn))
         finally:
             conn.close()
-        # Asıl veritabanında eski veri bozulmadan durur, sürüm 2'dir, tanı yapısı vardır.
-        self.assertEqual(user_version(self.path), 2)
+        # Asıl veritabanında eski veri bozulmadan durur, sürüm 3'tür, tanı yapısı vardır.
+        self.assertEqual(user_version(self.path), 3)
         self.assertEqual(table_dump(self.path), before)
         self.assertLessEqual({"diagnostics", "idx_diag_start", "v_diagnostics"},
                              schema_names(db.conn))
         self.assertTrue(db.diagnostics_enabled)
-        self.assertEqual(db.get_schema_version(), 2)
+        self.assertEqual(db.get_schema_version(), 3)
         self.assertEqual(db.get_setting_blob(), {"interval_s": 5})
 
     def test_backup_is_taken_from_a_non_wal_v1_database_too(self):
@@ -403,6 +403,7 @@ class SchemaMigrationTest(unittest.TestCase):
                 self.assertLogs("aion2_ag_izleyici", level="ERROR"):
             db = self._open()
         self.assertFalse(db.diagnostics_enabled)
+        self.assertFalse(db.faz2_enabled)           # v2'ye geçemeyen veritabanı v3'e de denenmez
         self.assertEqual(db.get_schema_version(), 1)
         self.assertEqual(user_version(self.path), 1)
         # Yarım kalan tablo/indeks/görünüm yok: tek işlem geri alındı.
@@ -430,7 +431,8 @@ class SchemaMigrationTest(unittest.TestCase):
             Database(self.path).close()
         db = self._open()                       # düzelince göç tamamlanır
         self.assertTrue(db.diagnostics_enabled)
-        self.assertEqual(user_version(self.path), 2)
+        self.assertTrue(db.faz2_enabled)
+        self.assertEqual(user_version(self.path), 3)
 
     def test_failed_backup_leaves_no_partial_file_and_stays_v1(self):
         make_v1_database(self.path)
@@ -440,23 +442,24 @@ class SchemaMigrationTest(unittest.TestCase):
             db = self._open()
         self.assertEqual(self.backups(), [])    # ne yedek ne de yarım dosya
         self.assertFalse(db.diagnostics_enabled)
+        self.assertFalse(db.faz2_enabled)
         self.assertEqual(user_version(self.path), 1)   # yedek yoksa şema değişmez
         self.assertEqual(table_dump(self.path), before)
         tid = db.list_targets()[0]["id"]
         db.insert_measurements([_row(3000, tid)])
 
-    def test_newer_schema_is_refused_with_turkish_error_and_untouched(self):
+    def test_v4_db_refused(self):
         conn = sqlite3.connect(str(self.path))
         conn.execute("CREATE TABLE gelecek (x)")
-        conn.execute("PRAGMA user_version=3")
+        conn.execute("PRAGMA user_version=4")
         conn.commit()
         conn.close()
         with self.assertRaises(DatabaseVersionError) as ctx:
             Database(self.path)
         message = str(ctx.exception)
         self.assertIn("daha yeni", message)
-        self.assertIn("3", message)
-        self.assertEqual(user_version(self.path), 3)
+        self.assertIn("4", message)
+        self.assertEqual(user_version(self.path), 4)
         self.assertEqual(self.backups(), [])
         conn = sqlite3.connect(str(self.path))
         try:
@@ -595,6 +598,466 @@ class DiagnosticsApiTest(unittest.TestCase):
     def test_purge_old_diagnostics_counter_resets_each_call(self):
         self.db.purge_old(DAY_MS * 100, 7, 90)
         self.assertEqual(self.db.last_purge_diagnostics, 0)
+
+
+# Görev 2 öncesi (sürüm 2) tanı yapısının birebir kopyası; v2 → v3 göç testleri gerçek bir
+# yükseltmeyi kanıtlasın diye elle kurulur, db.py'den türetilmez.
+V2_EXTRA = """
+CREATE TABLE IF NOT EXISTS diagnostics (id INTEGER PRIMARY KEY, code TEXT NOT NULL,
+  start_ms INTEGER NOT NULL, end_ms INTEGER, start_local TEXT NOT NULL, end_local TEXT,
+  warp TEXT NOT NULL, summary TEXT NOT NULL, evidence TEXT NOT NULL DEFAULT '{}', worst_value REAL);
+CREATE INDEX IF NOT EXISTS idx_diag_start ON diagnostics (start_ms);
+CREATE VIEW IF NOT EXISTS v_diagnostics AS SELECT d.*,
+  CASE WHEN d.end_ms IS NULL THEN NULL ELSE (d.end_ms - d.start_ms) / 1000.0 END AS duration_s
+  FROM diagnostics d;
+"""
+
+FAZ2_NAMES = {
+    "game_flow", "host_samples", "alerts", "route_traces", "route_hops", "ai_reports",
+    "ai_attempts", "pcap_snapshots", "idx_game_flow_ts", "idx_host_samples_ts",
+    "idx_alerts_start", "idx_route_traces_ts", "idx_route_hops_trace",
+    "v_alerts", "v_ai_reports", "v_route_hops",
+}
+
+
+def make_v2_database(path: Path) -> None:
+    """v1 verisi + bir tanı satırı içeren v2 veritabanı kurar."""
+    make_v1_database(path)
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.executescript(V2_EXTRA)
+        conn.execute("INSERT INTO diagnostics (code, start_ms, end_ms, start_local, end_local, warp, "
+                     "summary, evidence, worst_value) VALUES ('lan_down', 1000, 2000, 's', 'e', "
+                     "'connected', 'eski tanı', '{}', NULL)")
+        conn.execute("PRAGMA user_version=2")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class V3MigrationTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        self.path = self.dir / "izleyici.db"
+
+    def _open(self):
+        db = Database(self.path)
+        self.addCleanup(db.close)
+        return db
+
+    def backups(self, version):
+        return sorted(p.name for p in self.dir.iterdir() if f".v{version}-yedek" in p.name)
+
+    def test_fresh_db_is_v3_with_all_tables(self):
+        db = self._open()
+        self.assertEqual(user_version(self.path), 3)
+        self.assertTrue(db.faz2_enabled)
+        self.assertTrue(db.diagnostics_enabled)
+        self.assertLessEqual(FAZ2_NAMES, schema_names(db.conn))
+        self.assertEqual((self.backups(1), self.backups(2)), ([], []))
+        cols = lambda rel: [r[1] for r in db.conn.execute(f"PRAGMA table_info({rel})")]
+        self.assertEqual(cols("game_flow"), [
+            "id", "ts_ms", "target_id", "bytes_in", "bytes_out", "in_bps", "out_bps",
+            "lastsnd_ms", "minrtt_ms", "delivery_bps"])
+        self.assertEqual(cols("host_samples"), [
+            "id", "ts_ms", "iface", "cpu_psi", "mem_psi", "io_psi", "rx_bps", "tx_bps",
+            "rx_err", "rx_drop", "tx_err", "tx_drop", "game_cpu_pct", "game_state",
+            "gpu_util_pct", "gpu_temp_c", "gpu_clock_mhz"])
+        self.assertEqual(cols("alerts"), [
+            "id", "layer", "metric", "key", "level", "start_ms", "end_ms", "start_local",
+            "end_local", "worst_value", "threshold", "target_id", "detail"])
+        self.assertEqual(cols("route_traces"), [
+            "id", "ts_ms", "label", "host", "warp", "trigger", "reached"])
+        self.assertEqual(cols("route_hops"), ["trace_id", "hop", "addr", "rtt_ms", "loss_pct"])
+        self.assertEqual(cols("ai_reports"), [
+            "id", "hour_start_ms", "hour_local", "status", "created_ms", "updated_ms", "payload",
+            "response", "provider", "model", "overall", "summary", "fail_reason"])
+        self.assertEqual(cols("ai_attempts"), [
+            "id", "report_id", "ts_ms", "provider", "model", "outcome", "duration_ms",
+            "tokens_in", "tokens_out", "rate_info"])
+        self.assertEqual(cols("pcap_snapshots"), [
+            "id", "alert_id", "start_ms", "end_ms", "path", "status", "stats"])
+        self.assertEqual(cols("v_alerts")[-1], "duration_s")
+        self.assertEqual(cols("v_alerts")[:-1], cols("alerts"))
+        self.assertEqual(cols("v_ai_reports")[:len(cols("ai_reports"))], cols("ai_reports"))
+        self.assertIn("local_time", cols("v_ai_reports"))
+        self.assertEqual(cols("v_route_hops"), [
+            "trace_id", "ts_ms", "local_time", "label", "host", "warp", "trigger", "reached",
+            "hop", "addr", "rtt_ms", "loss_pct"])
+
+    def test_backup_target_names_per_version(self):
+        base = self.dir / "izleyici.db"
+        self.assertEqual(db_mod._backup_target(base, 1).name, "izleyici.db.v1-yedek")
+        self.assertEqual(db_mod._backup_target(base, 2).name, "izleyici.db.v2-yedek")
+        (self.dir / "izleyici.db.v2-yedek").write_bytes(b"x")
+        self.assertEqual(db_mod._backup_target(base, 2).name, "izleyici.db.v2-yedek.2")
+        self.assertEqual(db_mod._backup_target(base, 1).name, "izleyici.db.v1-yedek")
+
+    def test_v2_db_migrates_with_v2_backup_and_keeps_data(self):
+        make_v2_database(self.path)
+        before = table_dump(self.path)
+        raw = sqlite3.connect(str(self.path))
+        try:
+            diag_before = raw.execute("SELECT * FROM diagnostics").fetchall()
+        finally:
+            raw.close()
+        db = self._open()
+        self.assertEqual(self.backups(2), ["izleyici.db.v2-yedek"])
+        self.assertEqual(self.backups(1), [])
+        backup = self.dir / "izleyici.db.v2-yedek"
+        self.assertEqual(user_version(backup), 2)
+        self.assertEqual(table_dump(backup), before)
+        conn = sqlite3.connect(f"file:{backup}?mode=ro", uri=True)
+        try:
+            self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertTrue(FAZ2_NAMES.isdisjoint(schema_names(conn)))
+        finally:
+            conn.close()
+        self.assertEqual(user_version(self.path), 3)
+        self.assertEqual(table_dump(self.path), before)
+        self.assertEqual(db.conn.execute("SELECT * FROM diagnostics").fetchall(), diag_before)
+        self.assertLessEqual(FAZ2_NAMES, schema_names(db.conn))
+        self.assertTrue(db.faz2_enabled)
+        self.assertTrue(db.diagnostics_enabled)
+        # İkinci açılış yeniden yedeklemez.
+        db.close()
+        self._open()
+        self.assertEqual(self.backups(2), ["izleyici.db.v2-yedek"])
+
+    def test_v1_db_migrates_through_v2_to_v3(self):
+        make_v1_database(self.path)
+        before = table_dump(self.path)
+        db = self._open()
+        self.assertEqual(self.backups(1), ["izleyici.db.v1-yedek"])
+        self.assertEqual(self.backups(2), ["izleyici.db.v2-yedek"])
+        self.assertEqual(user_version(self.dir / "izleyici.db.v1-yedek"), 1)
+        self.assertEqual(user_version(self.dir / "izleyici.db.v2-yedek"), 2)
+        # v2 yedeği v1 → v2 göçünün sonucudur: tanı yapısı var, Faz 2 yok.
+        conn = sqlite3.connect(f"file:{self.dir / 'izleyici.db.v2-yedek'}?mode=ro", uri=True)
+        try:
+            self.assertIn("diagnostics", schema_names(conn))
+            self.assertTrue(FAZ2_NAMES.isdisjoint(schema_names(conn)))
+        finally:
+            conn.close()
+        self.assertEqual(user_version(self.path), 3)
+        self.assertEqual(table_dump(self.path), before)
+        self.assertTrue(db.diagnostics_enabled)
+        self.assertTrue(db.faz2_enabled)
+        self.assertLessEqual(FAZ2_NAMES, schema_names(db.conn))
+
+    def test_failed_v3_migration_keeps_v2_and_faz1_works(self):
+        make_v2_database(self.path)
+        before = table_dump(self.path)
+        broken = db_mod._FAZ2_STATEMENTS + ("BU GECERLI BIR SQL DEGIL",)
+        with mock.patch.object(db_mod, "_FAZ2_STATEMENTS", broken), \
+                self.assertLogs("aion2_ag_izleyici", level="ERROR"):
+            db = self._open()
+        self.assertFalse(db.faz2_enabled)
+        self.assertTrue(db.diagnostics_enabled)             # v2 özellikleri çalışır
+        self.assertEqual(db.get_schema_version(), 2)
+        self.assertEqual(user_version(self.path), 2)
+        self.assertTrue(FAZ2_NAMES.isdisjoint(schema_names(db.conn)))   # tek işlem geri alındı
+        self.assertEqual(table_dump(self.path), before)
+        self.assertEqual(self.backups(2), ["izleyici.db.v2-yedek"])
+        # Faz 1 çalışır; Faz 2 okumaları boş, yazmaları güvenle reddedilir.
+        tid = db.list_targets()[0]["id"]
+        db.insert_measurements([_row(3000, tid)])
+        eid = db.open_event(tid, "latency_ms", "red", 3000, 250.0, 200.0, "")
+        db.close_event(eid, 4000)
+        did = db.open_diagnostic("lan_down", 5000, "connected", "x", {})
+        db.close_diagnostic(did, 6000)
+        self.assertEqual(db.alerts_between(0, 10_000), [])
+        self.assertEqual(db.route_traces_between(0, 10_000), [])
+        self.assertEqual(db.pending_reports(), [])
+        self.assertIsNone(db.latest_report())
+        self.assertEqual(db.reports_between(0, 10_000), [])
+        self.assertEqual(db.report_hours_since(0), set())
+        self.assertEqual(db.pcap_snapshots_between(0, 10_000), [])
+        self.assertEqual(db.close_dangling_alerts(), 0)
+        with self.assertRaises(RuntimeError):
+            db.open_alert("main", "rtt_ms", "k", "red", 1000, 1.0, 1.0)
+        with self.assertRaises(RuntimeError):
+            db.insert_game_flow([GameFlowRow(ts_ms=1, target_id=tid)])
+        self.assertEqual(db.purge_old(200 * DAY_MS, 7, 90), (3, 2))
+        self.assertEqual(db.last_purge_faz2, 0)
+
+    def test_failed_v3_migration_is_retried_on_next_open(self):
+        make_v2_database(self.path)
+        broken = db_mod._FAZ2_STATEMENTS + ("BU GECERLI BIR SQL DEGIL",)
+        with mock.patch.object(db_mod, "_FAZ2_STATEMENTS", broken), \
+                self.assertLogs("aion2_ag_izleyici", level="ERROR"):
+            Database(self.path).close()
+        db = self._open()
+        self.assertTrue(db.faz2_enabled)
+        self.assertEqual(user_version(self.path), 3)
+        self.assertEqual(self.backups(2), ["izleyici.db.v2-yedek", "izleyici.db.v2-yedek.2"])
+
+    def test_failed_v2_backup_leaves_v2_without_partial_file(self):
+        make_v2_database(self.path)
+        before = table_dump(self.path)
+        with mock.patch.object(db_mod, "_verify_backup", side_effect=sqlite3.DatabaseError("bozuk")), \
+                self.assertLogs("aion2_ag_izleyici", level="ERROR"):
+            db = self._open()
+        self.assertEqual(self.backups(2), [])
+        self.assertFalse(db.faz2_enabled)
+        self.assertTrue(db.diagnostics_enabled)
+        self.assertEqual(user_version(self.path), 2)
+        self.assertEqual(table_dump(self.path), before)
+
+    def test_v4_db_refused(self):
+        conn = sqlite3.connect(str(self.path))
+        conn.execute("CREATE TABLE gelecek (x)")
+        conn.execute("PRAGMA user_version=4")
+        conn.commit()
+        conn.close()
+        with self.assertRaises(DatabaseVersionError) as ctx:
+            Database(self.path)
+        self.assertIn("daha yeni", str(ctx.exception))
+        self.assertEqual(user_version(self.path), 4)
+        self.assertEqual((self.backups(1), self.backups(2)), ([], []))
+
+
+class Faz2ApiTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.db = Database(Path(self._tmp.name) / "izleyici.db")
+        self.addCleanup(self.db.close)
+
+    def count(self, table):
+        return self.db.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+
+    def test_insert_game_flow(self):
+        tid = self.db.upsert_target("game", "10.0.0.5", 7000, "Oyun", "auto")
+        self.db.insert_game_flow([
+            GameFlowRow(1000, tid, 100, 200, 10.0, 20.0, 5, 12.5, 4000.0),
+            GameFlowRow(2000, tid, None, None, None, None, None, None, None)])
+        rows = self.db.conn.execute(
+            "SELECT ts_ms, target_id, bytes_in, bytes_out, in_bps, out_bps, lastsnd_ms, "
+            "minrtt_ms, delivery_bps FROM game_flow ORDER BY ts_ms").fetchall()
+        self.assertEqual(rows[0], (1000, tid, 100, 200, 10.0, 20.0, 5, 12.5, 4000.0))
+        self.assertEqual(rows[1], (2000, tid, None, None, None, None, None, None, None))
+        with self.assertRaises(Exception):
+            GameFlowRow(1, 2).ts_ms = 5          # donmuş
+
+    def test_insert_host_sample_reads_attributes_by_name(self):
+        from types import SimpleNamespace
+        sample = SimpleNamespace(
+            ts_ms=1000, iface="enp5s0", cpu_psi=1.5, mem_psi=0.0, io_psi=0.2, rx_bps=1e6,
+            tx_bps=2e5, rx_err=1, rx_drop=2, tx_err=3, tx_drop=4, game_cpu_pct=55.0,
+            game_state="R", gpu_util_pct=70.0, gpu_temp_c=61.0, gpu_clock_mhz=1800.0)
+        self.db.insert_host_sample(sample)
+        row = self.db.conn.execute(
+            "SELECT ts_ms, iface, cpu_psi, mem_psi, io_psi, rx_bps, tx_bps, rx_err, rx_drop, "
+            "tx_err, tx_drop, game_cpu_pct, game_state, gpu_util_pct, gpu_temp_c, gpu_clock_mhz "
+            "FROM host_samples").fetchone()
+        self.assertEqual(row, (1000, "enp5s0", 1.5, 0.0, 0.2, 1e6, 2e5, 1, 2, 3, 4, 55.0, "R",
+                               70.0, 61.0, 1800.0))
+
+    def test_alert_open_update_close_and_dangling(self):
+        tid = self.db.upsert_target("tcp", "1.2.3.4", 443, "A", "manual")
+        a = self.db.open_alert("main", "rtt_ms", "oyun", "yellow", 1000, 120.0, 100.0,
+                               target_id=tid, detail="ilk")
+        b = self.db.open_alert("router", "loss_pct", "gw", "red", 2000, 30.0, 20.0)
+        [row_b, row_a] = self.db.alerts_between(0, 10_000)        # yeniden eskiye
+        self.assertEqual((row_a["id"], row_a["layer"], row_a["metric"], row_a["key"],
+                          row_a["level"], row_a["start_ms"], row_a["end_ms"],
+                          row_a["worst_value"], row_a["threshold"], row_a["target_id"],
+                          row_a["detail"]),
+                         (a, "main", "rtt_ms", "oyun", "yellow", 1000, None, 120.0, 100.0, tid,
+                          "ilk"))
+        self.assertTrue(row_a["start_local"])
+        self.assertIsNone(row_a["end_local"])
+        self.assertIsNone(row_a["duration_s"])
+        self.assertEqual((row_b["target_id"], row_b["detail"]), (None, ""))
+        self.db.update_alert(a, level="red", worst_value=300.0, threshold=200.0)
+        self.db.update_alert(b)                                    # alan yok: değişmez
+        self.db.update_alert(b, worst_value=40.0)                  # yalnız verilen alan
+        by_id = {r["id"]: r for r in self.db.alerts_between(0, 10_000)}
+        self.assertEqual((by_id[a]["level"], by_id[a]["worst_value"], by_id[a]["threshold"]),
+                         ("red", 300.0, 200.0))
+        self.assertEqual((by_id[b]["level"], by_id[b]["worst_value"], by_id[b]["threshold"]),
+                         ("red", 40.0, 20.0))
+        self.db.close_alert(a, 4500)
+        by_id = {r["id"]: r for r in self.db.alerts_between(0, 10_000)}
+        self.assertEqual(by_id[a]["end_ms"], 4500)
+        self.assertTrue(by_id[a]["end_local"])
+        self.assertEqual(by_id[a]["duration_s"], 3.5)
+        # Çakışma kuralı (events_between ile aynı)
+        self.assertEqual([r["id"] for r in self.db.alerts_between(4000, 9000)], [b, a])
+        self.assertEqual([r["id"] for r in self.db.alerts_between(5000, 9000)], [b])
+        # Sarkan: son ölçümden sonra başlayan başlangıçla, öncekiler son ölçümle kapanır.
+        c = self.db.open_alert("host", "cpu_psi", "k", "red", 3000, 1.0, 1.0)
+        d = self.db.open_alert("nic", "rx_drop", "k", "red", 9000, 1.0, 1.0)
+        self.db.insert_measurements([_row(7000, tid)])
+        self.assertEqual(self.db.close_dangling_alerts(), 3)       # b, c, d açıktı
+        ends = {r["id"]: r["end_ms"] for r in self.db.alerts_between(0, 10**6)}
+        self.assertEqual(ends, {a: 4500, b: 7000, c: 7000, d: 9000})
+        self.assertEqual(self.db.close_dangling_alerts(), 0)
+
+    def test_alert_level_is_checked(self):
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.open_alert("main", "rtt_ms", "k", "orange", 1000, 1.0, 1.0)
+
+    def test_dangling_alert_without_measurements_uses_start(self):
+        self.db.open_alert("main", "rtt_ms", "k", "red", 1000, 1.0, 1.0)
+        self.assertEqual(self.db.close_dangling_alerts(), 1)
+        self.assertEqual(self.db.alerts_between(0, 10_000)[0]["end_ms"], 1000)
+
+    def test_route_trace_roundtrip_with_hops(self):
+        from types import SimpleNamespace as H
+        hops = [H(hop=1, addr="192.168.1.1", rtt_ms=1.2, loss_pct=0.0),
+                H(hop=2, addr=None, rtt_ms=None, loss_pct=100.0),
+                H(hop=3, addr="203.0.113.9", rtt_ms=18.5, loss_pct=0.0)]
+        t1 = self.db.insert_route_trace(1000, "Discord", "gateway.discord.gg", "connected",
+                                        "periodic", True, hops)
+        t2 = self.db.insert_route_trace(2000, "Cloudflare", "1.1.1.1", "disconnected",
+                                        "alert", False, [])
+        self.db.insert_route_trace(99_000, "Discord", "gateway.discord.gg", "connected",
+                                   "periodic", True, hops[:1])
+        rows = self.db.route_traces_between(0, 10_000)
+        self.assertEqual([r["id"] for r in rows], [t1, t2])        # eskiden yeniye
+        first = rows[0]
+        self.assertEqual((first["ts_ms"], first["label"], first["host"], first["warp"],
+                          first["trigger"], first["reached"]),
+                         (1000, "Discord", "gateway.discord.gg", "connected", "periodic", 1))
+        self.assertEqual([(h["hop"], h["addr"], h["rtt_ms"], h["loss_pct"]) for h in first["hops"]],
+                         [(1, "192.168.1.1", 1.2, 0.0), (2, None, None, 100.0),
+                          (3, "203.0.113.9", 18.5, 0.0)])
+        self.assertEqual((rows[1]["reached"], rows[1]["hops"]), (0, []))
+        only = self.db.route_traces_between(0, 10_000, label="Cloudflare")
+        self.assertEqual([r["id"] for r in only], [t2])
+        view = self.db.conn.execute(
+            "SELECT trace_id, hop, addr, label, trigger FROM v_route_hops "
+            "WHERE trace_id = ? ORDER BY hop", (t1,)).fetchall()
+        self.assertEqual(view[0], (t1, 1, "192.168.1.1", "Discord", "periodic"))
+        self.assertEqual(len(view), 3)
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.insert_route_trace(3000, "x", "h", "connected", "manual", True, [])
+        self.assertEqual(self.count("route_traces"), 3)           # başarısız ekleme iz bırakmaz
+
+    def test_create_report_unique_per_hour(self):
+        hour = 1_700_000_000_000 - 1_700_000_000_000 % 3_600_000
+        first = self.db.create_report(hour, "pending", {"n": 1})
+        self.assertIsInstance(first, int)
+        self.assertIsNone(self.db.create_report(hour, "pending", {"n": 2}))
+        self.assertIsNone(self.db.create_report(hour, "quiet", None))
+        self.assertEqual(self.count("ai_reports"), 1)
+        other = self.db.create_report(hour + 3_600_000, "quiet", None)
+        self.assertNotEqual(other, first)
+        [row] = [r for r in self.db.reports_between(hour, hour) if r["id"] == first]
+        self.assertEqual((row["status"], row["payload"], row["hour_start_ms"]),
+                         ("pending", {"n": 1}, hour))
+        self.assertTrue(row["hour_local"])
+
+    def test_report_lifecycle(self):
+        H = 3_600_000
+        base = 100 * H
+        r1 = self.db.create_report(base, "pending", {"saat": 1})
+        r2 = self.db.create_report(base + H, "pending", {"saat": 2})
+        r3 = self.db.create_report(base + 2 * H, "quiet", None)
+        r4 = self.db.create_report(base + 3 * H, "pending", {"saat": 4})
+        self.assertEqual([r["id"] for r in self.db.pending_reports()], [r1, r2, r4])
+        self.assertEqual(self.db.pending_reports()[0]["payload"], {"saat": 1})
+        self.db.insert_ai_attempt(r1, 5000, "groq", "model-a", "quota", 1200, None, None,
+                                  {"retry_after_s": 30})
+        self.db.insert_ai_attempt(r1, 6000, "gemini", "model-b", "ok", 900, 1500, 300,
+                                  {"remaining": 10})
+        attempts = self.db.conn.execute(
+            "SELECT report_id, ts_ms, provider, model, outcome, duration_ms, tokens_in, "
+            "tokens_out, rate_info FROM ai_attempts ORDER BY ts_ms").fetchall()
+        self.assertEqual(attempts[0][:8], (r1, 5000, "groq", "model-a", "quota", 1200, None, None))
+        self.assertEqual(json.loads(attempts[0][8]), {"retry_after_s": 30})
+        self.assertEqual(attempts[1][6:8], (1500, 300))
+        self.db.complete_report(r1, "gemini", "model-b", {"genel": "iyi"}, "good", "Her şey yolunda")
+        self.db.fail_report(r2, "değerlendirilemedi")
+        self.assertEqual([r["id"] for r in self.db.pending_reports()], [r4])
+        done = {r["id"]: r for r in self.db.reports_between(base, base + 10 * H)}
+        self.assertEqual((done[r1]["status"], done[r1]["provider"], done[r1]["model"],
+                          done[r1]["response"], done[r1]["overall"], done[r1]["summary"]),
+                         ("done", "gemini", "model-b", {"genel": "iyi"}, "good",
+                          "Her şey yolunda"))
+        self.assertEqual((done[r2]["status"], done[r2]["fail_reason"]),
+                         ("failed", "değerlendirilemedi"))
+        self.assertEqual(done[r3]["status"], "quiet")
+        self.assertTrue(done[r1]["local_time"])
+        # En yeni, quiet hariç; bekleyen de sayılır.
+        self.assertEqual(self.db.latest_report()["id"], r4)
+        self.db.fail_report(r4, "x")
+        self.assertEqual(self.db.latest_report()["id"], r4)
+        self.assertEqual(self.db.report_hours_since(base + H), {base + H, base + 2 * H, base + 3 * H})
+        self.assertEqual(self.db.report_hours_since(base + 4 * H), set())
+        self.assertEqual([r["id"] for r in self.db.reports_between(base + H, base + 2 * H)],
+                         [r2, r3])                                  # eskiden yeniye
+
+    def test_latest_report_none_when_only_quiet(self):
+        self.assertIsNone(self.db.latest_report())
+        self.db.create_report(1000, "quiet", None)
+        self.assertIsNone(self.db.latest_report())
+
+    def test_pcap_snapshot_roundtrip(self):
+        alert = self.db.open_alert("main", "rtt_ms", "k", "red", 1000, 1.0, 1.0)
+        pid = self.db.insert_pcap_snapshot(alert, 900, 1500, "kayit/a.pcap", "partial",
+                                           {"paket": 12, "kayip": 1})
+        self.db.insert_pcap_snapshot(None, 90_000, 91_000, "kayit/b.pcap", "none", {})
+        [row] = self.db.pcap_snapshots_between(0, 10_000)
+        self.assertEqual((row["id"], row["alert_id"], row["start_ms"], row["end_ms"], row["path"],
+                          row["status"], row["stats"]),
+                         (pid, alert, 900, 1500, "kayit/a.pcap", "partial",
+                          {"paket": 12, "kayip": 1}))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.insert_pcap_snapshot(None, 1, 2, "p", "weird", {})
+
+    def test_purge_covers_faz2_tables_and_keeps_return_pair(self):
+        from types import SimpleNamespace as H
+        tid = self.db.upsert_target("tcp", "1.2.3.4", 443, "A", "manual")
+        now = 100 * DAY_MS
+        old_m, new_m = now - 9 * DAY_MS, now - 1 * DAY_MS          # ölçüm süresi 7 gün
+        old_e, new_e = now - 100 * DAY_MS, now - 1 * DAY_MS        # olay süresi 90 gün
+        self.db.insert_measurements([_row(old_m, tid), _row(new_m, tid)])
+        ev = self.db.open_event(tid, "latency_ms", "red", old_e, 1.0, 1.0, "")
+        self.db.close_event(ev, old_e + 1000)
+        self.db.insert_game_flow([GameFlowRow(old_m, tid), GameFlowRow(new_m, tid)])
+        for ts in (old_m, new_m):
+            self.db.insert_host_sample(H(
+                ts_ms=ts, iface="x", cpu_psi=0, mem_psi=0, io_psi=0, rx_bps=0, tx_bps=0, rx_err=0,
+                rx_drop=0, tx_err=0, tx_drop=0, game_cpu_pct=0, game_state="R", gpu_util_pct=0,
+                gpu_temp_c=0, gpu_clock_mhz=0))
+        hop = [H(hop=1, addr="a", rtt_ms=1.0, loss_pct=0.0)]
+        old_trace = self.db.insert_route_trace(old_m, "L", "h", "connected", "periodic", True, hop)
+        new_trace = self.db.insert_route_trace(new_m, "L", "h", "connected", "periodic", True, hop)
+        self.db.insert_pcap_snapshot(None, old_m, old_m + 10, "o", "full", {})
+        self.db.insert_pcap_snapshot(None, new_m, new_m + 10, "n", "full", {})
+        old_alert = self.db.open_alert("main", "rtt_ms", "k", "red", old_e, 1.0, 1.0)
+        self.db.close_alert(old_alert, old_e + 1000)
+        new_alert = self.db.open_alert("main", "rtt_ms", "k", "red", new_e, 1.0, 1.0)
+        self.db.close_alert(new_alert, new_e + 1000)
+        open_alert = self.db.open_alert("host", "cpu_psi", "k", "red", old_e, 1.0, 1.0)
+        old_report = self.db.create_report(old_e, "failed", None)
+        new_report = self.db.create_report(new_e, "pending", {"x": 1})
+        self.db.insert_ai_attempt(old_report, old_e + 5, "p", "m", "quota", 1, None, None, {})
+        self.db.insert_ai_attempt(new_report, new_e + 5, "p", "m", "ok", 1, 1, 1, {})
+        result = self.db.purge_old(now, 7, 90)
+        self.assertEqual(result, (1, 1))                            # Faz 1 dönüş çifti aynı
+        self.assertEqual(self.count("game_flow"), 1)
+        self.assertEqual(self.count("host_samples"), 1)
+        self.assertEqual([r["id"] for r in self.db.route_traces_between(0, 10**13)], [new_trace])
+        self.assertEqual(self.count("route_hops"), 1)
+        self.assertEqual(self.db.conn.execute("SELECT trace_id FROM route_hops").fetchone()[0],
+                         new_trace)
+        self.assertEqual([r["path"] for r in self.db.pcap_snapshots_between(0, 10**13)], ["n"])
+        left = {r["id"] for r in self.db.alerts_between(0, 10**13)}
+        self.assertEqual(left, {new_alert, open_alert})             # açık uyarı silinmez
+        self.assertEqual(self.count("ai_reports"), 1)
+        self.assertEqual(self.db.conn.execute("SELECT id FROM ai_reports").fetchone()[0], new_report)
+        self.assertEqual(self.count("ai_attempts"), 1)
+        self.assertEqual(self.db.conn.execute("SELECT report_id FROM ai_attempts").fetchone()[0],
+                         new_report)
+        self.assertGreater(self.db.last_purge_faz2, 0)
+        self.db.purge_old(now, 7, 90)
+        self.assertEqual(self.db.last_purge_faz2, 0)               # her çağrıda sıfırlanır
 
 
 if __name__ == "__main__":

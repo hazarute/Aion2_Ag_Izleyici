@@ -1181,8 +1181,8 @@ class DatabaseDocTest(unittest.TestCase):
         import tempfile
         from pathlib import Path
         from aion2_ag_izleyici.db import SCHEMA_VERSION, Database
-        self.assertEqual(SCHEMA_VERSION, 2)
-        self.assertIn("şu an `2`", self.text)
+        self.assertEqual(SCHEMA_VERSION, 3)
+        self.assertIn("şu an `3`", self.text)
         doc = self._doc_schema_connection()
         with tempfile.TemporaryDirectory() as tmp:
             db = Database(Path(tmp) / "izleyici.db")
@@ -1190,7 +1190,10 @@ class DatabaseDocTest(unittest.TestCase):
                 query = ("SELECT type, name FROM sqlite_master "
                          "WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name")
                 self.assertEqual(doc.execute(query).fetchall(), db.conn.execute(query).fetchall())
-                for relation in ("diagnostics", "v_diagnostics"):
+                for relation in ("diagnostics", "v_diagnostics", "game_flow", "host_samples",
+                                 "alerts", "v_alerts", "route_traces", "route_hops",
+                                 "v_route_hops", "ai_reports", "v_ai_reports", "ai_attempts",
+                                 "pcap_snapshots"):
                     self.assertEqual(
                         doc.execute(f"PRAGMA table_info({relation})").fetchall(),
                         db.conn.execute(f"PRAGMA table_info({relation})").fetchall(), relation)

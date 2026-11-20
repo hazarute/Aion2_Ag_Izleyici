@@ -11,12 +11,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterable, Iterator, Optional, Sequence
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 log = logging.getLogger("aion2_ag_izleyici")
 
 EVIDENCE_MAX_BYTES = 4096
-_BACKUP_SUFFIX = ".v1-yedek"
 
 _DAY_MS = 86_400_000
 _PAGE_SIZE = 5000
@@ -57,6 +56,53 @@ _DIAG_STATEMENTS = (
     "FROM diagnostics d",
 )
 
+# Sürüm 3'te eklenenler (yalnızca ekleme; Faz 1 tablolarına dokunulmaz). Göç bunları tek işlemde çalıştırır.
+_FAZ2_STATEMENTS = (
+    "CREATE TABLE IF NOT EXISTS game_flow (id INTEGER PRIMARY KEY, ts_ms INTEGER, "
+    "target_id INTEGER REFERENCES targets(id), bytes_in INTEGER, bytes_out INTEGER, "
+    "in_bps REAL, out_bps REAL, lastsnd_ms INTEGER, minrtt_ms REAL, delivery_bps REAL)",
+    "CREATE INDEX IF NOT EXISTS idx_game_flow_ts ON game_flow (ts_ms)",
+    "CREATE TABLE IF NOT EXISTS host_samples (id INTEGER PRIMARY KEY, ts_ms INTEGER, "
+    "iface TEXT, cpu_psi REAL, mem_psi REAL, io_psi REAL, rx_bps REAL, tx_bps REAL, "
+    "rx_err INTEGER, rx_drop INTEGER, tx_err INTEGER, tx_drop INTEGER, game_cpu_pct REAL, "
+    "game_state TEXT, gpu_util_pct REAL, gpu_temp_c REAL, gpu_clock_mhz REAL)",
+    "CREATE INDEX IF NOT EXISTS idx_host_samples_ts ON host_samples (ts_ms)",
+    "CREATE TABLE IF NOT EXISTS alerts (id INTEGER PRIMARY KEY, layer TEXT NOT NULL, "
+    "metric TEXT NOT NULL, key TEXT NOT NULL, "
+    "level TEXT NOT NULL CHECK (level IN ('yellow','red')), start_ms INTEGER, end_ms INTEGER, "
+    "start_local TEXT, end_local TEXT, worst_value REAL, threshold REAL, target_id INTEGER, "
+    "detail TEXT NOT NULL DEFAULT '')",
+    "CREATE INDEX IF NOT EXISTS idx_alerts_start ON alerts (start_ms)",
+    "CREATE TABLE IF NOT EXISTS route_traces (id INTEGER PRIMARY KEY, ts_ms INTEGER, "
+    "label TEXT, host TEXT, warp TEXT, "
+    "trigger TEXT CHECK (trigger IN ('periodic','alert')), reached INTEGER)",
+    "CREATE TABLE IF NOT EXISTS route_hops (trace_id INTEGER REFERENCES route_traces(id), "
+    "hop INTEGER, addr TEXT, rtt_ms REAL, loss_pct REAL)",
+    "CREATE INDEX IF NOT EXISTS idx_route_traces_ts ON route_traces (ts_ms)",
+    "CREATE INDEX IF NOT EXISTS idx_route_hops_trace ON route_hops (trace_id)",
+    "CREATE TABLE IF NOT EXISTS ai_reports (id INTEGER PRIMARY KEY, "
+    "hour_start_ms INTEGER NOT NULL UNIQUE, hour_local TEXT, status TEXT NOT NULL, "
+    "created_ms INTEGER, updated_ms INTEGER, payload TEXT, response TEXT, provider TEXT, "
+    "model TEXT, overall TEXT, summary TEXT, fail_reason TEXT)",
+    "CREATE TABLE IF NOT EXISTS ai_attempts (id INTEGER PRIMARY KEY, "
+    "report_id INTEGER REFERENCES ai_reports(id), ts_ms INTEGER, provider TEXT, "
+    "model TEXT, outcome TEXT, duration_ms INTEGER, tokens_in INTEGER, tokens_out INTEGER, "
+    "rate_info TEXT)",
+    "CREATE TABLE IF NOT EXISTS pcap_snapshots (id INTEGER PRIMARY KEY, alert_id INTEGER, "
+    "start_ms INTEGER, end_ms INTEGER, path TEXT, "
+    "status TEXT CHECK (status IN ('full','partial','none')), stats TEXT)",
+    "CREATE VIEW IF NOT EXISTS v_alerts AS SELECT a.*, "
+    "CASE WHEN a.end_ms IS NULL THEN NULL ELSE (a.end_ms - a.start_ms) / 1000.0 END AS duration_s "
+    "FROM alerts a",
+    "CREATE VIEW IF NOT EXISTS v_ai_reports AS SELECT r.*, "
+    "datetime(r.hour_start_ms/1000, 'unixepoch', 'localtime') AS local_time, "
+    "datetime(r.created_ms/1000, 'unixepoch', 'localtime') AS created_local FROM ai_reports r",
+    "CREATE VIEW IF NOT EXISTS v_route_hops AS SELECT h.trace_id, t.ts_ms, "
+    "datetime(t.ts_ms/1000, 'unixepoch', 'localtime') AS local_time, t.label, t.host, t.warp, "
+    "t.trigger, t.reached, h.hop, h.addr, h.rtt_ms, h.loss_pct "
+    "FROM route_hops h JOIN route_traces t ON t.id = h.trace_id",
+)
+
 _MEASUREMENT_COLUMNS = (
     "ts_ms, target_id, ok, rtt_ms, jitter_ms, loss_pct, warp, tier, idle, "
     "rttvar_ms, retrans_total, data_segs_out, lastrcv_ms"
@@ -78,6 +124,26 @@ class MeasurementRow:
     retrans_total: Optional[int] = None
     data_segs_out: Optional[int] = None
     lastrcv_ms: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class GameFlowRow:
+    ts_ms: int
+    target_id: int
+    bytes_in: Optional[int] = None
+    bytes_out: Optional[int] = None
+    in_bps: Optional[float] = None
+    out_bps: Optional[float] = None
+    lastsnd_ms: Optional[int] = None
+    minrtt_ms: Optional[float] = None
+    delivery_bps: Optional[float] = None
+
+
+_GAME_FLOW_FIELDS = ("ts_ms", "target_id", "bytes_in", "bytes_out", "in_bps", "out_bps",
+                     "lastsnd_ms", "minrtt_ms", "delivery_bps")
+_HOST_SAMPLE_FIELDS = ("ts_ms", "iface", "cpu_psi", "mem_psi", "io_psi", "rx_bps", "tx_bps",
+                       "rx_err", "rx_drop", "tx_err", "tx_drop", "game_cpu_pct", "game_state",
+                       "gpu_util_pct", "gpu_temp_c", "gpu_clock_mhz")
 
 
 def _local_iso(ms: int) -> str:
@@ -129,12 +195,13 @@ def _encode_evidence(evidence) -> str:
     return dump({"kisaltildi": True})
 
 
-def _backup_target(db_path: Path) -> Path:
-    """Var olan bir yedeğin üzerine yazmayan ilk ad: .v1-yedek, .v1-yedek.2, ..."""
-    candidate = db_path.with_name(db_path.name + _BACKUP_SUFFIX)
+def _backup_target(db_path: Path, from_version: int) -> Path:
+    """Var olan bir yedeğin üzerine yazmayan ilk ad: .v{N}-yedek, .v{N}-yedek.2, ..."""
+    suffix = f".v{from_version}-yedek"
+    candidate = db_path.with_name(db_path.name + suffix)
     number = 2
     while candidate.exists():
-        candidate = db_path.with_name(f"{db_path.name}{_BACKUP_SUFFIX}.{number}")
+        candidate = db_path.with_name(f"{db_path.name}{suffix}.{number}")
         number += 1
     return candidate
 
@@ -149,12 +216,12 @@ def _verify_backup(path: Path) -> None:
         conn.close()
 
 
-def _make_backup(source: sqlite3.Connection, db_path: Path) -> Path:
+def _make_backup(source: sqlite3.Connection, db_path: Path, from_version: int) -> Path:
     """Tutarlı yedeği (WAL ile uyumlu) geçici adla yazar, doğrular, sonra son adına taşır.
 
     Hata olursa ne yedek ne de yarım dosya kalır.
     """
-    final = _backup_target(db_path)
+    final = _backup_target(db_path, from_version)
     part = final.with_name(final.name + ".part")
     part.unlink(missing_ok=True)
     try:
@@ -182,7 +249,9 @@ class Database:
         self.path = path
         self._lock = threading.Lock()
         self.last_purge_diagnostics = 0
+        self.last_purge_faz2 = 0
         self.diagnostics_enabled = True
+        self.faz2_enabled = True
         self.conn = sqlite3.connect(str(path), check_same_thread=False)
         try:
             with self._lock:
@@ -192,7 +261,7 @@ class Database:
             raise
 
     def _prepare(self) -> None:
-        """Sürümü okur; gerekirse (yalnızca v1 ise) yedekleyip v2'ye geçirir."""
+        """Sürümü okur; gerekirse (v1 / v2 ise) sürüm başına yedekleyip adım adım v3'e geçirir."""
         version = self.conn.execute("PRAGMA user_version").fetchone()[0]
         if version > SCHEMA_VERSION:
             raise DatabaseVersionError(
@@ -205,25 +274,36 @@ class Database:
         if version == 0 and has_data:
             version = 1          # sürüm yazılmamış ama eski tablolar var: v1 gibi ele alınır
         backed_up = True
-        if version == 1:
+        if version in (1, 2):
             # Hiçbir şeyi değiştirmeden önce tutarlı yedek; olmazsa şema değişmez.
-            try:
-                backup = _make_backup(self.conn, self.path)
-                log.info("Veritabanı yedeği alındı: %s", backup)
-            except Exception:
-                backed_up = False
-                log.exception("Veritabanı yedeği alınamadı; tanı günlüğü devre dışı, şema "
-                              "sürüm 1'de bırakıldı")
+            backed_up = self._backup_before_migration(version)
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
         if version == 0:
             self._create_fresh()
         elif version == 1:
-            if backed_up:
-                self._migrate_v1_to_v2()
+            if backed_up and self._migrate_v1_to_v2():
+                version = 2
+                backed_up = self._backup_before_migration(2)    # v2 → v3 için ayrı yedek
             else:
                 self.diagnostics_enabled = False
-        # version == 2: şema zaten güncel
+                self.faz2_enabled = False
+        if version == 2:
+            if backed_up:
+                self._migrate_v2_to_v3()
+            else:
+                self.faz2_enabled = False
+        # version == 3: şema zaten güncel
+
+    def _backup_before_migration(self, from_version: int) -> bool:
+        try:
+            backup = _make_backup(self.conn, self.path, from_version)
+        except Exception:
+            log.exception("Veritabanı yedeği alınamadı; şema sürüm %d'de bırakıldı, yeni "
+                          "özellikler devre dışı", from_version)
+            return False
+        log.info("Veritabanı yedeği alındı: %s", backup)
+        return True
 
     def _in_transaction(self, statements: Iterable[str], new_version: int) -> None:
         """Verilen deyimleri ve user_version'ı tek işlemde uygular; hata olursa geri alır."""
@@ -239,15 +319,28 @@ class Database:
 
     def _create_fresh(self) -> None:
         statements = [part.strip() for part in _SCHEMA.split(";") if part.strip()]
-        self._in_transaction(statements + list(_DIAG_STATEMENTS), SCHEMA_VERSION)
+        self._in_transaction(
+            statements + list(_DIAG_STATEMENTS) + list(_FAZ2_STATEMENTS), SCHEMA_VERSION)
 
-    def _migrate_v1_to_v2(self) -> None:
+    def _migrate_v1_to_v2(self) -> bool:
         try:
-            self._in_transaction(_DIAG_STATEMENTS, SCHEMA_VERSION)
+            self._in_transaction(_DIAG_STATEMENTS, 2)
         except Exception:
-            self.diagnostics_enabled = False
             log.exception("Veritabanı sürüm 2'ye geçirilemedi; sürüm 1'de kaldı, tanı "
                           "günlüğü devre dışı (ölçüm ve olaylar çalışmaya devam eder)")
+            return False
+        return True
+
+    def _migrate_v2_to_v3(self) -> bool:
+        try:
+            self._in_transaction(_FAZ2_STATEMENTS, 3)
+        except Exception:
+            self.faz2_enabled = False
+            log.exception("Veritabanı sürüm 3'e geçirilemedi; sürüm 2'de kaldı, genişletilmiş "
+                          "ölçüm, uyarı, yol takibi ve rapor özellikleri devre dışı (ölçüm, "
+                          "olaylar ve tanılar çalışmaya devam eder)")
+            return False
+        return True
 
     def get_schema_version(self) -> int:
         with self._lock:
@@ -510,6 +603,244 @@ class Database:
             )
             return _dicts(cur)
 
+    # --- Faz 2: akış, bilgisayar, uyarı, yol, rapor, paket -----------------
+
+    def _require_faz2(self) -> None:
+        if not self.faz2_enabled:
+            raise RuntimeError("Genişletilmiş ölçüm devre dışı (veritabanı sürüm 3'e geçirilemedi).")
+
+    def insert_game_flow(self, rows: Sequence[GameFlowRow]) -> None:
+        self._require_faz2()
+        data = [tuple(getattr(r, name) for name in _GAME_FLOW_FIELDS) for r in rows]
+        with self._lock, self.conn:
+            self.conn.executemany(
+                f"INSERT INTO game_flow ({', '.join(_GAME_FLOW_FIELDS)}) "
+                f"VALUES ({', '.join('?' * len(_GAME_FLOW_FIELDS))})", data)
+
+    def insert_host_sample(self, s) -> None:
+        """`s` bir HostSample'dır; yalnızca alan adları okunur (sütun adlarıyla aynı)."""
+        self._require_faz2()
+        values = tuple(getattr(s, name) for name in _HOST_SAMPLE_FIELDS)
+        with self._lock, self.conn:
+            self.conn.execute(
+                f"INSERT INTO host_samples ({', '.join(_HOST_SAMPLE_FIELDS)}) "
+                f"VALUES ({', '.join('?' * len(_HOST_SAMPLE_FIELDS))})", values)
+
+    # uyarılar
+
+    def open_alert(self, layer: str, metric: str, key: str, level: str, start_ms: int,
+                   value: Optional[float], threshold: Optional[float],
+                   target_id: Optional[int] = None, detail: str = "") -> int:
+        self._require_faz2()
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO alerts (layer, metric, key, level, start_ms, start_local, "
+                "worst_value, threshold, target_id, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (layer, metric, key, level, start_ms, _local_iso(start_ms), value, threshold,
+                 target_id, detail))
+            return cur.lastrowid
+
+    def update_alert(self, alert_id: int, *, level: Optional[str] = None,
+                     worst_value: Optional[float] = None,
+                     threshold: Optional[float] = None) -> None:
+        self._require_faz2()
+        wanted = {k: v for k, v in (("level", level), ("worst_value", worst_value),
+                                    ("threshold", threshold)) if v is not None}
+        if not wanted:
+            return
+        assignments = ", ".join(f"{column} = ?" for column in wanted)
+        with self._lock, self.conn:
+            self.conn.execute(f"UPDATE alerts SET {assignments} WHERE id = ?",
+                              (*wanted.values(), alert_id))
+
+    def close_alert(self, alert_id: int, end_ms: int) -> None:
+        self._require_faz2()
+        with self._lock, self.conn:
+            self.conn.execute("UPDATE alerts SET end_ms = ?, end_local = ? WHERE id = ?",
+                              (end_ms, _local_iso(end_ms), alert_id))
+
+    def close_dangling_alerts(self) -> int:
+        """Açık kalmış uyarıları en son ölçüm zamanıyla (ölçüm yoksa başlangıçla) kapatır."""
+        if not self.faz2_enabled:
+            return 0
+        with self._lock, self.conn:
+            last_ts = self.conn.execute("SELECT MAX(ts_ms) FROM measurements").fetchone()[0]
+            open_rows = self.conn.execute(
+                "SELECT id, start_ms FROM alerts WHERE end_ms IS NULL").fetchall()
+            for alert_id, start_ms in open_rows:
+                end_ms = start_ms if last_ts is None else max(start_ms, last_ts)
+                self.conn.execute("UPDATE alerts SET end_ms = ?, end_local = ? WHERE id = ?",
+                                  (end_ms, _local_iso(end_ms), alert_id))
+            return len(open_rows)
+
+    def alerts_between(self, from_ms: int, to_ms: int) -> list[dict]:
+        if not self.faz2_enabled:
+            return []
+        with self._lock:
+            cur = self.conn.execute(
+                "SELECT id, layer, metric, key, level, start_ms, end_ms, start_local, end_local, "
+                "worst_value, threshold, target_id, detail, duration_s FROM v_alerts "
+                "WHERE start_ms <= ? AND (end_ms IS NULL OR end_ms >= ?) "
+                "ORDER BY start_ms DESC, id DESC",
+                (to_ms, from_ms))
+            return _dicts(cur)
+
+    # yol takibi
+
+    def insert_route_trace(self, ts_ms: int, label: str, host: str, warp: str, trigger: str,
+                           reached: bool, hops: Sequence) -> int:
+        """Bir izi ve duraklarını tek işlemde yazar; `hops` öğeleri hop/addr/rtt_ms/loss_pct taşır."""
+        self._require_faz2()
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO route_traces (ts_ms, label, host, warp, trigger, reached) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (ts_ms, label, host, warp, trigger, int(reached)))
+            trace_id = cur.lastrowid
+            self.conn.executemany(
+                "INSERT INTO route_hops (trace_id, hop, addr, rtt_ms, loss_pct) "
+                "VALUES (?, ?, ?, ?, ?)",
+                [(trace_id, h.hop, h.addr, h.rtt_ms, h.loss_pct) for h in hops])
+            return trace_id
+
+    def route_traces_between(self, from_ms: int, to_ms: int,
+                             label: Optional[str] = None) -> list[dict]:
+        if not self.faz2_enabled:
+            return []
+        sql = ("SELECT id, ts_ms, label, host, warp, trigger, reached FROM route_traces "
+               "WHERE ts_ms BETWEEN ? AND ?")
+        params: list = [from_ms, to_ms]
+        if label is not None:
+            sql += " AND label = ?"
+            params.append(label)
+        sql += " ORDER BY ts_ms, id"
+        with self._lock:
+            traces = _dicts(self.conn.execute(sql, params))
+            for trace in traces:
+                trace["hops"] = _dicts(self.conn.execute(
+                    "SELECT hop, addr, rtt_ms, loss_pct FROM route_hops WHERE trace_id = ? "
+                    "ORDER BY hop", (trace["id"],)))
+        return traces
+
+    # yapay zekâ raporları
+
+    @staticmethod
+    def _decode_report(row: dict) -> dict:
+        for key in ("payload", "response"):
+            if row.get(key) is not None:
+                row[key] = json.loads(row[key])
+        return row
+
+    def create_report(self, hour_start_ms: int, status: str,
+                      payload: Optional[dict]) -> Optional[int]:
+        """O saat için satır yoksa açar ve kimliğini döner; varsa hiçbir şey yazmaz ve None döner."""
+        self._require_faz2()
+        now_ms = int(time.time() * 1000)
+        text = None if payload is None else json.dumps(payload, ensure_ascii=False)
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                "INSERT OR IGNORE INTO ai_reports (hour_start_ms, hour_local, status, created_ms, "
+                "updated_ms, payload) VALUES (?, ?, ?, ?, ?, ?)",
+                (hour_start_ms, _local_iso(hour_start_ms), status, now_ms, now_ms, text))
+            return cur.lastrowid if cur.rowcount else None
+
+    _REPORT_COLUMNS = ("id, hour_start_ms, hour_local, local_time, status, created_ms, created_local, "
+                       "updated_ms, payload, response, provider, model, overall, summary, "
+                       "fail_reason")
+
+    def pending_reports(self) -> list[dict]:
+        if not self.faz2_enabled:
+            return []
+        with self._lock:
+            rows = _dicts(self.conn.execute(
+                f"SELECT {self._REPORT_COLUMNS} FROM v_ai_reports WHERE status = 'pending' "
+                "ORDER BY hour_start_ms, id"))
+        return [self._decode_report(r) for r in rows]
+
+    def complete_report(self, report_id: int, provider: str, model: str, response: dict,
+                        overall: str, summary: str) -> None:
+        self._require_faz2()
+        with self._lock, self.conn:
+            self.conn.execute(
+                "UPDATE ai_reports SET status = 'done', provider = ?, model = ?, response = ?, "
+                "overall = ?, summary = ?, fail_reason = NULL, updated_ms = ? WHERE id = ?",
+                (provider, model, json.dumps(response, ensure_ascii=False), overall, summary,
+                 int(time.time() * 1000), report_id))
+
+    def fail_report(self, report_id: int, reason: str) -> None:
+        self._require_faz2()
+        with self._lock, self.conn:
+            self.conn.execute(
+                "UPDATE ai_reports SET status = 'failed', fail_reason = ?, updated_ms = ? "
+                "WHERE id = ?", (reason, int(time.time() * 1000), report_id))
+
+    def insert_ai_attempt(self, report_id: int, ts_ms: int, provider: str, model: str,
+                          outcome: str, duration_ms: Optional[int], tokens_in: Optional[int],
+                          tokens_out: Optional[int], rate_info: dict) -> None:
+        self._require_faz2()
+        with self._lock, self.conn:
+            self.conn.execute(
+                "INSERT INTO ai_attempts (report_id, ts_ms, provider, model, outcome, "
+                "duration_ms, tokens_in, tokens_out, rate_info) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (report_id, ts_ms, provider, model, outcome, duration_ms, tokens_in, tokens_out,
+                 json.dumps(rate_info, ensure_ascii=False)))
+
+    def latest_report(self) -> Optional[dict]:
+        """`quiet` dışındaki en yeni saatin raporu; yoksa None."""
+        if not self.faz2_enabled:
+            return None
+        with self._lock:
+            rows = _dicts(self.conn.execute(
+                f"SELECT {self._REPORT_COLUMNS} FROM v_ai_reports WHERE status != 'quiet' "
+                "ORDER BY hour_start_ms DESC, id DESC LIMIT 1"))
+        return self._decode_report(rows[0]) if rows else None
+
+    def reports_between(self, from_ms: int, to_ms: int) -> list[dict]:
+        """Başlangıç saati [from_ms, to_ms] içinde olan raporlar, eskiden yeniye."""
+        if not self.faz2_enabled:
+            return []
+        with self._lock:
+            rows = _dicts(self.conn.execute(
+                f"SELECT {self._REPORT_COLUMNS} FROM v_ai_reports "
+                "WHERE hour_start_ms BETWEEN ? AND ? ORDER BY hour_start_ms, id",
+                (from_ms, to_ms)))
+        return [self._decode_report(r) for r in rows]
+
+    def report_hours_since(self, since_ms: int) -> set[int]:
+        """`since_ms` ve sonrasında satırı olan (her durumdaki) rapor saatlerinin başlangıçları."""
+        if not self.faz2_enabled:
+            return set()
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT hour_start_ms FROM ai_reports WHERE hour_start_ms >= ?",
+                (since_ms,)).fetchall()
+        return {r[0] for r in rows}
+
+    # paket kaydı
+
+    def insert_pcap_snapshot(self, alert_id: Optional[int], start_ms: int, end_ms: int,
+                             path: str, status: str, stats: dict) -> int:
+        self._require_faz2()
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO pcap_snapshots (alert_id, start_ms, end_ms, path, status, stats) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (alert_id, start_ms, end_ms, path, status, json.dumps(stats, ensure_ascii=False)))
+            return cur.lastrowid
+
+    def pcap_snapshots_between(self, from_ms: int, to_ms: int) -> list[dict]:
+        """Aralıkla kesişen anlık görüntüler, eskiden yeniye; `stats` çözülmüş sözlüktür."""
+        if not self.faz2_enabled:
+            return []
+        with self._lock:
+            rows = _dicts(self.conn.execute(
+                "SELECT id, alert_id, start_ms, end_ms, path, status, stats FROM pcap_snapshots "
+                "WHERE start_ms <= ? AND end_ms >= ? ORDER BY start_ms, id", (to_ms, from_ms)))
+        for row in rows:
+            if row["stats"] is not None:
+                row["stats"] = json.loads(row["stats"])
+        return rows
+
     # --- ayarlar ----------------------------------------------------------
 
     def get_setting_blob(self) -> dict:
@@ -541,12 +872,40 @@ class Database:
             ).rowcount
             # Tanılar olay saklama süresine tabidir; sayıları dönüş çiftine eklenmez.
             self.last_purge_diagnostics = 0
+            self.last_purge_faz2 = 0
             if self.diagnostics_enabled:
                 self.last_purge_diagnostics = self.conn.execute(
                     "DELETE FROM diagnostics WHERE end_ms IS NOT NULL AND end_ms < ?",
                     (now_ms - event_days * _DAY_MS,),
                 ).rowcount
+            if self.faz2_enabled:
+                self.last_purge_faz2 = self._purge_faz2(
+                    now_ms - measurement_days * _DAY_MS, now_ms - event_days * _DAY_MS)
         return m, e
+
+    def _purge_faz2(self, measurement_cutoff: int, event_cutoff: int) -> int:
+        """Faz 2 tablolarını siler (kilit ve işlem çağıranda); toplam silinen satır sayısını döner.
+
+        game_flow, host_samples, yol izleri ve paket anlık görüntüleri ölçüm süresine;
+        uyarılar, raporlar ve rapor denemeleri olay süresine tabidir.
+        """
+        c = self.conn
+        total = 0
+        total += c.execute("DELETE FROM game_flow WHERE ts_ms < ?", (measurement_cutoff,)).rowcount
+        total += c.execute("DELETE FROM host_samples WHERE ts_ms < ?", (measurement_cutoff,)).rowcount
+        total += c.execute("DELETE FROM route_hops WHERE trace_id IN "
+                           "(SELECT id FROM route_traces WHERE ts_ms < ?)",
+                           (measurement_cutoff,)).rowcount
+        total += c.execute("DELETE FROM route_traces WHERE ts_ms < ?", (measurement_cutoff,)).rowcount
+        total += c.execute("DELETE FROM pcap_snapshots WHERE end_ms < ?",
+                           (measurement_cutoff,)).rowcount
+        total += c.execute("DELETE FROM alerts WHERE end_ms IS NOT NULL AND end_ms < ?",
+                           (event_cutoff,)).rowcount
+        total += c.execute("DELETE FROM ai_reports WHERE hour_start_ms < ?",
+                           (event_cutoff,)).rowcount
+        total += c.execute("DELETE FROM ai_attempts WHERE ts_ms < ? OR report_id NOT IN "
+                           "(SELECT id FROM ai_reports)", (event_cutoff,)).rowcount
+        return total
 
     def close(self) -> None:
         with self._lock:

@@ -6,8 +6,8 @@ Bu belge, Aion 2 Ağ İzleyici'nin ölçüm kayıtlarını tutan SQLite veritaba
 
 - Varsayılan yol: `~/.local/share/aion2-ag-izleyici/izleyici.db` (`XDG_DATA_HOME` ayarlıysa `$XDG_DATA_HOME/aion2-ag-izleyici/izleyici.db`).
 - `AG_IZLEYICI_DB` ortam değişkeni ayarlıysa veritabanı o yoldadır.
-- Şema sürümü `PRAGMA user_version` ile okunur; şu an `2`. (Sürüm 2, `diagnostics` tablosunu ve `v_diagnostics` görünümünü ekler; eski tablolar değişmedi.)
-- Eski sürümden (1) geçişte uygulama önce veritabanının yedeğini alır; ayrıntı aşağıdaki "Yedek dosyası" bölümünde.
+- Şema sürümü `PRAGMA user_version` ile okunur; şu an `3`. (Sürüm 2, `diagnostics` tablosunu ve `v_diagnostics` görünümünü ekler; sürüm 3, Faz 2 tablolarını ekler: `game_flow`, `host_samples`, `alerts`, `route_traces`, `route_hops`, `ai_reports`, `ai_attempts`, `pcap_snapshots` ve `v_alerts`, `v_ai_reports`, `v_route_hops` görünümleri. Eski tablolar hiçbir sürümde değişmedi; şema değişiklikleri yalnızca ekleme yapar.)
+- Eski sürümden (1 ya da 2) geçişte uygulama önce veritabanının yedeğini alır; ayrıntı aşağıdaki "Yedek dosyası" bölümünde.
 
 ## Uygulama açıkken okumak güvenlidir
 
@@ -19,21 +19,24 @@ sqlite3 -readonly ~/.local/share/aion2-ag-izleyici/izleyici.db
 
 Uygulama dosyanın yanında `izleyici.db-wal` ve `izleyici.db-shm` dosyalarını da tutar; bunları silmeyin ve veritabanı dosyasını başka yere kopyalarken üçünü birlikte kopyalayın.
 
-## Yedek dosyası (sürüm 1'den geçişte)
+## Yedek dosyası (eski sürümden geçişte)
 
-Uygulama, sürüm 1 şemalı bir veritabanını ilk kez açtığında **hiçbir şeyi değiştirmeden önce** veritabanının tutarlı bir kopyasını aynı klasöre `izleyici.db.v1-yedek` adıyla yazar (SQLite'ın kendi yedekleme işlevi kullanılır, WAL kipiyle uyumludur). Sonra tek bir işlemde `diagnostics` tablosunu, indeksini ve görünümünü ekler ve sürümü `2` yapar.
+Uygulama, eski şemalı bir veritabanını ilk kez açtığında **hiçbir şeyi değiştirmeden önce** veritabanının tutarlı bir kopyasını aynı klasöre yazar (SQLite'ın kendi yedekleme işlevi kullanılır, WAL kipiyle uyumludur). Her sürüm adımının kendi yedeği vardır:
 
-- Aynı adlı bir dosya zaten varsa üzerine yazılmaz; yedek `izleyici.db.v1-yedek.2`, `.3`, ... adıyla alınır.
+- Sürüm 1 şemalı veritabanı: `izleyici.db.v1-yedek` alınır, sonra tek bir işlemde `diagnostics` tablosu, indeksi ve görünümü eklenir ve sürüm `2` yapılır.
+- Sürüm 2 şemalı veritabanı (sürüm 1'den yükseltilen dahil): `izleyici.db.v2-yedek` alınır, sonra tek bir işlemde Faz 2 tabloları, indeksleri ve görünümleri eklenir ve sürüm `3` yapılır. Sürüm 1'den gelen bir veritabanında ikisi de oluşur (`.v1-yedek` eski haliyle, `.v2-yedek` sürüm 2'ye geçmiş haliyle).
+
+- Aynı adlı bir dosya zaten varsa üzerine yazılmaz; yedek `izleyici.db.v1-yedek.2`, `.3`, ... (ya da `izleyici.db.v2-yedek.2`, ...) adıyla alınır.
 - Yedek dosyası kendi içinde tamdır (yanında `-wal` dosyası olmaz) ve `sqlite3 -readonly` ile açılıp bakılabilir. Uygulama onu bir daha silmez ya da değiştirmez.
-- Yedek yalnızca sürüm 1'den yükseltmede alınır. Yepyeni (boş) bir veritabanı doğrudan sürüm 2 olarak açılır ve yedek alınmaz; sürüm 2'ye geçmiş bir veritabanı sonraki açılışlarda yeniden yedeklenmez.
-- Yedek ya da geçiş başarısız olursa veritabanı sürüm 1'de kalır, hata günlüğe (`izleyici.log`) yazılır ve uygulama çökmez: ölçüm ve olay kaydı çalışmaya devam eder, yalnızca tanı günlüğü kapalı kalır. Bir sonraki açılışta geçiş yeniden denenir (bu durumda yeni bir yedek, bir sonraki boş adla alınır). Yedek yarım yazılırsa silinir, yarım dosya kalmaz.
-- Veritabanı uygulamanın bildiğinden **daha yeni** bir sürümdeyse (`user_version` 2'den büyükse) uygulama onu açmaz, Türkçe bir hata verir ve dosyaya dokunmaz.
+- Yedek yalnızca yükseltmede alınır. Yepyeni (boş) bir veritabanı doğrudan sürüm 3 olarak açılır ve yedek alınmaz; sürüm 3'e geçmiş bir veritabanı sonraki açılışlarda yeniden yedeklenmez.
+- Yedek ya da geçiş başarısız olursa veritabanı o sürümde kalır (sürüm 1 ya da sürüm 2), hata günlüğe (`izleyici.log`) yazılır ve uygulama çökmez: ölçüm ve olay kaydı çalışmaya devam eder. Sürüm 1'de kalırsa tanı günlüğü ve Faz 2 özellikleri; sürüm 2'de kalırsa yalnızca Faz 2 özellikleri (genişletilmiş ölçüm, uyarılar, yol takibi, raporlar, paket kaydı) kapalı kalır. Bir sonraki açılışta geçiş yeniden denenir (bu durumda yeni bir yedek, bir sonraki boş adla alınır). Yedek yarım yazılırsa silinir, yarım dosya kalmaz.
+- Veritabanı uygulamanın bildiğinden **daha yeni** bir sürümdeyse (`user_version` 3'ten büyükse) uygulama onu açmaz, Türkçe bir hata verir ve dosyaya dokunmaz.
 
 ## Zaman bilgisi
 
 - `*_ms` sütunları Unix zamanıdır: 1970-01-01 UTC'den bu yana geçen **milisaniye**. Saat dilimi içermez.
 - `local_time` (görünümlerde), makinenin yerel saatidir ve `YYYY-MM-DD HH:MM:SS` biçimindedir. SQLite bunu sorgu çalıştığı anda makinenin saat diliminden hesaplar.
-- `events.start_local` / `events.end_local` olay yazıldığı andaki yerel saattir, saat dilimi farkıyla birlikte: `2026-11-19T00:56:03+03:00`. `diagnostics.start_local` / `end_local` aynı biçimdedir.
+- `events.start_local` / `events.end_local` olay yazıldığı andaki yerel saattir, saat dilimi farkıyla birlikte: `2026-11-19T00:56:03+03:00`. `diagnostics.start_local` / `end_local` ve `alerts.start_local` / `end_local` aynı biçimdedir.
 
 ## Tablolar
 
@@ -158,6 +161,114 @@ Aynı `code` için aynı anda en çok **bir** açık satır (`end_ms IS NULL`) b
 
 Uygulama beklenmedik biçimde kapanırsa açık kalan tanılar sonraki açılışta en son ölçüm zamanıyla kapatılır; uygulama Durdur'a basılınca ya da kapanırken açık tanılar son ölçüm turunun zamanıyla kapatılır.
 
+### Faz 2 tabloları (sürüm 3)
+
+Bu tablolar genişletilmiş ölçümü, uyarıları, yol takibini, yapay zekâ değerlendirmesini ve paket kaydı anlık görüntülerini tutar. Faz 1 tabloları ve davranışı değişmez. Sürüm 3'e geçilemediyse (bkz. "Yedek dosyası") bu tablolar hiç oluşmaz.
+
+#### `game_flow`: oyun bağlantısı akış sayaçları
+
+Oyun soketlerinden pasif okunan veri akışı; oyun bağlantısı başına ölçüm turlarında bir satır. Yeni bir ağ paketi gönderilmez.
+
+| Sütun | Anlamı |
+|---|---|
+| `id` | Satır kimliği. |
+| `ts_ms` | Örneğin zamanı. |
+| `target_id` | Oyun hedefi (`targets.id`). |
+| `bytes_in`, `bytes_out` | Soketin açılışından beri alınan ve gönderilen bayt (artan sayaç); okunamadıysa `NULL`. |
+| `in_bps`, `out_bps` | Alma ve gönderme hızı; bir önceki örnekle arasındaki sayaç farkından hesaplanır, hesaplanamadıysa `NULL`. |
+| `lastsnd_ms` | Bağlantıda son paketin gönderilmesinden bu yana geçen süre (ms). |
+| `minrtt_ms` | Çekirdeğin gördüğü en küçük RTT (ms). |
+| `delivery_bps` | Çekirdeğin tahmin ettiği teslim hızı (bit/sn). |
+
+#### `host_samples`: bilgisayarın kendi durumu
+
+Yerel okuyuculardan (`/proc`, `/sys`, varsa `nvidia-smi`) gelen örnek; yaklaşık 10 saniyede bir satır. Okunamayan alan `NULL` kalır.
+
+| Sütun | Anlamı |
+|---|---|
+| `id`, `ts_ms` | Satır kimliği ve örnek zamanı. |
+| `iface` | Ölçülen ağ arayüzünün adı. |
+| `cpu_psi`, `mem_psi`, `io_psi` | İşlemci, bellek ve disk baskısı (Linux PSI, "some avg10", yüzde). |
+| `rx_bps`, `tx_bps` | Arayüzün alma ve gönderme hızı (bit/sn). |
+| `rx_err`, `rx_drop`, `tx_err`, `tx_drop` | O örnekteki **artış** (bir önceki örnekle fark), toplam sayaç değil. |
+| `game_cpu_pct` | Oyun sürecinin işlemci kullanımı (yüzde); süreç yoksa `NULL`. |
+| `game_state` | Oyun sürecinin durumu (`R`, `S`, `D`, ...); süreç yoksa `NULL`. |
+| `gpu_util_pct`, `gpu_temp_c`, `gpu_clock_mhz` | Ekran kartı kullanımı (yüzde), sıcaklığı (°C) ve saati (MHz); kart okunamıyorsa `NULL`. |
+
+#### `alerts`: katmanlı uyarılar
+
+Faz 1 `events` tablosundan ayrı, her ağ katmanı için sarı ve kırmızı eşik aşımlarının kaydı. `events` tablosu ve olay listesi değişmez.
+
+| Sütun | Anlamı |
+|---|---|
+| `id` | Uyarı kimliği. |
+| `layer` | Katman: `main` (oyun ana bağlantısı), `router`, `internet`, `nic` (ağ arayüzü), `host` (bilgisayar), `route` (yol takibi). |
+| `metric` | Katmandaki ölçü adı (örn. `latency_ms`, `silence_ms`, `jitter_ms`, `loss_pct`, `errors_per_min`, `cpu_psi`, `gpu_temp_c`, `hop_increase_ms`). |
+| `key` | Aynı katmanda uyarıyı ayıran anahtar (örn. hedef ya da arayüz); uygulama aynı `(layer, metric, key)` için aynı anda en çok bir açık satır tutar. |
+| `level` | `yellow` ya da `red`; yalnızca bu iki değer yazılabilir. Uyarı sürerken seviye yükselebilir. |
+| `start_ms`, `end_ms` | Başlangıç ve bitiş; sürüyorsa `end_ms` `NULL`. |
+| `start_local`, `end_local` | Aynı anların yerel saat metni. |
+| `worst_value` | Uyarı boyunca görülen en kötü değer. |
+| `threshold` | Aşılan eşik. |
+| `target_id` | İlgili hedef (`targets.id`); hedefe bağlı olmayan katmanlarda `NULL`. |
+| `detail` | Serbest metin; boş olabilir. |
+
+Uygulama beklenmedik biçimde kapanırsa açık kalan uyarılar sonraki açılışta son ölçüm zamanıyla kapatılır (Faz 1 olaylarıyla aynı kural).
+
+#### `route_traces` ve `route_hops`: yol takibi
+
+Bir hedefe giden yolun anlık görüntüsü. `route_traces` her takip için bir satır; `route_hops` her durak için bir satır.
+
+| Sütun | Anlamı |
+|---|---|
+| `route_traces.id` | Takip kimliği. |
+| `route_traces.ts_ms` | Takibin zamanı. |
+| `route_traces.label`, `host` | Hedefin ekran adı ve adresi. |
+| `route_traces.warp` | Takip anında WARP durumu. |
+| `route_traces.trigger` | `periodic` (periyodik takip) ya da `alert` (kırmızı uyarı üzerine ek takip). |
+| `route_traces.reached` | `1` = hedefe ulaşıldı, `0` = ulaşılamadı. |
+| `route_hops.trace_id` | Hangi takip (`route_traces.id`). |
+| `route_hops.hop` | Durağın sırası (1'den başlar). |
+| `route_hops.addr` | Durağın adresi; yanıt vermeyen durakta `NULL`. |
+| `route_hops.rtt_ms` | Durağın gecikmesi (ms); yanıt yoksa `NULL`. |
+| `route_hops.loss_pct` | Durağa yapılan denemelerde kayıp (yüzde). |
+
+#### `ai_reports` ve `ai_attempts`: yapay zekâ değerlendirmesi
+
+Saat başına en çok bir rapor satırı vardır (`hour_start_ms` benzersizdir). Yapay zekâ cevabı yalnızca veri olarak saklanır; hiçbir ayara uygulanmaz.
+
+| Sütun | Anlamı |
+|---|---|
+| `ai_reports.hour_start_ms`, `hour_local` | Raporun kapsadığı saatin başlangıcı (ms) ve yerel saat metni. |
+| `ai_reports.status` | `pending` (gönderilmeyi bekliyor), `done` (cevap alındı), `quiet` (sessiz saat, gönderilmedi), `failed` (değerlendirilemedi), `disabled` (değerlendirme kapalı). |
+| `ai_reports.created_ms`, `updated_ms` | Satırın açıldığı ve son güncellendiği an. |
+| `ai_reports.payload` | Servise gönderilen içerik (JSON metni; adres ve kullanıcı bilgisi içermez). |
+| `ai_reports.response` | Servisin doğrulanmış cevabı (JSON metni); cevap yoksa `NULL`. |
+| `ai_reports.provider`, `model` | Cevabı veren servis ve model. |
+| `ai_reports.overall`, `summary` | Cevaptan alınan genel durum ve Türkçe özet. |
+| `ai_reports.fail_reason` | `failed` durumunda neden. |
+| `ai_attempts.report_id` | Hangi rapor (`ai_reports.id`). |
+| `ai_attempts.ts_ms`, `provider`, `model` | Denemenin zamanı, servisi ve modeli. |
+| `ai_attempts.outcome` | `ok`, `quota`, `http_error`, `timeout`, `network` ya da `invalid`. |
+| `ai_attempts.duration_ms` | Çağrının süresi. |
+| `ai_attempts.tokens_in`, `tokens_out` | Servisin bildirdiği belirteç sayıları; bildirilmediyse `NULL`. |
+| `ai_attempts.rate_info` | Servisin bildirdiği kota bilgisi (JSON metni; anahtar içermez). |
+
+Bir saat için servis zincirindeki her deneme `ai_attempts` içinde ayrı satırdır; sonuncusu başarılıysa `ai_reports.status` `done` olur.
+
+#### `pcap_snapshots`: paket kaydı anlık görüntüleri
+
+Kırmızı bir uyarı sırasında dönen paket kaydı dosyalarından alınan anlık görüntünün künyesi (yalnızca başlıklar kaydedilir).
+
+| Sütun | Anlamı |
+|---|---|
+| `id` | Satır kimliği. |
+| `alert_id` | Anlık görüntüyü başlatan uyarı (`alerts.id`); yoksa `NULL`. |
+| `start_ms`, `end_ms` | Anlık görüntünün kapsadığı aralık. |
+| `path` | Saklanan dosyanın yolu. |
+| `status` | `full` (tam), `partial` (kısmi), `none` (kayıt yok). |
+| `stats` | Paket sayıları gibi özet (JSON metni). |
+
 ### `settings`: uygulama ayarları
 
 Tek satır tutar: `key='app'`, `value` = JSON metni (ölçüm aralığı, eşikler, saklama süreleri vb.). Ayarları değiştirmek için uygulamanın ayar panelini kullanın; bu tabloyu elle değiştirmeyin.
@@ -169,10 +280,13 @@ Görünümler tabloları birleştirir ve okunur sütunlar ekler. Ham tablolar ye
 - **`v_measurements`**: `measurements`'ın bütün sütunları + `local_time` (yerel saat), `target_name`, `target_kind`, `host`, `port`.
 - **`v_events`**: `events`'in bütün sütunları + `target_name`, `host`, `port` (hedefsiz olaylarda bu üçü `NULL`).
 - **`v_diagnostics`**: `diagnostics`'in bütün sütunları + `duration_s` (süre, saniye; tanı sürüyorsa `NULL`).
+- **`v_alerts`**: `alerts`'in bütün sütunları + `duration_s` (süre, saniye; uyarı sürüyorsa `NULL`).
+- **`v_ai_reports`**: `ai_reports`'un bütün sütunları + `local_time` (raporun saatinin yerel saati) ve `created_local` (satırın açıldığı anın yerel saati).
+- **`v_route_hops`**: yol takibi ile durakların birleşimi: `trace_id`, `ts_ms`, `local_time`, `label`, `host`, `warp`, `trigger`, `reached`, `hop`, `addr`, `rtt_ms`, `loss_pct`.
 
 ## Saklama
 
-Ölçümler varsayılan olarak 7 gün, olaylar ve tanılar 90 gün tutulur (ayar panelinden değişir; tanılar olay saklama süresini izler). Eski kayıtları uygulama siler, ama bunu yalnızca ölçüm çalışırken yapar: uygulama açıldıktan sonraki ilk turda ve sonra saatte bir (Durdur ile Başlat arasında temizlik yeniden tetiklenmez; saatlik sayaç uygulama açıkken sürer). Bu yüzden çalışan bir uygulamada bu sürelerden yaklaşık bir saate kadar eski kayıt görülebilir; uygulama kapalıyken temizlik yapılmaz, uzun süre kapalı kalmış bir veritabanında sürelerden çok daha eski kayıtlar bulunabilir ve bunlar uygulama bir sonraki açıldığında ilk turda silinir. Olaylardan ve tanılardan yalnızca bitmiş olanlar silinir.
+Ölçümler varsayılan olarak 7 gün, olaylar ve tanılar 90 gün tutulur (ayar panelinden değişir; tanılar olay saklama süresini izler). Faz 2 tablolarından `game_flow`, `host_samples`, `route_traces` (+ `route_hops`) ve `pcap_snapshots` ölçüm süresini; `alerts`, `ai_reports` ve `ai_attempts` olay süresini izler. Eski kayıtları uygulama siler, ama bunu yalnızca ölçüm çalışırken yapar: uygulama açıldıktan sonraki ilk turda ve sonra saatte bir (Durdur ile Başlat arasında temizlik yeniden tetiklenmez; saatlik sayaç uygulama açıkken sürer). Bu yüzden çalışan bir uygulamada bu sürelerden yaklaşık bir saate kadar eski kayıt görülebilir; uygulama kapalıyken temizlik yapılmaz, uzun süre kapalı kalmış bir veritabanında sürelerden çok daha eski kayıtlar bulunabilir ve bunlar uygulama bir sonraki açıldığında ilk turda silinir. Olaylardan, tanılardan ve uyarılardan yalnızca bitmiş olanlar silinir; rapor ve deneme satırları saatin başlangıcına göre silinir.
 
 ## Şemanın kendisi
 
@@ -201,6 +315,36 @@ CREATE TABLE diagnostics (id INTEGER PRIMARY KEY, code TEXT NOT NULL, start_ms I
 CREATE INDEX idx_diag_start ON diagnostics (start_ms);
 CREATE VIEW v_diagnostics AS SELECT d.*, CASE WHEN d.end_ms IS NULL THEN NULL ELSE (d.end_ms - d.start_ms) / 1000.0 END AS duration_s
   FROM diagnostics d;
+CREATE TABLE game_flow (id INTEGER PRIMARY KEY, ts_ms INTEGER, target_id INTEGER REFERENCES targets(id),
+  bytes_in INTEGER, bytes_out INTEGER, in_bps REAL, out_bps REAL, lastsnd_ms INTEGER, minrtt_ms REAL, delivery_bps REAL);
+CREATE INDEX idx_game_flow_ts ON game_flow (ts_ms);
+CREATE TABLE host_samples (id INTEGER PRIMARY KEY, ts_ms INTEGER, iface TEXT, cpu_psi REAL, mem_psi REAL, io_psi REAL,
+  rx_bps REAL, tx_bps REAL, rx_err INTEGER, rx_drop INTEGER, tx_err INTEGER, tx_drop INTEGER, game_cpu_pct REAL,
+  game_state TEXT, gpu_util_pct REAL, gpu_temp_c REAL, gpu_clock_mhz REAL);
+CREATE INDEX idx_host_samples_ts ON host_samples (ts_ms);
+CREATE TABLE alerts (id INTEGER PRIMARY KEY, layer TEXT NOT NULL, metric TEXT NOT NULL, key TEXT NOT NULL,
+  level TEXT NOT NULL CHECK (level IN ('yellow','red')), start_ms INTEGER, end_ms INTEGER, start_local TEXT, end_local TEXT,
+  worst_value REAL, threshold REAL, target_id INTEGER, detail TEXT NOT NULL DEFAULT '');
+CREATE INDEX idx_alerts_start ON alerts (start_ms);
+CREATE TABLE route_traces (id INTEGER PRIMARY KEY, ts_ms INTEGER, label TEXT, host TEXT, warp TEXT,
+  trigger TEXT CHECK (trigger IN ('periodic','alert')), reached INTEGER);
+CREATE TABLE route_hops (trace_id INTEGER REFERENCES route_traces(id), hop INTEGER, addr TEXT, rtt_ms REAL, loss_pct REAL);
+CREATE INDEX idx_route_traces_ts ON route_traces (ts_ms);
+CREATE INDEX idx_route_hops_trace ON route_hops (trace_id);
+CREATE TABLE ai_reports (id INTEGER PRIMARY KEY, hour_start_ms INTEGER NOT NULL UNIQUE, hour_local TEXT, status TEXT NOT NULL,
+  created_ms INTEGER, updated_ms INTEGER, payload TEXT, response TEXT, provider TEXT, model TEXT, overall TEXT,
+  summary TEXT, fail_reason TEXT);
+CREATE TABLE ai_attempts (id INTEGER PRIMARY KEY, report_id INTEGER REFERENCES ai_reports(id), ts_ms INTEGER, provider TEXT,
+  model TEXT, outcome TEXT, duration_ms INTEGER, tokens_in INTEGER, tokens_out INTEGER, rate_info TEXT);
+CREATE TABLE pcap_snapshots (id INTEGER PRIMARY KEY, alert_id INTEGER, start_ms INTEGER, end_ms INTEGER, path TEXT,
+  status TEXT CHECK (status IN ('full','partial','none')), stats TEXT);
+CREATE VIEW v_alerts AS SELECT a.*, CASE WHEN a.end_ms IS NULL THEN NULL ELSE (a.end_ms - a.start_ms) / 1000.0 END AS duration_s
+  FROM alerts a;
+CREATE VIEW v_ai_reports AS SELECT r.*, datetime(r.hour_start_ms/1000, 'unixepoch', 'localtime') AS local_time,
+  datetime(r.created_ms/1000, 'unixepoch', 'localtime') AS created_local FROM ai_reports r;
+CREATE VIEW v_route_hops AS SELECT h.trace_id, t.ts_ms, datetime(t.ts_ms/1000, 'unixepoch', 'localtime') AS local_time,
+  t.label, t.host, t.warp, t.trigger, t.reached, h.hop, h.addr, h.rtt_ms, h.loss_pct
+  FROM route_hops h JOIN route_traces t ON t.id = h.trace_id;
 ```
 
 ## Örnek sorgular
@@ -287,4 +431,65 @@ SELECT code, start_local, end_local, duration_s, warp, summary
 FROM v_diagnostics
 ORDER BY start_ms DESC
 LIMIT 50;
+```
+
+### 7. Son 24 saatin kırmızı uyarıları
+
+```sql
+SELECT start_local, end_local, duration_s, layer, metric, key, worst_value, threshold, detail
+FROM v_alerts
+WHERE level = 'red'
+  AND start_ms >= (CAST(strftime('%s', 'now') AS INTEGER) - 24 * 3600) * 1000
+ORDER BY start_ms DESC;
+```
+
+(`layer` katmanı, `metric` ölçüyü, `key` hangi hedef ya da arayüz olduğunu söyler. Sürüyorsa `duration_s` boştur.)
+
+### 8. Son N raporun geliştirme notları
+
+`response` içindeki `gelistirme_notlari` bir JSON listesidir; `json_each` her notu ayrı satıra açar. Son 10 rapor için:
+
+```sql
+SELECT r.hour_local, r.provider, n.value AS gelistirme_notu
+FROM (SELECT * FROM ai_reports WHERE status = 'done' ORDER BY hour_start_ms DESC LIMIT 10) r,
+     json_each(r.response, '$.gelistirme_notlari') n
+ORDER BY r.hour_start_ms DESC;
+```
+
+### 9. Sebep dağılımı
+
+Raporlardaki `anlar[].sebep` değerlerinin kaç kez geçtiği:
+
+```sql
+SELECT json_extract(a.value, '$.sebep') AS sebep, COUNT(*) AS adet
+FROM ai_reports r, json_each(r.response, '$.anlar') a
+WHERE r.status = 'done'
+GROUP BY sebep
+ORDER BY adet DESC;
+```
+
+### 10. Bir saatin servis denemeleri
+
+2026-11-19 günü 00:00 saatinin (yerel) raporu için hangi servis hangi sonucu verdi:
+
+```sql
+SELECT t.ts_ms, datetime(t.ts_ms/1000, 'unixepoch', 'localtime') AS yerel, t.provider, t.model,
+       t.outcome, t.duration_ms, t.tokens_in, t.tokens_out, t.rate_info
+FROM ai_attempts t JOIN ai_reports r ON r.id = t.report_id
+WHERE r.hour_start_ms = strftime('%s', '2026-11-19 00:00:00', 'utc') * 1000
+ORDER BY t.ts_ms, t.id;
+```
+
+### 11. Belirli bir anın yol takibi durakları
+
+2026-11-19 günü 00:56 yerel saatine en yakın takip (önce ya da sonra) ve durakları:
+
+```sql
+SELECT local_time, label, host, trigger, reached, hop, addr, rtt_ms, loss_pct
+FROM v_route_hops
+WHERE trace_id = (
+  SELECT id FROM route_traces
+  ORDER BY ABS(ts_ms - strftime('%s', '2026-11-19 00:56:00', 'utc') * 1000)
+  LIMIT 1)
+ORDER BY hop;
 ```
