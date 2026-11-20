@@ -18,6 +18,7 @@
  * =================================================================== */
 
 const MIN_GAME_STALE_S = 30;           // oyun şeridi en az bu kadar sn veri gelmeyince soluklaşır
+const GAME_HIDE_AFTER_S = 120;         // bitmiş oyun şeridi en az bu kadar sn sonra ekrandan kalkar
 const EVENT_POLL_MS = 10 * 1000;
 const POLL_TIMEOUT_MS = 10 * 1000;
 const ACTION_TIMEOUT_MS = 25 * 1000;   // Başlat, bitmekte olan bir turu bekleyebilir
@@ -287,6 +288,12 @@ function staleThresholdSeconds(intervalS) {
   return Math.max(MIN_GAME_STALE_S, 2 * interval + 5);
 }
 
+// Bitmiş oyun şeridinin ekrandan kalkma eşiği (sn) = max(120, 2 * soluklaşma eşiği).
+// Böylece şerit önce "bağlantı yok" olarak görünür, ardından pencere süresini beklemeden kalkar.
+function hideThresholdSeconds(intervalS) {
+  return Math.max(GAME_HIDE_AFTER_S, 2 * staleThresholdSeconds(intervalS));
+}
+
 // 24 saatlik yerel saat etiketi (tarayıcının saat dilimi); x ekseni saniye cinsindendir.
 function formatClockLabel(tsSeconds, withSeconds) {
   const date = new Date(tsSeconds * 1000);
@@ -307,15 +314,20 @@ function xAxisLabels(splits) {
 //  - Veri gelmemiş oyun şeridi gizlenir (pencere dışına çıktı).
 //  - Çalışırken staleThresholdSeconds(aralık) sn'dir veri gelmeyen oyun şeridi soluk ve
 //    "bağlantı yok" olur (aralık 2 sn iken 30 sn).
+//  - Çalışırken hideThresholdSeconds(aralık) sn'dir veri gelmeyen oyun şeridi gizlenir
+//    (aralık 2 sn iken 120 sn). Durdurulmuşken gizlenmez; geçmiş incelenebilsin.
 //  - Son örnek kademesi "idle" ise şerit gri ve "boşta" etiketli olur.
 function stripView(target, rows, nowMs, running, intervalS) {
   if (rows.length === 0) {
     return { visible: target.kind !== "game", last: null, tier: "unknown", stale: false, idle: false };
   }
   const last = rows[rows.length - 1];
-  const stale = target.kind === "game" && running && nowMs - last[0] > staleThresholdSeconds(intervalS) * 1000;
+  const age = nowMs - last[0];
+  const isGame = target.kind === "game";
+  const stale = isGame && running && age > staleThresholdSeconds(intervalS) * 1000;
+  const gone = isGame && running && age > hideThresholdSeconds(intervalS) * 1000;
   return {
-    visible: true,
+    visible: !gone,
     last: last,
     tier: last[5],
     stale: stale,
@@ -384,7 +396,7 @@ if (typeof module !== "undefined" && module.exports) {
     tierClass, levelClass, warpInfo, fmtNum, fmtMs, fmtPct, fmtEventValue, metricLabel,
     eventTimeText, formatLocalMinute, defaultRange, minuteValue, buildQuery,
     rangeState, parseWholeNumber, parseThreshold, targetRank, sortTargets, mergeRows, trimRows,
-    buildChartData, redTimes, stripView, addressText, eventTargetView, seriesNeedsReload, dropFutureRows, manualSignature, staleThresholdSeconds, formatClockLabel, xAxisLabels,
+    buildChartData, redTimes, stripView, addressText, eventTargetView, seriesNeedsReload, dropFutureRows, manualSignature, staleThresholdSeconds, hideThresholdSeconds, formatClockLabel, xAxisLabels,
     autostartView, autostartNotice,
   };
 }

@@ -81,7 +81,7 @@ Altında her bağlantı için bir **şerit** vardır. Şeritler şu sırayla diz
 - **Renkler:** Şeridin arka planı son ölçüme göre değişir. Normalde sade kalır, **sarı** dikkat eşiğinin, **kırmızımsı** kötü eşiğin aşıldığını gösterir, **gri** "boşta" demektir (oyun bağlantısında o sırada trafik yok, değerler gerçeği yansıtmaz).
 - **Grafik:** Mavi çizgi gecikme, mor çizgi titreme. Ölçümün yanıt vermediği anlarda çizgide boşluk kalır.
 - **Kırmızı çizgi:** Grafikte dikey kırmızı çizgi, değerin kötü (kırmızı) eşiği aştığı anı işaretler.
-- **Oyun şeritleri pasiftir:** Oyunun bağlantıları ölçülmez, yalnızca işletim sisteminin zaten tuttuğu bilgi okunur (şeritte "Pasif izleme" notu yazar). Oyun açılınca bu şeritler kendiliğinden belirir; oyun kapanınca bir süre sonra şerit soluklaşır ve "bağlantı yok" yazar.
+- **Oyun şeritleri pasiftir:** Oyunun bağlantıları ölçülmez, yalnızca işletim sisteminin zaten tuttuğu bilgi okunur (şeritte "Pasif izleme" notu yazar). Oyun açılınca bu şeritler kendiliğinden belirir; bir bağlantı bitince şerit yaklaşık 30 saniye sonra soluklaşır ve "bağlantı yok" yazar, yaklaşık 2 dakika sonra da ekrandan kalkar (ölçüm aralığı uzunsa bu süreler de uzar). Ölçüm durdurulmuşken şeritler ekranda kalır. Kayıtlar silinmez; olay listesi ve CSV'ler etkilenmez.
 
 Eşikleri (gecikme 100/200 ms, paket kaybı %1/%10, titreme 30/50 ms varsayılan) ve kayıtların saklanma süresini **Ayarlar** bölümünden değiştirebilir, kendi hedeflerini ekleyebilirsin.
 

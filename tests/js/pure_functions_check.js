@@ -157,6 +157,29 @@ assert.equal(app.staleThresholdSeconds(60), 125);
   assert.equal(app.stripView(g, [[t0 - 66000, 10, 1, 0, 1, "ok"]], t0, true, 30).stale, true);
 }
 
+// bitmiş oyun şeridi ekrandan kalkar: max(120, 2 * soluklaşma eşiği) sn
+assert.equal(app.hideThresholdSeconds(2), 120);
+assert.equal(app.hideThresholdSeconds(30), 130);
+assert.equal(app.hideThresholdSeconds(60), 250);
+{
+  const g = { id: 12, kind: "game", port: 13328 };
+  const r = { id: 1, kind: "icmp", port: null };
+  const t0 = 9_000_000;
+  let v = app.stripView(g, [[t0 - 119000, 10, 1, 0, 1, "ok"]], t0, true, 2);
+  assert.equal(v.visible, true, "119 sn: hâlâ görünür (bağlantı yok)");
+  assert.equal(v.stale, true);
+  assert.equal(app.stripView(g, [[t0 - 121000, 10, 1, 0, 1, "ok"]], t0, true, 2).visible, false,
+    "121 sn veri gelmeyen oyun şeridi gizlenir");
+  assert.equal(app.stripView(g, [[t0 - 121000, 10, 1, 0, 1, "idle"]], t0, true, 2).visible, false,
+    "boşta kalıp biten şerit de gizlenir");
+  assert.equal(app.stripView(g, [[t0 - 600000, 10, 1, 0, 1, "ok"]], t0, false, 2).visible, true,
+    "durdurulmuşken gizlenmez");
+  assert.equal(app.stripView(r, [[t0 - 600000, 10, 1, 0, 1, "ok"]], t0, true, 2).visible, true,
+    "oyun dışı şerit gizlenmez");
+  assert.equal(app.stripView(g, [[t0 - 125000, 10, 1, 0, 1, "ok"]], t0, true, 60).visible, true,
+    "60 sn aralıkta 125 sn eski veri gizlenmez");
+}
+
 // saat geri adımlayınca artımlı yoklama donmasın: baştan çekme kararı
 {
   const rows = new Map([[5, [[1000, 1, 1, 0, 1, "ok"], [9000, 1, 1, 0, 1, "ok"]]]]);
