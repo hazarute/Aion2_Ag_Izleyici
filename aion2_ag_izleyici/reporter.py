@@ -1,0 +1,196 @@
+"""Saatlik yapay zekâ değerlendirmesinin zamanlayıcısı (Faz 2).
+
+Her adımda: süresi dolan bekleyenleri düşürür, kapanmış ve ölçümü olan saatler için içerik
+kurar (sessizse `quiet`, değilse `pending`), bekleyenleri eskiden yeniye en çok
+`MAX_SENDS_PER_STEP` kadar servis zincirine gönderir. Gönderimden hemen önce son bir gizlilik
+taraması yapılır; sızıntı varsa içerik gönderilmez. Servis yoksa hiçbir satır açılmaz.
+"""
+
+import json
+import logging
+import threading
+import time
+from pathlib import Path
+from typing import Callable, Optional
+
+from .ai_client import SYSTEM_PROMPT, ProviderConfig, load_providers, run_chain
+from .report_payload import build_payload, find_leaks, fit_payload, is_quiet
+
+log = logging.getLogger("aion2_ag_izleyici")
+
+HOUR_MS = 3_600_000
+REPORT_DELAY_S = 120
+CHECK_EVERY_S = 60
+PENDING_MAX_AGE_MS = 24 * 3600 * 1000
+MAX_SENDS_PER_STEP = 3
+
+FAIL_EXPIRED = "değerlendirilemedi"
+FAIL_PRIVACY = "gizlilik taraması: gönderilmedi"
+
+
+def cached_providers_loader(path: Path, load: Callable[[Path], list[ProviderConfig]] = load_providers,
+                            ) -> Callable[[], list[ProviderConfig]]:
+    """`path` dosyasını yalnız değiştiğinde yeniden okuyan yükleyici.
+
+    `load_providers` her çağrıda günlüğe yazar; dakikada bir çağrılsa aynı uyarı sürekli
+    tekrarlanırdı. Dosyanın (değişim zamanı, boyut, izin) üçlüsü aynıysa önceki sonuç döner.
+    """
+    state: dict = {}
+
+    def loader() -> list[ProviderConfig]:
+        try:
+            info = Path(path).stat()
+            key: Optional[tuple] = (info.st_mtime_ns, info.st_size, info.st_mode)
+        except OSError:
+            key = None
+        if "providers" not in state or state["key"] != key:
+            state["providers"] = load(path)
+            state["key"] = key
+        return state["providers"]
+
+    return loader
+
+
+def _moment_ids(payload: dict) -> set[str]:
+    """İçerikteki an kimlikleri: pencereli anların `an_id`'si ve tek satırlıkların ilk sözcüğü."""
+    ids = {m["an_id"] for m in payload.get("anlar") or [] if isinstance(m, dict) and "an_id" in m}
+    for line in payload.get("tek_satir_anlar") or []:
+        if isinstance(line, str) and line.strip():
+            ids.add(line.split(None, 1)[0])
+        elif isinstance(line, dict) and "an_id" in line:
+            ids.add(line["an_id"])
+    return ids
+
+
+class Reporter:
+    def __init__(self, db, providers_loader: Callable[[], list[ProviderConfig]],
+                 clock: Callable[[], float] = time.time, chain=run_chain):
+        self._db = db
+        self._load_providers = providers_loader
+        self._clock = clock
+        self._chain = chain
+        self._state: Optional[str] = None       # "disabled" | "enabled"; bellekte tutulur
+        self._stop: Optional[threading.Event] = None
+
+    def enabled(self) -> bool:
+        return bool(self._load_providers())
+
+    def run_forever(self, stop_event: threading.Event) -> None:
+        self._stop = stop_event
+        while not stop_event.is_set():
+            try:
+                self.step(int(self._clock() * 1000))
+            except Exception:
+                log.warning("Rapor adımı başarısız oldu", exc_info=True)
+            stop_event.wait(CHECK_EVERY_S)
+
+    def step(self, now_ms: int) -> None:
+        providers = self._load_providers()
+        self._note_state(providers)
+        self._expire_old_pending(now_ms)
+        if not providers:
+            return
+        self._open_due_hours(now_ms)
+        self._send_pending(providers, now_ms)
+
+    # --- adımlar --------------------------------------------------------------
+
+    def _note_state(self, providers: list[ProviderConfig]) -> None:
+        """Durum değişiminde bir kez günlüğe yazar (her adımda değil)."""
+        state = "enabled" if providers else "disabled"
+        if state == self._state:
+            return
+        self._state = state
+        if providers:
+            log.info("Yapay zekâ değerlendirmesi açık (%d servis).", len(providers))
+        else:
+            log.warning("Yapay zekâ değerlendirmesi kapalı: kullanılabilir servis yok "
+                        "(ai.json eksik, bozuk ya da anahtarsız).")
+
+    def _expire_old_pending(self, now_ms: int) -> None:
+        cutoff = now_ms - PENDING_MAX_AGE_MS
+        for report in self._db.pending_reports():
+            if report["hour_start_ms"] < cutoff:
+                self._db.fail_report(report["id"], FAIL_EXPIRED)
+
+    def _open_due_hours(self, now_ms: int) -> None:
+        """Kapanmış, ölçümü olan, satırı olmayan son 24 saatin saatleri için satır açar."""
+        last_end = (now_ms - REPORT_DELAY_S * 1000) // HOUR_MS * HOUR_MS
+        earliest_start = now_ms - PENDING_MAX_AGE_MS
+        starts = []
+        start = last_end - HOUR_MS
+        while start >= earliest_start:
+            starts.append(start)
+            start -= HOUR_MS
+        if not starts:
+            return
+        existing = self._db.report_hours_since(starts[-1])
+        for hour_start in reversed(starts):          # eskiden yeniye
+            if hour_start in existing or self._stopping():
+                continue
+            hour_end = hour_start + HOUR_MS
+            try:
+                if not self._has_measurements(hour_start, hour_end):
+                    continue
+                payload = build_payload(self._db, hour_start, hour_end, pcap_installed=False)
+                status = "quiet" if is_quiet(payload) else "pending"
+                self._db.create_report(
+                    hour_start, status, fit_payload(payload) if status == "pending" else None)
+            except Exception:
+                log.warning("Saat içeriği kurulamadı; sonraki adımda yeniden denenecek",
+                            exc_info=True)
+
+    def _has_measurements(self, from_ms: int, to_ms: int) -> bool:
+        rows = self._db.measurements_between(from_ms, to_ms - 1, page_size=1)
+        try:
+            return next(rows, None) is not None
+        finally:
+            rows.close()
+
+    def _send_pending(self, providers: list[ProviderConfig], now_ms: int) -> None:
+        pending = [r for r in self._db.pending_reports()
+                   if r["hour_start_ms"] >= now_ms - PENDING_MAX_AGE_MS]
+        for report in pending[:MAX_SENDS_PER_STEP]:
+            if self._stopping():
+                return
+            self._send_one(report, providers)
+
+    def _send_one(self, report: dict, providers: list[ProviderConfig]) -> None:
+        report_id = report["id"]
+        payload = report.get("payload")
+        if not isinstance(payload, dict):
+            self._db.fail_report(report_id, FAIL_EXPIRED)
+            return
+        known_hosts = self._known_hosts()
+        leaks = find_leaks(payload, known_hosts=known_hosts)
+        if leaks:
+            self._db.fail_report(report_id, FAIL_PRIVACY)
+            log.warning("Gizlilik taraması %d bulgu buldu; rapor gönderilmedi.", len(leaks))
+            return
+
+        def on_attempt(cfg: ProviderConfig, result) -> None:
+            try:
+                self._db.insert_ai_attempt(
+                    report_id, int(self._clock() * 1000), cfg.name, cfg.model, result.outcome,
+                    result.duration_ms, result.tokens_in, result.tokens_out, result.rate_info)
+            except Exception:
+                log.warning("Yapay zekâ denemesi kaydedilemedi", exc_info=True)
+
+        outcome = self._chain(providers, SYSTEM_PROMPT, json.dumps(payload, ensure_ascii=False),
+                              _moment_ids(payload), on_attempt)
+        if outcome is None:
+            log.info("Hiçbir servis geçerli cevap vermedi; rapor bekliyor (saat %s).",
+                     payload.get("saat"))
+            return
+        cfg, response = outcome
+        self._db.complete_report(report_id, cfg.name, cfg.model, response,
+                                 response["genel_durum"], response["ozet"])
+
+    def _known_hosts(self) -> list[str]:
+        hosts: list[str] = []
+        for target in self._db.list_targets(include_disabled=True):
+            hosts += [target["host"], target["name"]]
+        return [h for h in hosts if h]
+
+    def _stopping(self) -> bool:
+        return self._stop is not None and self._stop.is_set()

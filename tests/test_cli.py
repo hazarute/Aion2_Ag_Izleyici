@@ -255,6 +255,7 @@ class RunAndStopTest(CliTestBase):
         return {"PATH": os.environ.get("PATH", ""), "HOME": str(self.tmp / "home"),
                 "XDG_STATE_HOME": str(self.tmp / "state"),
                 "XDG_DATA_HOME": str(self.tmp / "data"),
+                "XDG_CONFIG_HOME": str(self.tmp / "config"),
                 "AG_IZLEYICI_DB": str(self.db_file),
                 "PYTHONPATH": str(PROJECT_ROOT), "PYTHONDONTWRITEBYTECODE": "1"}
 
@@ -306,6 +307,137 @@ class RunAndStopTest(CliTestBase):
 
 
 # --- start (süreç ve tarayıcı taklitli) ------------------------------------------
+
+class _FakeTracer:
+    """RouteTracer yerine: ağa dokunmaz, adımları sayar."""
+    POLL_S = 0.01
+    instances: list = []
+
+    def __init__(self, db, alerts, game_ips, resolver, warp):
+        self.args = (db, alerts, game_ips, resolver, warp)
+        self.steps = 0
+        self.stepped = threading.Event()
+        _FakeTracer.instances.append(self)
+
+    def request_extra(self, alert_id, ts_ms, layer):
+        pass
+
+    def step(self, mono_s):
+        self.steps += 1
+        self.stepped.set()
+
+
+class _FakeReporter:
+    instances: list = []
+
+    def __init__(self, db, providers_loader):
+        self.db = db
+        self.providers_loader = providers_loader
+        self.started = threading.Event()
+        self.stopped_by_event = False
+        self.thread_name = None
+        _FakeReporter.instances.append(self)
+
+    def run_forever(self, stop_event):
+        self.thread_name = threading.current_thread().name
+        self.started.set()
+        stop_event.wait()
+        self.stopped_by_event = True
+
+
+class BackgroundThreadsTest(CliTestBase):
+    def setUp(self):
+        super().setUp()
+        _FakeTracer.instances, _FakeReporter.instances = [], []
+        self.state.mkdir(parents=True, exist_ok=True)
+        config_home = self.tmp / "config"
+        patcher = mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config_home)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        (config_home / "aion2-ag-izleyici").mkdir(parents=True)
+        ai_json = config_home / "aion2-ag-izleyici" / "ai.json"
+        ai_json.write_text(json.dumps({"providers": [{
+            "name": "deneme", "base_url": "https://ornek.invalid/v1", "model": "m",
+            "api_key": "anahtar"}]}), encoding="utf-8")
+        ai_json.chmod(0o600)
+
+    def names(self):
+        return {t.name for t in threading.enumerate()}
+
+    def test_threads_started_and_stopped_by_run(self):
+        patches = [mock.patch.object(cli, "RouteTracer", _FakeTracer),
+                   mock.patch.object(cli, "Reporter", _FakeReporter),
+                   mock.patch.object(cli.Monitor, "is_running", return_value=True),
+                   mock.patch.object(cli.Monitor, "add_red_listener", autospec=True)]
+        mocks = [p.start() for p in patches]
+        for p in patches:
+            self.addCleanup(p.stop)
+        add_listener = mocks[3]
+        seen = {}
+
+        def stopper():
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if (_FakeReporter.instances and _FakeReporter.instances[0].started.is_set()
+                        and _FakeTracer.instances and _FakeTracer.instances[0].stepped.is_set()
+                        and cli.health(self.port) == "ours"):
+                    break
+                time.sleep(0.01)
+            seen["names"] = self.names()
+            while not cli._post_shutdown(self.port) and time.monotonic() < deadline + 5:
+                time.sleep(0.05)   # başarısızlıkta da kapat: test asılı kalmasın
+        helper = threading.Thread(target=stopper, daemon=True)
+        helper.start()
+        code = cli._run(self.port, False, self.pid_file)
+        helper.join(10)
+        self.assertEqual(code, 0)
+        self.assertLessEqual({"ag-izleyici-yol", "ag-izleyici-rapor"}, seen["names"])
+        reporter, tracer = _FakeReporter.instances[0], _FakeTracer.instances[0]
+        self.assertEqual(reporter.thread_name, "ag-izleyici-rapor")
+        self.assertTrue(reporter.stopped_by_event)                 # app.close olayı kurdu
+        self.assertTrue({"ag-izleyici-yol", "ag-izleyici-rapor"}.isdisjoint(self.names()))
+        self.assertGreaterEqual(tracer.steps, 1)
+        self.assertIsNotNone(tracer.args[1])                       # monitor.alerts
+        self.assertEqual(len(add_listener.call_args.args), 2)
+        self.assertEqual(add_listener.call_args.args[1], tracer.request_extra)
+        self.assertEqual(len(reporter.providers_loader()), 1)      # ai.json okundu
+
+    def test_route_tracer_loop_does_not_probe_while_measuring_is_off(self):
+        tracer = _FakeTracer(None, None, None, None, None)
+        monitor = mock.Mock()
+        monitor.is_running.return_value = False
+        stop = threading.Event()
+        thread = threading.Thread(target=cli._run_route_tracer, args=(tracer, monitor, stop),
+                                  daemon=True)
+        thread.start()
+        time.sleep(0.1)
+        self.assertEqual(tracer.steps, 0)
+        monitor.is_running.return_value = True
+        self.assertTrue(tracer.stepped.wait(5))
+        stop.set()
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+
+    def test_nothing_started_without_faz2_tables(self):
+        app = mock.Mock()
+        db = mock.Mock(faz2_enabled=False)
+        with mock.patch.object(cli, "RouteTracer") as tracer_cls, \
+                mock.patch.object(cli, "Reporter") as reporter_cls:
+            cli.start_background_threads(app, mock.Mock(), db)
+        app.start_background.assert_not_called()
+        tracer_cls.assert_not_called()
+        reporter_cls.assert_not_called()
+
+    def test_close_logs_when_a_background_thread_ignores_stop(self):
+        app = cli._App(mock.Mock(), mock.Mock(), self.pid_file)
+        release = threading.Event()
+        self.addCleanup(release.set)
+        app.start_background("ag-izleyici-takili", lambda _stop: release.wait(10))
+        with mock.patch.object(cli, "BACKGROUND_JOIN_S", 0.05), \
+                self.assertLogs("aion2_ag_izleyici", "WARNING") as logs:
+            app.close()
+        self.assertIn("ag-izleyici-takili", logs.output[0])
+
 
 class StartTest(CliTestBase):
     def start(self, health_results, poll_result=None, which="/usr/bin/notify-send",

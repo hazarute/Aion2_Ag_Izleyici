@@ -23,12 +23,17 @@ import time
 import warnings
 import webbrowser
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from . import APP_ID, autostart
 from .db import Database, DatabaseVersionError
+from .host_readers import HostSampler
 from .monitor import Monitor
-from .paths import db_path, state_dir
+from .paths import config_dir, db_path, state_dir
+from .probes import Resolver
+from .reporter import Reporter, cached_providers_loader
+from .route_trace import RouteTracer
+from .system_readers import read_warp_status
 from .web import DEFAULT_PORT, make_server
 
 log = logging.getLogger("aion2_ag_izleyici")
@@ -43,6 +48,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 START_WAIT_S = 10.0        # start: arka plandaki kopyanın yanıt vermesi için en çok bekleme
 STOP_WAIT_S = 10.0         # stop: kapanışın tamamlanması için en çok bekleme
 POLL_INTERVAL_S = 0.1
+BACKGROUND_JOIN_S = 2.0    # kapanış: her arka plan iş parçacığı için en çok bekleme
+AI_CONFIG_NAME = "ai.json"
 NOTIFICATION_TITLE = "Ağ İzleyici"
 
 
@@ -70,6 +77,31 @@ def start_measuring(monitor: Monitor) -> None:
     monitor.ensure_default_targets()
     if monitor.settings()["auto_start"]:
         monitor.start()
+
+
+def _run_route_tracer(tracer: RouteTracer, monitor: Monitor, stop_event: threading.Event) -> None:
+    """Yol takibini yalnız ölçüm açıkken yürütür: ölçüm duraklatıldıysa hiçbir aktif paket gitmez."""
+    while not stop_event.is_set():
+        if monitor.is_running():
+            try:
+                tracer.step(time.monotonic())
+            except Exception:
+                log.warning("Yol takibi turu başarısız oldu", exc_info=True)
+        stop_event.wait(tracer.POLL_S)
+
+
+def start_background_threads(app: "_App", monitor: Monitor, db: Database) -> None:
+    """Yol takibi (`ag-izleyici-yol`) ve saatlik raporlayıcıyı (`ag-izleyici-rapor`) başlatır.
+    Faz 2 tabloları yoksa (eski/yarım şema) hiçbiri başlamaz."""
+    if not db.faz2_enabled or monitor.alerts is None:
+        return
+    tracer = RouteTracer(db, monitor.alerts, monitor.game_ips_snapshot, Resolver(),
+                         read_warp_status)
+    monitor.add_red_listener(tracer.request_extra)
+    app.start_background("ag-izleyici-yol",
+                         lambda stop_event: _run_route_tracer(tracer, monitor, stop_event))
+    reporter = Reporter(db, cached_providers_loader(config_dir() / AI_CONFIG_NAME))
+    app.start_background("ag-izleyici-rapor", reporter.run_forever)
 
 
 def _port_is_free(port: int) -> bool:
@@ -108,6 +140,7 @@ class _App:
         self.monitor = monitor
         self.pid_path = pid_path
         self.server = None
+        self._background: list[tuple[threading.Thread, threading.Event]] = []
         self._lock = threading.Lock()
         self._shutdown_requested = False
         self._closed = False
@@ -132,6 +165,22 @@ class _App:
         if server is not None:
             server.shutdown()
 
+    def start_background(self, name: str, target: Callable[[threading.Event], None]) -> None:
+        """`target(stop_event)` işini adlandırılmış bir daemon iş parçacığında başlatır;
+        `close` olayı kurar ve iş parçacığını bekler."""
+        stop_event = threading.Event()
+        thread = threading.Thread(target=target, args=(stop_event,), daemon=True, name=name)
+        self._background.append((thread, stop_event))
+        thread.start()
+
+    def _stop_background(self) -> None:
+        for _thread, stop_event in self._background:
+            stop_event.set()
+        for thread, _stop_event in self._background:
+            thread.join(timeout=BACKGROUND_JOIN_S)
+            if thread.is_alive():
+                log.warning("Arka plan iş parçacığı zamanında durmadı: %s", thread.name)
+
     def request_shutdown_async(self, *_signal_args) -> None:
         # Sinyal işleyicisi ana iş parçacığında koşar; server.shutdown() orada beklerse
         # serve_forever ile kilitlenir. Bu yüzden iş ayrı iş parçacığına verilir.
@@ -143,8 +192,8 @@ class _App:
             if self._closed:
                 return
             self._closed = True
-        for step in (self.monitor.shutdown, self._close_server, self.db.close,
-                     self._remove_pid_file):
+        for step in (self._stop_background, self.monitor.shutdown, self._close_server,
+                     self.db.close, self._remove_pid_file):
             try:
                 step()
             except Exception:
@@ -194,7 +243,7 @@ def _run(port: int, open_browser: bool, pid_path: Path) -> int:
     app: Optional[_App] = None
     previous: dict = {}
     try:
-        monitor = Monitor(db)
+        monitor = Monitor(db, host_sampler=HostSampler() if db.faz2_enabled else None)
         app = _App(db, monitor, pid_path)
         try:
             server = make_server(monitor, db, port, on_shutdown=app.request_shutdown)
@@ -212,6 +261,10 @@ def _run(port: int, open_browser: bool, pid_path: Path) -> int:
         previous = {sig: signal.signal(sig, app.request_shutdown_async)
                     for sig in (signal.SIGTERM, signal.SIGINT)}
         start_measuring(monitor)
+        try:
+            start_background_threads(app, monitor, db)
+        except Exception:
+            log.exception("Arka plan iş parçacıkları başlatılamadı; ölçüm yine de sürüyor")
         log.info("Ağ İzleyici başladı: http://127.0.0.1:%d (pid %d)", bound_port, os.getpid())
         if open_browser:
             threading.Thread(target=_open_browser, args=(f"http://127.0.0.1:{bound_port}",),

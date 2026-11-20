@@ -971,6 +971,7 @@ class RunCommandTest(unittest.TestCase):
         self.env = {"PATH": os.environ.get("PATH", ""), "HOME": str(self.tmp / "home"),
                     "XDG_STATE_HOME": str(self.state_home),
                     "XDG_DATA_HOME": str(self.tmp / "data"),
+                    "XDG_CONFIG_HOME": str(self.tmp / "config"),
                     "AG_IZLEYICI_DB": str(self.db_file),
                     "PYTHONPATH": str(PROJECT_ROOT), "PYTHONDONTWRITEBYTECODE": "1"}
 

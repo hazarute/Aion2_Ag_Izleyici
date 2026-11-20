@@ -1,0 +1,394 @@
+import json
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from aion2_ag_izleyici import reporter as rep
+from aion2_ag_izleyici.ai_client import SYSTEM_PROMPT, AttemptResult, ProviderConfig
+from aion2_ag_izleyici.db import Database, MeasurementRow
+from aion2_ag_izleyici.reporter import (
+    CHECK_EVERY_S, MAX_SENDS_PER_STEP, PENDING_MAX_AGE_MS, REPORT_DELAY_S, Reporter,
+    cached_providers_loader)
+
+H = 3_600_000
+BASE = 497_222 * H                      # tam saat başı (epoch)
+NOW = BASE + 10 * H + 10 * 60_000       # BASE+10 saatin 10. dakikası; BASE+9 saati kapanmış
+MAIN_IP = "193.202.112.94"
+PROVIDER = ProviderConfig("groq", "https://api.example.invalid/v1", "model-x", "gizli-anahtar")
+RESPONSE = {"genel_durum": "dikkat", "ozet": "Kısa bir kesinti oldu.", "anlar": [],
+            "gelistirme_notlari": []}
+EXPIRED = "değerlendirilemedi"
+
+
+def attempt(outcome="ok"):
+    return AttemptResult(outcome, 120, "{}" if outcome == "ok" else None, 100, 50,
+                         {"kalan": 3})
+
+
+class FakeChain:
+    """run_chain yerine: her çağrıyı kaydeder; `script` sırayla (denemeler, sonuç) verir."""
+
+    def __init__(self, outcomes=None):
+        self.outcomes = list(outcomes) if outcomes else []
+        self.calls = []
+
+    def __call__(self, providers, system_prompt, user_content, valid_ids, on_attempt):
+        self.calls.append({"providers": providers, "system_prompt": system_prompt,
+                           "user_content": user_content, "valid_ids": valid_ids})
+        attempts, result = self.outcomes.pop(0) if self.outcomes else (["ok"], RESPONSE)
+        for outcome in attempts:
+            on_attempt(PROVIDER, attempt(outcome))
+        return None if result is None else (PROVIDER, result)
+
+
+class ReporterTestBase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.db = Database(Path(self._tmp.name) / "izleyici.db")
+        self.addCleanup(self.db.close)
+        self.main = self.db.upsert_target("game", MAIN_IP, 13328, "Oyun ana bağlantısı", "auto")
+        self.router = self.db.upsert_target("icmp", "192.168.1.1", None, "Ev router'ı", "default")
+        self.providers = [PROVIDER]
+        self.chain = FakeChain()
+        self.reporter = Reporter(self.db, lambda: self.providers, clock=lambda: NOW / 1000,
+                                 chain=self.chain)
+
+    def meas(self, ts, target=None, **kw):
+        base = dict(ts_ms=ts, target_id=target or self.main, ok=True, rtt_ms=20.0, jitter_ms=1.0,
+                    loss_pct=0.0, warp="disconnected", tier="ok")
+        base.update(kw)
+        return MeasurementRow(**base)
+
+    def add_game_hour(self, hour_start):
+        self.db.insert_measurements([self.meas(hour_start + 5_000)])
+
+    def rows(self):
+        return self.db.reports_between(0, NOW * 2)
+
+    def by_hour(self):
+        return {r["hour_start_ms"]: r for r in self.rows()}
+
+    def attempts(self):
+        with self.db._lock:
+            return self.db.conn.execute(
+                "SELECT report_id, provider, model, outcome, duration_ms, tokens_in, tokens_out, "
+                "rate_info FROM ai_attempts ORDER BY id").fetchall()
+
+
+class NoProvidersTest(ReporterTestBase):
+    def test_no_providers_creates_no_pending_reports(self):
+        self.providers = []
+        self.add_game_hour(BASE + 9 * H)
+        with self.assertLogs("aion2_ag_izleyici", "WARNING") as logs:
+            self.reporter.step(NOW)
+            self.reporter.step(NOW + 60_000)
+            self.reporter.step(NOW + 120_000)
+        self.assertEqual(self.rows(), [])
+        self.assertEqual(self.chain.calls, [])
+        self.assertFalse(self.reporter.enabled())
+        self.assertEqual(len(logs.records), 1)          # uyarı durum değişiminde bir kez
+        self.assertIn("kapalı", logs.records[0].getMessage())
+
+    def test_providers_appearing_later_start_reporting_and_log_state_change(self):
+        self.providers = []
+        self.add_game_hour(BASE + 9 * H)
+        with self.assertLogs("aion2_ag_izleyici", "INFO") as logs:
+            self.reporter.step(NOW)
+            self.providers = [PROVIDER]
+            self.reporter.step(NOW + 60_000)
+            self.reporter.step(NOW + 120_000)
+        self.assertTrue(self.reporter.enabled())
+        self.assertEqual(self.by_hour()[BASE + 9 * H]["status"], "done")
+        enabled_lines = [r for r in logs.records if "açık" in r.getMessage()]
+        self.assertEqual(len(enabled_lines), 1)
+
+    def test_expiry_still_runs_without_providers(self):
+        self.providers = []
+        old = NOW - PENDING_MAX_AGE_MS - 2 * H
+        old = old // H * H
+        self.db.create_report(old, "pending", {"saat": "x"})
+        with self.assertLogs("aion2_ag_izleyici", "WARNING"):
+            self.reporter.step(NOW)
+        self.assertEqual(self.by_hour()[old]["status"], "failed")
+
+
+class QuietAndSendTest(ReporterTestBase):
+    def test_quiet_hour_not_sent(self):
+        # yalnız router ölçümü: oyun kapalı, an yok -> sessiz
+        self.db.insert_measurements([self.meas(BASE + 9 * H + 5_000, self.router)])
+        self.reporter.step(NOW)
+        row = self.by_hour()[BASE + 9 * H]
+        self.assertEqual(row["status"], "quiet")
+        self.assertEqual(self.chain.calls, [])
+
+    def test_pending_sent_and_completed_with_attempts_logged(self):
+        hour = BASE + 9 * H
+        self.add_game_hour(hour)
+        alert = self.db.open_alert("router", "latency_ms", "Ev router'ı", "red", hour + 60_000,
+                                   50.0, 20.0)
+        self.db.close_alert(alert, hour + 120_000)
+        self.chain.outcomes = [(["quota", "ok"], RESPONSE)]
+        self.reporter.step(NOW)
+        row = self.by_hour()[hour]
+        self.assertEqual((row["status"], row["provider"], row["model"]),
+                         ("done", "groq", "model-x"))
+        self.assertEqual((row["overall"], row["summary"]),
+                         ("dikkat", "Kısa bir kesinti oldu."))
+        self.assertEqual(row["response"], RESPONSE)
+        self.assertEqual(len(self.chain.calls), 1)
+        call = self.chain.calls[0]
+        self.assertEqual(call["system_prompt"], SYSTEM_PROMPT)
+        self.assertEqual(call["providers"], [PROVIDER])
+        self.assertEqual(json.loads(call["user_content"]), row["payload"])
+        self.assertEqual(call["user_content"], json.dumps(row["payload"], ensure_ascii=False))
+        self.assertEqual(call["valid_ids"], {"a1"})
+        attempts = self.attempts()
+        self.assertEqual([a[:7] for a in attempts],
+                         [(row["id"], "groq", "model-x", "quota", 120, 100, 50),
+                          (row["id"], "groq", "model-x", "ok", 120, 100, 50)])
+        self.assertEqual(json.loads(attempts[0][7]), {"kalan": 3})
+
+    def test_valid_ids_include_single_line_moments(self):
+        hour = BASE + 9 * H
+        self.add_game_hour(hour)
+        for i in range(8):                  # 5 pencereli ve geri kalanı tek satır
+            alert = self.db.open_alert("router", "latency_ms", f"k{i}", "red",
+                                       hour + 60_000 + i * 10_000, 50.0, 20.0)
+            self.db.close_alert(alert, hour + 65_000 + i * 10_000)
+        self.reporter.step(NOW)
+        payload = self.by_hour()[hour]["payload"]
+        self.assertTrue(payload["tek_satir_anlar"])
+        ids = self.chain.calls[0]["valid_ids"]
+        self.assertEqual(ids, {f"a{i}" for i in range(1, len(payload["anlar"])
+                                                      + len(payload["tek_satir_anlar"]) + 1)})
+
+    def test_all_fail_stays_pending_then_retried_next_step(self):
+        hour = BASE + 9 * H
+        self.add_game_hour(hour)
+        self.chain.outcomes = [(["http_error", "timeout"], None)]
+        self.reporter.step(NOW)
+        self.assertEqual(self.by_hour()[hour]["status"], "pending")
+        self.assertEqual([a[3] for a in self.attempts()], ["http_error", "timeout"])
+        self.reporter.step(NOW + CHECK_EVERY_S * 1000)       # sonraki adım: yeniden denenir
+        self.assertEqual(len(self.chain.calls), 2)
+        self.assertEqual(self.by_hour()[hour]["status"], "done")
+        self.assertEqual(len(self.rows()), 1)
+
+    def test_pending_older_than_24h_fails(self):
+        old = (NOW - PENDING_MAX_AGE_MS) // H * H - 2 * H
+        recent = BASE + 9 * H
+        self.db.create_report(old, "pending", {"saat": "eski"})
+        self.db.create_report(recent, "pending", {"saat": "yeni", "anlar": [],
+                                                  "tek_satir_anlar": []})
+        self.reporter.step(NOW)
+        rows = self.by_hour()
+        self.assertEqual((rows[old]["status"], rows[old]["fail_reason"]), ("failed", EXPIRED))
+        self.assertEqual(rows[recent]["status"], "done")
+        self.assertEqual(len(self.chain.calls), 1)       # eski olan hiç gönderilmedi
+
+    def test_max_three_sends_per_step(self):
+        hours = [BASE + (6 + i) * H for i in range(5)]
+        for hour in hours:
+            self.db.create_report(hour, "pending", {"saat": str(hour), "anlar": [],
+                                                    "tek_satir_anlar": []})
+        self.assertEqual(MAX_SENDS_PER_STEP, 3)
+        self.chain.outcomes = [(["ok"], None)] * 10           # hepsi başarısız: sıra görünsün
+        self.reporter.step(NOW)
+        sent = [json.loads(c["user_content"])["saat"] for c in self.chain.calls]
+        self.assertEqual(sent, [str(h) for h in hours[:3]])   # eskiden yeniye
+        self.chain.calls.clear()
+        self.chain.outcomes = []                              # artık başarılı
+        self.reporter.step(NOW + 60_000)
+        self.assertEqual(len(self.chain.calls), 3)
+        self.assertEqual([r["status"] for r in self.rows()].count("done"), 3)
+        self.chain.calls.clear()
+        self.reporter.step(NOW + 120_000)
+        self.assertEqual(len(self.chain.calls), 2)
+        self.assertEqual([r["status"] for r in self.rows()], ["done"] * 5)
+
+    def test_hour_closed_less_than_delay_ago_is_not_opened_yet(self):
+        hour = BASE + 9 * H
+        self.add_game_hour(hour)
+        just_after = BASE + 10 * H + (REPORT_DELAY_S - 1) * 1000
+        self.reporter.step(just_after)
+        self.assertEqual(self.rows(), [])
+        self.reporter.step(BASE + 10 * H + REPORT_DELAY_S * 1000)
+        self.assertEqual(list(self.by_hour()), [hour])
+
+    def test_hour_without_measurements_gets_no_row(self):
+        self.reporter.step(NOW)
+        self.assertEqual(self.rows(), [])
+
+    def test_failing_chain_exception_does_not_break_other_state(self):
+        hour = BASE + 9 * H
+        self.add_game_hour(hour)
+
+        def boom(*_args):
+            raise RuntimeError("servis çöktü")
+        self.reporter._chain = boom
+        with self.assertRaises(RuntimeError):
+            self.reporter.step(NOW)
+        self.assertEqual(self.by_hour()[hour]["status"], "pending")   # satır kaldı, sonra denenir
+
+
+class CatchUpTest(ReporterTestBase):
+    def test_catch_up_after_downtime_and_no_duplicates(self):
+        data_hours = [BASE + 3 * H, BASE + 4 * H, BASE + 8 * H]     # 5-7. saatlerde boşluk
+        for hour in data_hours:
+            self.add_game_hour(hour)
+        self.chain.outcomes = [(["http_error"], None)] * 30         # satırlar pending kalsın
+        self.reporter.step(NOW)
+        self.assertEqual(sorted(self.by_hour()), data_hours)
+        for second in (NOW + 60_000, NOW + 120_000):
+            self.reporter.step(second)
+        self.assertEqual(sorted(self.by_hour()), data_hours)
+        self.assertEqual(len(self.rows()), 3)
+        self.reporter.step(NOW - 5 * H)                              # saat geri alındı
+        self.assertEqual(sorted(self.by_hour()), data_hours)
+        self.assertEqual(len(self.rows()), 3)
+
+    def test_only_last_24_hours_are_opened(self):
+        stale = (NOW - PENDING_MAX_AGE_MS) // H * H - 3 * H
+        fresh = BASE + 9 * H
+        self.add_game_hour(stale)
+        self.add_game_hour(fresh)
+        self.reporter.step(NOW)
+        self.assertEqual(list(self.by_hour()), [fresh])
+
+    def test_done_hour_is_never_recreated(self):
+        hour = BASE + 9 * H
+        self.add_game_hour(hour)
+        self.reporter.step(NOW)
+        self.reporter.step(NOW + 60_000)
+        self.assertEqual(len(self.chain.calls), 1)
+        self.assertEqual(len(self.rows()), 1)
+
+
+class PrivacyGateTest(ReporterTestBase):
+    def test_leaking_payload_is_not_sent_and_fails(self):
+        hour = BASE + 9 * H
+        leaky = {"saat": "x", "anlar": [{"an_id": "a1", "kanit": f"adres {MAIN_IP} görüldü"}],
+                 "tek_satir_anlar": []}
+        self.db.create_report(hour, "pending", leaky)
+        with self.assertLogs("aion2_ag_izleyici", "WARNING") as logs:
+            self.reporter.step(NOW)
+        row = self.by_hour()[hour]
+        self.assertEqual((row["status"], row["fail_reason"]),
+                         ("failed", "gizlilik taraması: gönderilmedi"))
+        self.assertEqual(self.chain.calls, [])
+        text = " ".join(r.getMessage() for r in logs.records)
+        self.assertIn("1 bulgu", text)
+        self.assertNotIn(MAIN_IP, text)
+
+    def test_known_target_names_and_hosts_count_as_leaks(self):
+        self.db.upsert_target("tcp", "gateway.ornek-sunucu.test", 443, "Özel Sunucum", "manual")
+        for i, secret in enumerate(("gateway.ornek-sunucu.test", "özel sunucum")):
+            self.db.create_report(BASE + (7 + i) * H, "pending",
+                                  {"saat": "x", "anlar": [], "tek_satir_anlar": [f"a1 {secret}"]})
+        with self.assertLogs("aion2_ag_izleyici", "WARNING"):
+            self.reporter.step(NOW)
+        self.assertEqual([r["status"] for r in self.rows()], ["failed", "failed"])
+        self.assertEqual(self.chain.calls, [])
+
+    def test_disabled_targets_are_included_in_scan(self):
+        target = self.db.upsert_target("tcp", "kapali.ornek.test", 443, "Kapalı", "manual")
+        with self.db._lock, self.db.conn:
+            self.db.conn.execute("UPDATE targets SET enabled = 0 WHERE id = ?", (target,))
+        self.db.create_report(BASE + 9 * H, "pending",
+                              {"saat": "x", "anlar": [], "tek_satir_anlar": ["a1 kapali.ornek.test"]})
+        with self.assertLogs("aion2_ag_izleyici", "WARNING"):
+            self.reporter.step(NOW)
+        self.assertEqual(self.rows()[0]["status"], "failed")
+
+    def test_real_built_payload_passes_the_gate(self):
+        hour = BASE + 9 * H
+        self.add_game_hour(hour)
+        alert = self.db.open_alert("router", "latency_ms", "Ev router'ı", "red", hour + 60_000,
+                                   50.0, 20.0)
+        self.db.close_alert(alert, hour + 120_000)
+        ev = self.db.open_event(self.main, "latency_ms", "red", hour + 5000, 200.0, 150.0,
+                                f"{MAIN_IP}:13328 → bağlantı yavaş")
+        self.db.close_event(ev, hour + 9000)
+        self.reporter.step(NOW)
+        self.assertEqual(len(self.chain.calls), 1)       # kapıya takılmadı
+        self.assertEqual(self.by_hour()[hour]["status"], "done")
+        self.assertNotIn(MAIN_IP, self.chain.calls[0]["user_content"])
+
+
+class RunForeverTest(ReporterTestBase):
+    def test_run_forever_steps_until_stopped(self):
+        hour = BASE + 9 * H
+        self.add_game_hour(hour)
+        stop = threading.Event()
+        done = threading.Event()
+        original = self.reporter.step
+
+        def step_then_stop(now_ms):
+            original(now_ms)
+            done.set()
+            stop.set()
+        self.reporter.step = step_then_stop
+        thread = threading.Thread(target=self.reporter.run_forever, args=(stop,), daemon=True)
+        thread.start()
+        self.assertTrue(done.wait(5))
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(self.by_hour()[hour]["status"], "done")
+
+    def test_step_failure_is_logged_and_loop_continues(self):
+        stop = threading.Event()
+        calls = []
+
+        def flaky(now_ms):
+            calls.append(now_ms)
+            if len(calls) == 1:
+                raise RuntimeError("geçici")
+            stop.set()
+        self.reporter.step = flaky
+        with self.assertLogs("aion2_ag_izleyici", "WARNING"):
+            with mock.patch.object(rep, "CHECK_EVERY_S", 0.01):
+                self.reporter.run_forever(stop)
+        self.assertEqual(len(calls), 2)
+
+
+class CachedLoaderTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.path = Path(self._tmp.name) / "ai.json"
+
+    def test_reads_file_only_when_it_changes(self):
+        loads = []
+
+        def fake_load(path):
+            loads.append(path)
+            return [PROVIDER] if path.exists() else []
+        loader = cached_providers_loader(self.path, fake_load)
+        self.assertEqual((loader(), loader(), loader()), ([], [], []))
+        self.assertEqual(len(loads), 1)                    # dosya yok: bir kez okundu
+        self.path.write_text("{}", encoding="utf-8")
+        self.assertEqual(loader(), [PROVIDER])
+        self.assertEqual(loader(), [PROVIDER])
+        self.assertEqual(len(loads), 2)
+        self.path.write_text('{"providers": []}', encoding="utf-8")   # boyut değişti
+        loader()
+        self.assertEqual(len(loads), 3)
+        self.path.chmod(0o600)                              # izin değişimi de yeniden okutur
+        loader()
+        self.assertEqual(len(loads), 4)
+
+    def test_real_loader_warns_once_for_broken_config(self):
+        self.path.write_text("{bozuk", encoding="utf-8")
+        self.path.chmod(0o600)
+        loader = cached_providers_loader(self.path)
+        with self.assertLogs("aion2_ag_izleyici", "WARNING") as logs:
+            for _ in range(5):
+                self.assertEqual(loader(), [])
+        self.assertEqual(len(logs.records), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
