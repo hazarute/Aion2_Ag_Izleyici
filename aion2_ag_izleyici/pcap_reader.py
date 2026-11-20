@@ -28,6 +28,9 @@ _MAX_RECORD = 262_144          # bundan büyük kayıt bozuk dosyadır; okuma or
 LINK_ETHERNET, LINK_RAW, LINK_LINUX_SLL, LINK_LINUX_SLL2 = 1, 101, 113, 276
 _ETH_IPV4, _ETH_IPV6, _ETH_VLAN = 0x0800, 0x86DD, 0x8100
 
+# WARP'ın şifreli WireGuard tüneli fiziksel arayüzde UDP olarak görünür; oyun dışı UDP sayılmaz.
+WARP_TUNNEL_UDP_PORTS = frozenset({2408})
+
 FLAG_FIN, FLAG_SYN, FLAG_RST, FLAG_ACK = 0x01, 0x02, 0x04, 0x10
 
 
@@ -202,13 +205,14 @@ def analyze_window(packets: Iterable[Packet], game_peers: set[tuple[str, int]],
     """[start_ms, end_ms] penceresindeki paketlerden kalite göstergeleri.
 
     Oyun paketi: karşı adresi `game_peers` içindeki TCP/UDP paketi (gelen: kaynak, giden: hedef).
-    Oyun dışı UDP ayrıca sayılır; oyun dışı TCP yok sayılır. Boşluk yalnız oyun karşı
+    Oyun dışı UDP ayrıca sayılır (WARP tüneli portlarındaki UDP `tunel_udp_paket` altında);
+    oyun dışı TCP yok sayılır. Boşluk yalnız oyun karşı
     adreslerinden gelen paketler arasındadır.
     """
     window = sorted((p for p in packets if start_ms <= p.ts_ms <= end_ms), key=lambda p: p.ts_ms)
     result = {"paket_gelen": 0, "paket_giden": 0, "en_uzun_gelen_bosluk_ms": 0,
               "yeniden_gonderim": 0, "yinelenen_onay": 0, "sifir_pencere": 0,
-              "rst": 0, "fin": 0, "oyun_disi_udp_paket": 0}
+              "rst": 0, "fin": 0, "oyun_disi_udp_paket": 0, "tunel_udp_paket": 0}
     last_incoming: Optional[int] = None
     seen_seq: dict[tuple, set[int]] = {}
     ack_run: dict[tuple, tuple[int, int]] = {}      # akış -> (son onay, art arda sayısı)
@@ -217,7 +221,8 @@ def analyze_window(packets: Iterable[Packet], game_peers: set[tuple[str, int]],
         outgoing = (p.dst, p.dport) in game_peers
         if not incoming and not outgoing:
             if p.proto == "udp":
-                result["oyun_disi_udp_paket"] += 1
+                tunnel = p.sport in WARP_TUNNEL_UDP_PORTS or p.dport in WARP_TUNNEL_UDP_PORTS
+                result["tunel_udp_paket" if tunnel else "oyun_disi_udp_paket"] += 1
             continue
         if incoming:
             result["paket_gelen"] += 1

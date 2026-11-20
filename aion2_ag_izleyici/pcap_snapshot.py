@@ -29,6 +29,7 @@ AVAILABLE_WITHIN_S = 120           # halkada bu süre içinde değişmiş dosya 
 COVER_SLACK_MS = 10_000            # pencere başından bu kadar sonra başlayan kayıt "kısmi" sayılır
 SAVED_MAX_AGE_MS = 7 * 24 * 3600 * 1000
 SAVED_MAX_BYTES = 300_000_000      # saklanan anlık görüntülerin toplam üst sınırı
+SNAPSHOT_MAX_BYTES = 50_000_000    # tek anlık görüntüye en çok kopyalanan bayt (uzun duraklama koruması)
 STEP_EVERY_S = 15
 CLEANUP_EVERY_MS = 3600 * 1000
 
@@ -75,11 +76,19 @@ class PcapSnapshotter:
             self._requests.append(_Request(alert_id, ts_ms))
 
     def step(self, now_ms: int) -> None:
-        """Bekleyen istekler için ilk kopyayı yapar; `an+60 sn` gelenleri bitirir."""
+        """Bekleyen istekler için ilk kopyayı yapar; `an+60 sn` gelenleri bitirir.
+
+        Kayıt servisi çalışmıyorsa (halkada yeni dosya yok) ilk kopyada istek bırakılır: satır
+        yazılmaz, yoksa her kırmızı uyarı "paket kaydı var" izlenimi verirdi."""
         with self._lock:
             requests = list(self._requests)
         for request in requests:
             try:
+                if not request.copied and not self.available():
+                    log.info("Paket kaydı servisi çalışmıyor; anlık görüntü alınmadı (uyarı %s)",
+                             request.alert_id)
+                    self._drop(request)
+                    continue
                 self._advance(request, now_ms)
             except Exception:
                 log.warning("Paket anlık görüntüsü başarısız oldu (uyarı %s)", request.alert_id,
@@ -152,37 +161,63 @@ class PcapSnapshotter:
             self._copy(request, first=False)
         self._finish(request)
         self._drop(request)
+        self.cleanup(now_ms)               # toplam sınırı saatlik temizliği beklemeden uygula
 
     def _copy(self, request: _Request, first: bool) -> None:
         """Pencereyle kesişen halka dosyalarını `saved/<uyarı>/` altına kopyalar.
 
-        Kopya adı dosyanın ilk paket zamanını taşır: halka aynı adı yeni içerikle yeniden
-        kullandığında önceki nesil ezilmez; aynı nesil ikinci kopyada güncel (daha uzun) hâliyle
-        değişir.
+        Pencerenin bitişinden sonra başlayan dosyalar alınmaz; toplam kopya `SNAPSHOT_MAX_BYTES`
+        ile sınırlıdır (an'a en yakın dosyalar önce, sınır aşılırsa anlık görüntü "kısmi").
+        Kopya adı, kopyanın kendisinden okunan ilk paket zamanını taşır: halka aynı adı yeni
+        içerikle yeniden kullandığında önceki nesil ezilmez; aynı nesil ikinci kopyada güncel
+        (daha uzun) hâliyle değişir. Halka klasörü listelenemezse `OSError` yukarı çıkar
+        (`step` günlüğe yazar, satır yazılmaz).
         """
         start_ms = request.ts_ms - WINDOW_BEFORE_MS
-        target = self._saved_dir / str(request.alert_id)
-        earliest: Optional[int] = None
-        for path in sorted(self._ring_files()):
+        end_ms = request.ts_ms + WINDOW_AFTER_MS
+        candidates = []
+        for path in self._ring_files():
             try:
-                if path.stat().st_mtime * 1000 < start_ms:
-                    continue
+                info = path.stat()
                 first_ts = first_timestamp_ms(path)
-                if first_ts is None:
-                    continue
+            except OSError:
+                continue
+            mtime_ms = info.st_mtime * 1000
+            if first_ts is None or mtime_ms < start_ms or first_ts > end_ms:
+                continue
+            if first_ts <= request.ts_ms <= mtime_ms:
+                distance = 0.0
+            else:
+                distance = min(abs(first_ts - request.ts_ms), abs(mtime_ms - request.ts_ms))
+            candidates.append((distance, path.name, path, info.st_size))
+        candidates.sort(key=lambda c: (c[0], c[1]))
+        target = self._saved_dir / str(request.alert_id)
+        used = 0                                      # bu anlık görüntüye kopyalanan bayt
+        earliest: Optional[int] = None
+        for _distance, _name, path, size in candidates:
+            if used + size > SNAPSHOT_MAX_BYTES:
+                request.partial = True
+                break
+            try:
                 target.mkdir(parents=True, exist_ok=True)
-                destination = target / f"{first_ts}-{path.name}"
-                if destination.exists() and destination.stat().st_size > path.stat().st_size:
-                    continue
-                partial = destination.with_name(destination.name + ".part")
+                partial = target / f".{path.name}.part"
                 shutil.copyfile(path, partial)
-                partial.replace(destination)
+                first_ts = first_timestamp_ms(partial)    # halka kopya sırasında dönmüş olabilir
+                if first_ts is None or first_ts > end_ms:
+                    partial.unlink()
+                    continue
+                destination = target / f"{first_ts}-{path.name}"
+                if destination.exists() and destination.stat().st_size > partial.stat().st_size:
+                    partial.unlink()
+                else:
+                    partial.replace(destination)
+                used += destination.stat().st_size
             except OSError as exc:
                 log.warning("Paket kaydı dosyası kopyalanamadı (%s): %s", path.name, exc)
                 continue
             earliest = first_ts if earliest is None else min(earliest, first_ts)
-        if first:
-            request.partial = earliest is None or earliest > start_ms + COVER_SLACK_MS
+        if first and (earliest is None or earliest > start_ms + COVER_SLACK_MS):
+            request.partial = True
 
     def _finish(self, request: _Request) -> None:
         start_ms = request.ts_ms - WINDOW_BEFORE_MS

@@ -566,8 +566,9 @@ def build_payload(db, hour_start_ms: int, hour_end_ms: int, pcap_installed: bool
         else:
             lines.append(_line(moment))
 
-    recent_pcap = pcap_installed or bool(
-        db.pcap_snapshots_between(hour_end_ms - DAY_MS, hour_end_ms))
+    # "none" satırı kaydın OLMADIĞINI söyler; yalnız gerçek (tam/kısmi) kayıt "kurulu" sayılır.
+    recent_pcap = pcap_installed or any(
+        s["status"] != "none" for s in db.pcap_snapshots_between(hour_end_ms - DAY_MS, hour_end_ms))
     payload = {
         "saat": _iso(hour_start_ms),
         "oyun_acik_dk": sum(1 for m in game_minutes

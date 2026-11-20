@@ -213,7 +213,9 @@ class MomentsTest(PayloadTestBase):
                          "kurulu")
         # kayıt satırı var ama boş (none): an için yine "yok"
         self.db.insert_pcap_snapshot(None, HOUR, HOUR + 5000, "", "none", {})
-        self.assertEqual(build_payload(self.db, HOUR, END)["anlar"][0]["paket"], "yok")
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual(payload["anlar"][0]["paket"], "yok")
+        self.assertEqual(payload["paket_kaydi"], "yok")      # "none" satırı kayıt sayılmaz
 
     def test_previous_reports_summaries_capped_at_six(self):
         for i in range(8):

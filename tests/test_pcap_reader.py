@@ -264,11 +264,21 @@ class AnalyzeWindowTest(unittest.TestCase):
         self.assertEqual(result["paket_gelen"], 1)
         self.assertEqual(result["paket_giden"], 0)
 
+    def test_warp_tunnel_udp_is_not_counted_as_non_game_udp(self):
+        warp = ("162.159.192.1", 2408)
+        packets = [pkt(1500, incoming=False, proto="udp", peer=warp),    # hedef 2408
+                   pkt(1600, proto="udp", peer=warp),                    # kaynak 2408
+                   pkt(1700, proto="udp", peer=("198.51.100.7", 3478))]
+        result = self.analyze(packets)
+        self.assertEqual((result["tunel_udp_paket"], result["oyun_disi_udp_paket"]), (2, 1))
+        self.assertEqual((result["paket_gelen"], result["paket_giden"]), (0, 0))
+
     def test_empty_input_gives_all_zero_keys(self):
         result = self.analyze([])
         self.assertEqual(set(result), {
             "paket_gelen", "paket_giden", "en_uzun_gelen_bosluk_ms", "yeniden_gonderim",
-            "yinelenen_onay", "sifir_pencere", "rst", "fin", "oyun_disi_udp_paket"})
+            "yinelenen_onay", "sifir_pencere", "rst", "fin", "oyun_disi_udp_paket",
+            "tunel_udp_paket"})
         self.assertTrue(all(value == 0 for value in result.values()))
 
     def test_accepts_a_generator(self):

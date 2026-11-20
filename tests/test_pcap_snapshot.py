@@ -33,6 +33,11 @@ class SnapshotTestBase(unittest.TestCase):
         self.snap = PcapSnapshotter(self.db, self.ring, self.saved, peers,
                                     clock=lambda: self.now)
 
+    def step(self, now_ms):
+        """Saati adımla birlikte ilerletir (uygulamada saat ve adım aynı zamandır)."""
+        self.now = now_ms / 1000
+        self.snap.step(now_ms)
+
     def alert(self, ts=T0):
         return self.db.open_alert("main", "rtt_ms", "k", "red", ts, 1.0, 1.0)
 
@@ -71,7 +76,7 @@ class AvailabilityTest(SnapshotTestBase):
         self.assertFalse(self.snap.available())
 
     def test_does_not_create_the_ring_dir(self):
-        self.snap.step(T0)
+        self.step(T0)
         self.snap.cleanup(T0)
         self.assertFalse(self.ring.exists())
 
@@ -83,16 +88,16 @@ class SnapshotFlowTest(SnapshotTestBase):
         self.ring_file("kayit.pcap00", times, mtime_ms=T0 + 10 * SECOND)
         self.snap.on_red(alert, T0, "main")
         self.assertFalse(self.saved.exists())                # on_red diske dokunmaz
-        self.snap.step(T0 + 15 * SECOND)
+        self.step(T0 + 15 * SECOND)
         [first_copy] = self.saved_files(alert)               # ilk kopya sonraki adımda
         self.assertEqual(len(list(read_pcap(first_copy))), 100)
         self.assertEqual(self.rows(), [])                    # sonuç henüz yok
-        self.snap.step(T0 + 30 * SECOND)
+        self.step(T0 + 30 * SECOND)
         self.assertEqual(self.rows(), [])
 
         later = [T0 - 90 * SECOND + i * SECOND for i in range(150)]       # ts-90 .. ts+59
         self.ring_file("kayit.pcap00", later, mtime_ms=T0 + 60 * SECOND)
-        self.snap.step(T0 + 60 * SECOND)
+        self.step(T0 + 60 * SECOND)
         [saved] = self.saved_files(alert)                    # aynı dosya güncellendi
         self.assertEqual(len(list(read_pcap(saved))), 150)
         [row] = self.rows()
@@ -102,7 +107,7 @@ class SnapshotFlowTest(SnapshotTestBase):
         self.assertEqual(row["stats"]["paket_gelen"], 120)   # ts-60 .. ts+59
         self.assertEqual(row["stats"]["en_uzun_gelen_bosluk_ms"], 1000)
         self.assertEqual(self.peer_calls[-1], (T0 - 60 * SECOND, T0 + 60 * SECOND))
-        self.snap.step(T0 + 75 * SECOND)
+        self.step(T0 + 75 * SECOND)
         self.assertEqual(len(self.rows()), 1)                # ikinci kez yazılmaz
 
     def test_copy_skips_files_older_than_the_window_and_non_pcap_files(self):
@@ -111,7 +116,7 @@ class SnapshotFlowTest(SnapshotTestBase):
         self.ring_file("kayit.pcap01", [T0 - 90 * SECOND, T0 + SECOND])
         (self.ring / "notlar.txt").write_text("x")
         self.snap.on_red(alert, T0, "main")
-        self.snap.step(T0 + 15 * SECOND)
+        self.step(T0 + 15 * SECOND)
         [copied] = self.saved_files(alert)
         self.assertTrue(copied.name.endswith("kayit.pcap01"))
 
@@ -121,51 +126,139 @@ class SnapshotFlowTest(SnapshotTestBase):
         self.ring_file("kayit.pcap00", times, mtime_ms=T0 + 400 * SECOND)
         self.snap.on_red(first, T0, "main")
         self.snap.on_red(second, T0 + 90 * SECOND, "wan")    # 2 dk içinde: paylaşır
-        self.snap.step(T0 + 100 * SECOND)
+        self.step(T0 + 100 * SECOND)
         self.assertEqual([r["alert_id"] for r in self.rows()], [first])
         self.assertEqual(self.saved_files(second), [])
         self.snap.on_red(third, T0 + 200 * SECOND, "main")   # ilkinden 2 dk sonra: yeni
-        self.snap.step(T0 + 270 * SECOND)
+        self.step(T0 + 270 * SECOND)
         self.assertEqual([r["alert_id"] for r in self.rows()], [first, third])
         self.assertEqual(sorted(p.name for p in self.saved.iterdir()),
                          sorted([str(first), str(third)]))
 
     def test_late_first_step_still_copies_and_finishes(self):
         alert = self.alert()
-        self.ring_file("kayit.pcap00", [T0 - 55 * SECOND, T0 + 50 * SECOND])
+        self.ring_file("kayit.pcap00", [T0 - 55 * SECOND, T0 + 50 * SECOND],
+                       mtime_ms=T0 + 300 * SECOND)
         self.snap.on_red(alert, T0, "main")
-        self.snap.step(T0 + 300 * SECOND)                    # uygulama uzun süre adım atmadı
+        self.step(T0 + 300 * SECOND)                    # uygulama uzun süre adım atmadı
         [row] = self.rows()
         self.assertEqual((row["status"], row["stats"]["paket_gelen"]), ("full", 2))
 
-    def test_none_when_no_ring_files(self):
+    def test_none_when_ring_files_hold_no_packets(self):
         alert = self.alert()
+        self.ring.mkdir(parents=True)
+        path = self.ring / "kayit.pcap00"
+        path.write_bytes(pcap_bytes(276, []))                # servis çalışıyor, paket yok
+        os.utime(path, (T0 / 1000, T0 / 1000))
         self.snap.on_red(alert, T0, "main")
-        self.snap.step(T0 + 15 * SECOND)
-        self.snap.step(T0 + 60 * SECOND)
+        self.step(T0 + 15 * SECOND)
+        self.step(T0 + 60 * SECOND)
         [row] = self.rows()
         self.assertEqual((row["status"], row["stats"], row["path"]), ("none", {}, ""))
         self.assertEqual((row["start_ms"], row["end_ms"]), (T0 - 60 * SECOND, T0 + 60 * SECOND))
+
+    def test_no_row_and_payload_says_yok_when_the_service_is_not_running(self):
+        from aion2_ag_izleyici.report_payload import build_payload
+        alert = self.alert()
+        self.snap.on_red(alert, T0, "main")                  # halka klasörü hiç yok
+        with self.assertLogs("aion2_ag_izleyici", "INFO"):
+            self.step(T0 + 15 * SECOND)
+        self.step(T0 + 60 * SECOND)
+        self.assertEqual(self.rows(), [])
+        hour = T0 // 3_600_000 * 3_600_000
+        self.assertEqual(build_payload(self.db, hour, hour + 3_600_000)["paket_kaydi"], "yok")
+
+    def test_no_row_when_ring_files_are_stale(self):
+        alert = self.alert()
+        self.ring_file("kayit.pcap00", [T0 - 400 * SECOND], mtime_ms=T0 - 300 * SECOND)
+        self.snap.on_red(alert, T0, "main")
+        with self.assertLogs("aion2_ag_izleyici", "INFO"):
+            self.step(T0 + 15 * SECOND)
+        self.step(T0 + 60 * SECOND)
+        self.assertEqual(self.rows(), [])
+        self.assertFalse(self.saved.exists())
 
     def test_partial_when_ring_rotated(self):
         """Pencerenin başını taşıyan dosya döngüde ezilmiş: yalnız sonraki dosya kaldı."""
         alert = self.alert()
         self.ring_file("kayit.pcap01", [T0 - 20 * SECOND + i * SECOND for i in range(80)])
         self.snap.on_red(alert, T0, "main")
-        self.snap.step(T0 + 15 * SECOND)
-        self.snap.step(T0 + 60 * SECOND)
+        self.step(T0 + 15 * SECOND)
+        self.step(T0 + 60 * SECOND)
         [row] = self.rows()
         self.assertEqual(row["status"], "partial")
         self.assertEqual(row["stats"]["paket_gelen"], 80)
 
-    def test_partial_when_files_appear_only_after_first_copy(self):
+    def test_listing_failure_logs_and_writes_no_row(self):
         alert = self.alert()
         self.snap.on_red(alert, T0, "main")
-        self.snap.step(T0 + 15 * SECOND)                     # halka henüz yok
-        self.ring_file("kayit.pcap00", [T0 - 90 * SECOND, T0 + 30 * SECOND])
-        self.snap.step(T0 + 60 * SECOND)
+        with mock.patch.object(self.snap, "available", return_value=True), \
+                mock.patch.object(self.snap, "_ring_files", side_effect=PermissionError("izin yok")):
+            with self.assertLogs("aion2_ag_izleyici", "WARNING"):
+                self.step(T0 + 15 * SECOND)
+        self.step(T0 + 60 * SECOND)
+        self.assertEqual(self.rows(), [])
+
+    def test_files_starting_after_the_window_are_not_copied(self):
+        alert = self.alert()
+        self.ring_file("kayit.pcap00", [T0 - 90 * SECOND, T0 + 10 * SECOND])
+        self.ring_file("kayit.pcap01", [T0 + 61 * SECOND, T0 + 100 * SECOND],
+                       mtime_ms=T0 + 400 * SECOND)         # uyanma sonrası: pencereden sonra
+        self.snap.on_red(alert, T0, "main")
+        self.step(T0 + 400 * SECOND)
+        [copied] = self.saved_files(alert)
+        self.assertTrue(copied.name.endswith("kayit.pcap00"))
+        [row] = self.rows()
+        self.assertEqual(row["status"], "full")
+
+    def test_per_snapshot_copy_cap_prefers_files_nearest_the_alert_and_marks_partial(self):
+        alert = self.alert()
+        for index, offset in enumerate((-50, -30, -10, 10)):     # beş dosya, 3'ü sığar
+            times = [T0 + offset * SECOND, T0 + (offset + 1) * SECOND]
+            self.ring_file(f"kayit.pcap0{index}", times, mtime_ms=T0 + (offset + 1) * SECOND + 5000)
+        self.ring_file("kayit.pcap09", [T0 - 90 * SECOND, T0 - 80 * SECOND],
+                       mtime_ms=T0 - 55 * SECOND)          # an'ı kapsamaz, en uzak
+        size = (self.ring / "kayit.pcap00").stat().st_size
+        self.snap.on_red(alert, T0, "main")
+        with mock.patch.object(pcap_snapshot, "SNAPSHOT_MAX_BYTES", size * 3 + 1):
+            self.step(T0 + 15 * SECOND)
+            self.step(T0 + 60 * SECOND)
+        names = [p.name.split("-", 1)[1] for p in self.saved_files(alert)]
+        self.assertEqual(len(names), 3)
+        self.assertEqual(sorted(names), ["kayit.pcap01", "kayit.pcap02", "kayit.pcap03"])
         [row] = self.rows()
         self.assertEqual(row["status"], "partial")
+
+    def test_cleanup_runs_after_each_finished_snapshot(self):
+        old = self.saved / "7"
+        old.mkdir(parents=True)
+        (old / "x.pcap00").write_bytes(b"x")
+        stamp = (T0 - 9 * 86_400_000) / 1000
+        os.utime(old / "x.pcap00", (stamp, stamp))
+        alert = self.alert()
+        self.ring_file("kayit.pcap00", [T0 - 90 * SECOND, T0 + 30 * SECOND])
+        self.snap.on_red(alert, T0, "main")
+        self.step(T0 + 15 * SECOND)
+        self.assertTrue(old.exists())                        # henüz bitmedi
+        self.step(T0 + 60 * SECOND)
+        self.assertFalse(old.exists())
+        self.assertEqual(len(self.saved_files(alert)), 1)
+
+    def test_copy_name_comes_from_the_copy_not_the_source(self):
+        """Kopya sırasında halka dönerse ad, kopyalanan baytların ilk zamanını taşır."""
+        alert = self.alert()
+        old = self.ring_file("kayit.pcap00", [T0 - 90 * SECOND, T0 + 5 * SECOND])
+        newer = pcap_bytes(276, [(T0 + 20 * SECOND, sll2(tcp4(GAME, LOCAL, 13328, 40000)))])
+        real_copy = pcap_snapshot.shutil.copyfile
+
+        def rotating_copy(src, dst, **kw):
+            old.write_bytes(newer)                          # kaynak okunup kopyalanmadan dönüyor
+            return real_copy(src, dst, **kw)
+        self.snap.on_red(alert, T0, "main")
+        with mock.patch.object(pcap_snapshot.shutil, "copyfile", rotating_copy):
+            self.step(T0 + 15 * SECOND)
+        [copied] = self.saved_files(alert)
+        self.assertTrue(copied.name.startswith(f"{T0 + 20 * SECOND}-"))
 
     def test_reused_ring_name_keeps_the_earlier_copy(self):
         """Halka aynı adı yeni içerikle yeniden kullanınca ilk kopya ezilmez."""
@@ -173,9 +266,9 @@ class SnapshotFlowTest(SnapshotTestBase):
         self.ring_file("kayit.pcap00", [T0 - 70 * SECOND, T0 - 30 * SECOND],
                        mtime_ms=T0 + 5 * SECOND)
         self.snap.on_red(alert, T0, "main")
-        self.snap.step(T0 + 15 * SECOND)
+        self.step(T0 + 15 * SECOND)
         self.ring_file("kayit.pcap00", [T0 + 20 * SECOND, T0 + 40 * SECOND])    # yeni nesil
-        self.snap.step(T0 + 60 * SECOND)
+        self.step(T0 + 60 * SECOND)
         self.assertEqual(len(self.saved_files(alert)), 2)
         [row] = self.rows()
         self.assertEqual((row["status"], row["stats"]["paket_gelen"]), ("full", 3))
@@ -189,8 +282,8 @@ class SnapshotFlowTest(SnapshotTestBase):
         path.write_bytes(pcap_bytes(276, frames))
         os.utime(path, (T0 / 1000, T0 / 1000))
         self.snap.on_red(alert, T0, "main")
-        self.snap.step(T0 + 15 * SECOND)
-        self.snap.step(T0 + 60 * SECOND)
+        self.step(T0 + 15 * SECOND)
+        self.step(T0 + 60 * SECOND)
         [row] = self.rows()
         self.assertEqual(row["stats"]["oyun_disi_udp_paket"], 1)
 
@@ -201,13 +294,13 @@ class SnapshotFlowTest(SnapshotTestBase):
         os.utime(self.ring / "kayit.pcap00", (T0 / 1000, T0 / 1000))
         self.snap.on_red(alert, T0, "main")
         with self.assertLogs("aion2_ag_izleyici", "WARNING"):
-            self.snap.step(T0 + 15 * SECOND)
-            self.snap.step(T0 + 60 * SECOND)
+            self.step(T0 + 15 * SECOND)
+            self.step(T0 + 60 * SECOND)
         [row] = self.rows()
         self.assertEqual((row["status"], row["stats"]), ("none", {}))
 
     def test_step_with_nothing_requested_is_a_noop(self):
-        self.snap.step(T0)
+        self.step(T0)
         self.assertEqual(self.rows(), [])
         self.assertFalse(self.saved.exists())
 
