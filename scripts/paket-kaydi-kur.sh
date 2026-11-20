@@ -100,7 +100,7 @@ After=network-online.target
 StartLimitIntervalSec=300
 StartLimitBurst=5
 [Service]
-ExecStart=/usr/bin/tcpdump -i any -n -p -s 96 -U -Z ${KULLANICI} -C 10 -W 20 -w ${RING_DIR}/kayit.pcap "tcp port 13328 or (udp and not port 53 and not port 443 and not port 123 and not port 5353)"
+ExecStart=/usr/bin/tcpdump -i any -n -p -s 96 -U -Z ${KULLANICI} -C 10 -W 20 -w ${RING_DIR}/kayit.pcap "tcp port 13328 or (udp and not port 53 and not port 443 and not port 123 and not port 5353 and not port 2408)"
 Restart=on-failure
 RestartSec=10
 ProtectSystem=strict

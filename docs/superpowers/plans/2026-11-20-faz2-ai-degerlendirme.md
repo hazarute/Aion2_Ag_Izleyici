@@ -309,7 +309,7 @@ Ortak sabitler: katman adları `"main" | "router" | "internet" | "nic" | "host" 
 - Produces:
   - `Packet` (frozen: `ts_ms: int, src: str, dst: str, proto: str ("tcp"|"udp"), sport: int, dport: int, flags: int, seq: int, ack: int, win: int, payload_len: int`).
   - `read_pcap(path: Path) -> Iterator[Packet]` — klasik pcap (mikro ve nano saniye sihirli sayıları, iki bayt sırası); bağlantı türleri 1 (Ethernet), 101 (RAW), 113 (LINUX_SLL), 276 (LINUX_SLL2); IPv4 ve IPv6; yarım son kayıt sessizce atlanır; tanınmayan bağlantı türü → boş yineleyici + günlük.
-  - `analyze_window(packets: Iterable[Packet], game_peers: set[tuple[str, int]], start_ms: int, end_ms: int) -> dict` → `{"paket_gelen", "paket_giden", "en_uzun_gelen_bosluk_ms", "yeniden_gonderim", "yinelenen_onay", "sifir_pencere", "rst", "fin", "oyun_disi_udp_paket"}`; yeniden gönderim = aynı akışta daha önce görülmüş `seq` ile yükü olan paket; yinelenen onay = yükü olmayan, aynı `ack`'li ardışık 3. ve sonraki paket; boşluk yalnız oyun karşı adreslerinden gelen paketler arasında.
+  - `analyze_window(packets: Iterable[Packet], game_peers: set[tuple[str, int]], start_ms: int, end_ms: int) -> dict` → `{"paket_gelen", "paket_giden", "en_uzun_gelen_bosluk_ms", "yeniden_gonderim", "yinelenen_onay", "sifir_pencere", "rst", "fin", "oyun_disi_udp_paket", "tunel_udp_paket"}`; yeniden gönderim = aynı akışta daha önce görülmüş `seq` ile yükü olan paket; yinelenen onay = yükü olmayan, aynı `ack`'li ardışık 3. ve sonraki paket; boşluk yalnız oyun karşı adreslerinden gelen paketler arasında.
   - `class PcapSnapshotter: __init__(self, db, ring_dir: Path, saved_dir: Path, game_peers: Callable[[int, int], set], clock=time.time)`; `available(self) -> bool` (ring klasöründe son 120 sn içinde değişmiş dosya); `on_red(self, alert_id: int, ts_ms: int, layer: str) -> None` (hemen: `[ts-60s, şimdi]` ile kesişen dosyaları `saved/<alert_id>/`'a kopyalar; `ts+60s` için ikinci kopya planlar); `step(self, now_ms: int) -> None` (zamanı gelen ikinci kopyayı yapar, pencereyi çözümler, `insert_pcap_snapshot` ile `full` / ilk kopya döngüde ezildiyse `partial` / hiç dosya yoksa `none`); `cleanup(self, now_ms: int) -> None` (7 günden eski ve 300 MB üstündeki en eski `saved/*` silinir). Aynı 2 dk içindeki kırmızı uyarılar tek anlık görüntüyü paylaşır.
   - `__main__._run`: snapshotter `add_red_listener` ile bağlanır; `ag-izleyici-paket` iş parçacığı 15 sn'de bir `step` ve saatte bir `cleanup`.
 
@@ -336,7 +336,7 @@ Ortak sabitler: katman adları `"main" | "router" | "internet" | "nic" | "host" 
     Description=Aion 2 Ağ İzleyici paket başlığı kaydı (yalnız başlık, dönen 20x10 MB)
     After=network-online.target
     [Service]
-    ExecStart=/usr/bin/tcpdump -i any -n -p -s 96 -U -Z <kullanıcı> -C 10 -W 20 -w <ring>/kayit.pcap "tcp port 13328 or (udp and not port 53 and not port 443 and not port 123 and not port 5353)"
+    ExecStart=/usr/bin/tcpdump -i any -n -p -s 96 -U -Z <kullanıcı> -C 10 -W 20 -w <ring>/kayit.pcap "tcp port 13328 or (udp and not port 53 and not port 443 and not port 123 and not port 5353 and not port 2408)"
     Restart=on-failure
     RestartSec=10
     ProtectSystem=strict

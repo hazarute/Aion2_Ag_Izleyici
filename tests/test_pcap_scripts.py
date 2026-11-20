@@ -11,7 +11,7 @@ UNINSTALL = PROJECT_ROOT / "scripts" / "paket-kaydi-kaldir.sh"
 
 EXECSTART = ('ExecStart=/usr/bin/tcpdump -i any -n -p -s 96 -U -Z ${KULLANICI} -C 10 -W 20 '
              '-w ${RING_DIR}/kayit.pcap "tcp port 13328 or (udp and not port 53 and not port 443 '
-             'and not port 123 and not port 5353)"')
+             'and not port 123 and not port 5353 and not port 2408)"')
 UNIT_LINES = (
     "[Unit]",
     "Description=Aion 2 Ağ İzleyici paket başlığı kaydı (yalnız başlık, dönen 20x10 MB)",

@@ -148,7 +148,7 @@ Her rapor için yerel saat, durum, cevap veren servis, genel durum, özet, sorun
 
 Bu özellik **isteğe bağlıdır ve ayrı kurulur**; kurmazsan Ağ İzleyici bunsuz da tam çalışır, hiç disk yeri tutmaz. Kurarsan, bilgisayar açıkken arka planda küçük bir kayıt servisi çalışır. Ağ İzleyici bir kırmızı uyarı (kötü bir an) yakaladığında, o anın etrafındaki paket kaydına bakıp sorunun izini sürmeye çalışır. Kurulmadıysa uygulama bunu sorun etmez: değerlendirmeye paket bilgisi eklenmez (servise özetle birlikte "paket kaydı yok" bilgisi gider).
 
-**Neyi kaydeder.** Yalnızca paketlerin **başlıklarını** kaydeder (paket, internette gönderilen veri parçasıdır; başlık da üstündeki "kimden kime" etiketidir). Paketin içindekilere, yani oyunun ya da başka bir programın gönderdiği asıl veriye bakmaz, onu kaydetmez. Yalnızca iki tür trafiği dinler: oyunun ana bağlantısı (port 13328; port, bilgisayarın bir programa ayırdığı numaralı kapıdır) ve DNS, web (443), saat ve yerel ağ duyurusu kapıları dışındaki UDP trafiği. UDP, TCP'ye benzeyen ikinci bir veri alışverişi yöntemidir. Web gezintisi dahil diğer TCP trafiği ve DNS (site adlarını sayılara çeviren sistem) sorguları kaydedilmez. Servis yalnızca dinler; hiçbir şey göndermez.
+**Neyi kaydeder.** Yalnızca paketlerin **başlıklarını** kaydeder (paket, internette gönderilen veri parçasıdır; başlık da üstündeki "kimden kime" etiketidir). Paketin içindekilere, yani oyunun ya da başka bir programın gönderdiği asıl veriye bakmaz, onu kaydetmez. Yalnızca iki tür trafiği dinler: oyunun ana bağlantısı (port 13328; port, bilgisayarın bir programa ayırdığı numaralı kapıdır) ve DNS, web (443), saat, yerel ağ duyurusu ve WARP tüneli (2408) kapıları dışındaki UDP trafiği. UDP, TCP'ye benzeyen ikinci bir veri alışverişi yöntemidir. Web gezintisi dahil diğer TCP trafiği ve DNS (site adlarını sayılara çeviren sistem) sorguları kaydedilmez. Servis yalnızca dinler; hiçbir şey göndermez.
 
 **Ne kadar yer tutar.** Servis her biri 10 MB olan 20 dosyayı sırayla yazar; dolunca en eskisinin üstüne yazar. Yani dönen kayıt hiçbir zaman 200 MB'ı geçmez. Kırmızı bir anın kaydı kopyalanıp ayrıca saklanır; bu kopyalar toplam en çok 300 MB tutar ve **7 gün** sonra silinir. Her şey birlikte en çok 1 GB'ı geçmez.
 
@@ -207,7 +207,7 @@ Yol takibi (verinin internette hangi duraklardan geçtiğini gösteren izleme) i
 
 Paket kaydı servisini kurduysan o da yalnızca dinler: ağdan geçen paketlerin başlıklarını dosyaya yazar, hiçbir şey göndermez ve ağ ayarlarını değiştirmez. Kurmadıysan hiçbir şey dinlenmez.
 
-Yapay zekâ değerlendirmesini açtıysan, biten her saat için ayar dosyasındaki servislere internet üzerinden maskelenmiş bir özet gönderilir ; cevap alınamazsa sonra yeniden denenir. Ayrıntı için "Yapay zekâ değerlendirmesi" bölümüne bak. Açmadıysan bu özellik hiçbir yere bağlanmaz.
+Yapay zekâ değerlendirmesini açtıysan, biten her saat için ayar dosyasındaki servislere internet üzerinden maskelenmiş bir özet gönderilir; cevap alınamazsa sonra yeniden denenir. Ayrıntı için "Yapay zekâ değerlendirmesi" bölümüne bak. Açmadıysan bu özellik hiçbir yere bağlanmaz.
 
 ## Bilinen sınırlar
 
