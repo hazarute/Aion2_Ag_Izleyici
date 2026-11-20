@@ -20,6 +20,7 @@
 const MIN_GAME_STALE_S = 30;           // oyun şeridi en az bu kadar sn veri gelmeyince soluklaşır
 const GAME_HIDE_AFTER_S = 120;         // bitmiş oyun şeridi en az bu kadar sn sonra ekrandan kalkar
 const EVENT_POLL_MS = 10 * 1000;
+const REPORT_POLL_MS = 60 * 1000;
 const POLL_TIMEOUT_MS = 10 * 1000;
 const ACTION_TIMEOUT_MS = 25 * 1000;   // Başlat, bitmekte olan bir turu bekleyebilir
 const MAX_EVENT_ROWS = 300;
@@ -391,13 +392,49 @@ function autostartNotice(status) {
   return "";
 }
 
+// "Son değerlendirme" kutusunun metni. Sunucu yanıtı bozuksa ya da durum bilinmiyorsa "" döner
+// (kutu gizlenir). "Bekliyor": rapor açıldı ama henüz hiçbir servisten cevap alınamadı.
+function reportBoxText(report) {
+  if (!report || typeof report !== "object" || Array.isArray(report)) {
+    return "";
+  }
+  const hour = typeof report.saat === "string" && report.saat ? report.saat : "—";
+  switch (report.state) {
+    case "tamam":
+      return "Son değerlendirme (" + hour + "): " +
+        (typeof report.ozet === "string" && report.ozet ? report.ozet : "—");
+    case "kapali":
+      return "Değerlendirme kapalı — API anahtarı eklenmemiş.";
+    case "yok":
+      return "Henüz değerlendirme yok.";
+    case "bekliyor":
+      return "Değerlendirme bekliyor (servislere ulaşılamadı).";
+    case "basarisiz":
+      return "Değerlendirme yapılamadı (" + hour + ").";
+    default:
+      return "";
+  }
+}
+
+// Kutunun renk sınıfı: yalnız tamamlanmış değerlendirmede, bilinen üç genel durumdan biri için.
+const REPORT_CLASSES = { iyi: "report-iyi", dikkat: "report-dikkat", kotu: "report-kotu" };
+
+function reportBoxClass(report) {
+  if (!report || typeof report !== "object" || report.state !== "tamam") {
+    return "";
+  }
+  return Object.prototype.hasOwnProperty.call(REPORT_CLASSES, report.genel_durum)
+    ? REPORT_CLASSES[report.genel_durum]
+    : "";
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     tierClass, levelClass, warpInfo, fmtNum, fmtMs, fmtPct, fmtEventValue, metricLabel,
     eventTimeText, formatLocalMinute, defaultRange, minuteValue, buildQuery,
     rangeState, parseWholeNumber, parseThreshold, targetRank, sortTargets, mergeRows, trimRows,
     buildChartData, redTimes, stripView, addressText, eventTargetView, seriesNeedsReload, dropFutureRows, manualSignature, staleThresholdSeconds, hideThresholdSeconds, formatClockLabel, xAxisLabels,
-    autostartView, autostartNotice,
+    autostartView, autostartNotice, reportBoxText, reportBoxClass,
   };
 }
 
@@ -436,6 +473,8 @@ if (typeof document !== "undefined") {
       pollAgain: false,         // istek sürerken yeni bir yenileme istendi
       pollTimer: null,
       eventsTimer: null,
+      reportTimer: null,
+      reportSeq: 0,
       reloadGen: 1,             // artınca seriler baştan çekilir
       loadedGen: 0,
       eventsSeq: 0,
@@ -1427,6 +1466,43 @@ if (typeof document !== "undefined") {
       }
     }
 
+    /* ---------- son değerlendirme kutusu ---------- */
+
+    function renderReportBox(report) {
+      const box = $("son-degerlendirme");
+      const text = reportBoxText(report);
+      setText(box, text);
+      box.className = ("report-box " + reportBoxClass(report)).trim();
+      show(box, text !== "");
+    }
+
+    async function loadReport() {
+      app.reportSeq += 1;
+      const seq = app.reportSeq;
+      try {
+        const report = await api("GET", "api/report/latest");
+        if (seq === app.reportSeq) {
+          renderReportBox(report);
+        }
+      } catch (ignored) {
+        // Ulaşılamazsa son gösterilen metin kalır; çevrimdışı uyarısını yoklama kendisi verir.
+      }
+    }
+
+    async function runReportPoll() {
+      app.reportTimer = null;
+      if (app.closed) {
+        return;
+      }
+      try {
+        await loadReport();
+      } finally {
+        if (!app.closed) {
+          app.reportTimer = setTimeout(runReportPoll, REPORT_POLL_MS);
+        }
+      }
+    }
+
     function downloadCsv(path) {
       const range = currentRange();
       const link = document.createElement("a");
@@ -1510,6 +1586,7 @@ if (typeof document !== "undefined") {
       updateRangeHint();
       schedulePoll(0);
       app.eventsTimer = setTimeout(runEventsPoll, 0);
+      app.reportTimer = setTimeout(runReportPoll, 0);
     }
 
     start();

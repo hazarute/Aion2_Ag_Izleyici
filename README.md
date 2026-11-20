@@ -87,23 +87,29 @@ Eşikleri (gecikme 100/200 ms, paket kaybı %1/%10, titreme 30/50 ms varsayılan
 
 Şeritlerin altındaki **Olay listesi**, eşiklerin aşıldığı anları ve WARP durum değişikliklerini tarih aralığıyla süzerek gösterir. **Olayları CSV indir** ve **Ölçümleri CSV indir** düğmeleri kayıtları CSV (Excel veya LibreOffice'te açılan basit tablo dosyası) olarak indirir. Olay listesinde ve olay CSV'sinde her olayın hedef adının yanında adresi de (`adres` sütunu) bulunur; böylece aynı adı taşıyan birden çok oyun bağlantısı birbirinden ayırt edilir. Tarih aralığını seçip **Filtrele**'ye basarsan ve **Bitiş** geçmişte kalıyorsa liste o aralıkta sabit kalır (ekranda bir ipucu çıkar); yeni olayları görmek için **Son 24 saate dön** düğmesine bas.
 
-## Kayıtlar nerede
+## Yapay zekâ değerlendirmesi
 
-Ölçümler ve olaylar tek bir veritabanı dosyasında tutulur:
+Bu özellik **isteğe bağlıdır ve kapalı başlar**. Açarsan Ağ İzleyici, biten her saatin ölçümlerini ücretsiz bir yapay zekâ servisine özetletir ve cevabı kaydeder. Cevap yalnızca okuman için saklanır; uygulama onu hiçbir ayara uygulamaz, hiçbir şeyi kendiliğinden değiştirmez.
 
-`~/.local/share/aion2-ag-izleyici/izleyici.db`
+**Ne yapar.** Her saat bittikten yaklaşık 2 dakika sonra o saatin ölçümlerinden kısa bir özet hazırlanır: katman başına (oyun bağlantısı, router, internet, bilgisayarın kendisi) tipik ve en kötü değerler, saat içindeki sorunlu anlar ve yol takibi özeti. Servis bu anların büyük ihtimalle nereden kaynaklandığını (ev ağı, internet sağlayıcı, WARP, oyun sunucusuna giden yol, bilgisayar ya da belirsiz) ve ne kadar emin olduğunu söyler. Ayrıca "şu ölçüm eksik", "şu alarm şüpheli" gibi geliştirme notları yazar. Oyunun açık olmadığı ve hiçbir sorunun yaşanmadığı sessiz saatler için ve ölçüm yapılmamış saatler için servise hiçbir şey gönderilmez. Uygulama bir süre kapalı kaldıysa açıldığında yalnızca son 24 saatin eksik raporları hazırlanır; bir saat için en çok bir rapor vardır.
 
-Dosyanın içindeki tabloların anlamı `docs/veritabani.md` belgesinde anlatılır. Ölçümler varsayılan olarak 7 gün, olaylar 90 gün saklanır; eskiler kendiliğinden silinir.
+**Servise ne gider, ne gitmez.** Gönderilen şey ham kayıtların kendisi değil, uygulamanın hesapladığı sayısal bir özettir. Bu özetten önce şunlar silinir ya da başka bir şeyle değiştirilir (buna maskeleme denir): bütün IP adresleri ("router_a", "ana_sunucu_a" gibi etiketlerle değiştirilir), bilgisayarının adı, kullanıcı adın ve klasör yolları. Gönderimden hemen önce özet bir kez daha taranır; içinde bir adres ya da ad kalırsa o rapor hiç gönderilmez ve "başarısız" sayılır. API anahtarların (servislere girişte kullanılan gizli şifre) yalnızca aşağıdaki ayar dosyasında durur; veritabanına, günlüğe, rapora ya da servise giden özete yazılmaz.
 
-Uygulama ayrıca bir tanı günlüğü tutar: ağ sorunlarının deseni (ne zaman başladı, ne zaman bitti, WARP durumu neydi) arayüzde görünmez, yalnızca aynı veritabanındaki `diagnostics` tablosunda durur; tanı satırları olaylarla aynı süre (90 gün) saklanır. Oyunun ana bağlantısı yeni bir sokete geçtiğinde yeni bağlantının ilk 15 saniyesi kaydedilir ama kötü sayılmaz ve olay üretmez; çünkü yeni soketin ölçüm değerleri bu sürede güvenilir değildir. Uygulamanın yeni sürümü eski veritabanını ilk açışında yanına `izleyici.db.v1-yedek` adıyla bir yedek kopya alır.
+**Açmak için gerekenler.** Aşağıdaki servislerden en az birinden ücretsiz bir API anahtarı alıp ayar dosyasına yazman gerekir. Üçünü de eklersen sırayla denenir: biri kota (servisin ücretsiz sunduğu kullanım sınırı) doldurduysa, yanıt vermezse ya da hata verirse sıradakine geçilir.
 
-Uygulamanın günlük dosyası (uygulamanın tuttuğu not defteri) ve çalışırken tuttuğu küçük süreç numarası dosyası `~/.local/state/aion2-ag-izleyici/` klasöründedir. Bir sorun olursa iki dosyaya bak: `izleyici-baslatma.log` son açılış denemesinin hata mesajlarını tutar (her açılışta sıfırlanır), `izleyici.log` uygulamanın çalışırken yazdığı notları ve hataları tutar.
+1. **Groq:** tarayıcıda `console.groq.com` adresine git, hesap aç, **API Keys** bölümünden **Create API Key** düğmesine bas ve çıkan anahtarı kopyala.
+2. **OpenRouter:** `openrouter.ai` adresinde hesap aç, **Keys** bölümünden **Create Key** de ve anahtarı kopyala.
+3. **Google Gemini:** `aistudio.google.com` adresinde Google hesabınla gir, **Get API key** düğmesinden anahtar oluştur ve kopyala.
 
-### Yapay zekâ servisi ayarı (anahtar dosyası)
+Sonra ayar dosyasını oluştur. Terminalde şunları sırayla çalıştır:
 
-Saatlik değerlendirme için ücretsiz yapay zekâ servisleri sırayla denenir; biri kota, zaman aşımı veya hata verirse sıradakine geçilir. Servis listesi ve API anahtarları (servislere girişte kullanılan gizli şifre) yalnızca şu dosyada durur ve dosya izni 600 olmalıdır (yalnız sen okuyabilirsin):
+```
+mkdir -p ~/.config/aion2-ag-izleyici
+nano ~/.config/aion2-ag-izleyici/ai.json
+chmod 600 ~/.config/aion2-ag-izleyici/ai.json
+```
 
-`~/.config/aion2-ag-izleyici/ai.json`
+`nano` açılınca aşağıdaki metni yapıştır, aldığın anahtarları ilgili `"api_key"` alanlarına yaz (almadığın servisin anahtarını boş bırakabilirsin), **Ctrl+O**, **Enter**, **Ctrl+X** ile kaydet. Son komut dosyanın iznini 600 yapar: dosyayı yalnız sen okuyabilirsin. İzin bundan geniş olursa uygulama günlüğe bir uyarı yazar. Dosya `${XDG_CONFIG_HOME}` ayarlıysa o klasörde, değilse `~/.config/aion2-ag-izleyici/ai.json` yolundadır.
 
 ```json
 {
@@ -118,7 +124,52 @@ Saatlik değerlendirme için ücretsiz yapay zekâ servisleri sırayla denenir; 
 }
 ```
 
-Liste sırası, servislerin deneme sırasıdır. `api_key` alanı boş olan servis atlanır; hiç anahtar yoksa değerlendirme kapalı kalır. Anahtarlar veritabanına, günlüğe veya rapora yazılmaz. Model adları servislerin belgelerinden alındı; servisler model adlarını zamanla değiştirir, bir servis "model bulunamadı" derse `model` alanını güncelle. OpenRouter'daki `openrouter/free`, ücretsiz modellerden birini kendisi seçer; ücretsiz kullanımda günlük istek sınırı düşüktür (belgeye göre en az 10 kredi yüklemeden günde 50). Gemini modelinin ücretsiz katmanda bulunduğu belgede model bazında **doğrulanamadı**.
+Dosyayı kaydettikten sonra uygulamayı kapatman gerekmez; yaklaşık bir dakika içinde değişiklik fark edilir. Liste sırası servislerin deneme sırasıdır. `api_key` alanı boş olan servis atlanır; hiç anahtar yoksa, dosya yoksa ya da dosya bozuksa değerlendirme kapalı kalır, uygulama normal çalışmaya devam eder ve günlüğe bir kez Türkçe uyarı yazılır.
+
+**Kotalar ve model adları sık değişir.** Servislerin ücretsiz kullanım sınırları ve model adları zamanla değişir; aşağıdakiler yazıldığı andaki belgelere göredir. Bir servis "model bulunamadı" derse `model` alanını servisin güncel belgesine göre düzelt. OpenRouter'daki `openrouter/free`, ücretsiz modellerden birini kendisi seçer; ücretsiz kullanımda günlük istek sınırı düşüktür (belgeye göre en az 10 kredi yüklemeden günde 50). Gemini modelinin ücretsiz katmanda bulunduğu belgede model bazında **doğrulanamadı**. Saatte bir istek bu sınırların hepsinin çok altındadır.
+
+**Ekranda.** Sayfanın üst çubuğunun altındaki kutu son değerlendirmeyi gösterir ve dakikada bir yenilenir. Kutu **yeşilse** genel durum iyi, **sarıysa** dikkat edilmesi gereken bir şey var, **kırmızıysa** kötü demektir. Kutuda şunlardan biri yazar:
+
+- "Son değerlendirme (14:00–15:00): …" ve servisin özeti.
+- "Değerlendirme kapalı — API anahtarı eklenmemiş." (ayar dosyası yok ya da anahtar yok.)
+- "Henüz değerlendirme yok." (açık ama henüz biten bir saatin raporu çıkmadı.)
+- "Değerlendirme bekliyor (servislere ulaşılamadı)." (rapor hazır ama hiçbir servisten cevap alınamadı; uygulama yeniden dener.)
+- "Değerlendirme yapılamadı (14:00–15:00)." (rapor 24 saat içinde gönderilemedi ya da gizlilik taramasından geçmedi.)
+
+**Raporları terminalde okumak.** Ayrıntı için kutu yetmez; terminalde şu komutu kullan (uygulama açıkken de çalışır, veritabanını yalnızca okur):
+
+```
+bin/ag-izleyici rapor
+```
+
+Her rapor için yerel saat, durum, cevap veren servis, genel durum, özet, sorunlu anlar (her biri için kimliği, hangi katmanda olduğu, büyük ihtimalle sebebi, ne kadar emin olunduğu ve kanıtı) ve geliştirme notları yazılır; en yeni rapor en üsttedir. Varsayılan olarak son 5 rapor gösterilir; `bin/ag-izleyici rapor --son 10` sayıyı değiştirir. `bin/ag-izleyici rapor --notlar` yalnız son raporların geliştirme notlarını türüne göre gruplayıp aynı notun kaç kez tekrarlandığıyla birlikte yazar; bu, uygulamayı geliştirirken neyin eksik olduğunu görmek içindir. Hiç rapor yoksa "Henüz değerlendirme raporu yok." yazılır.
+
+## Kayıtlar nerede
+
+Ölçümler ve olaylar tek bir veritabanı dosyasında tutulur:
+
+`~/.local/share/aion2-ag-izleyici/izleyici.db`
+
+Dosyanın içindeki tabloların anlamı `docs/veritabani.md` belgesinde anlatılır. Ölçümler varsayılan olarak 7 gün, olaylar 90 gün saklanır; eskiler kendiliğinden silinir.
+
+Uygulama ayrıca bir tanı günlüğü tutar: ağ sorunlarının deseni (ne zaman başladı, ne zaman bitti, WARP durumu neydi) arayüzde görünmez, yalnızca aynı veritabanındaki `diagnostics` tablosunda durur; tanı satırları olaylarla aynı süre (90 gün) saklanır. Oyunun ana bağlantısı yeni bir sokete geçtiğinde yeni bağlantının ilk 15 saniyesi kaydedilir ama kötü sayılmaz ve olay üretmez; çünkü yeni soketin ölçüm değerleri bu sürede güvenilir değildir. Uygulamanın yeni sürümü eski veritabanını ilk açışında yanına `izleyici.db.v1-yedek` adıyla bir yedek kopya alır.
+
+Uygulamanın günlük dosyası (uygulamanın tuttuğu not defteri) ve çalışırken tuttuğu küçük süreç numarası dosyası `~/.local/state/aion2-ag-izleyici/` klasöründedir. Bir sorun olursa iki dosyaya bak: `izleyici-baslatma.log` son açılış denemesinin hata mesajlarını tutar (her açılışta sıfırlanır), `izleyici.log` uygulamanın çalışırken yazdığı notları ve hataları tutar.
+
+## Disk kullanımı
+
+Ölçümler 7 gün, olaylar ve yapay zekâ raporları 90 gün tutulur, eskiler kendiliğinden silinir (süreleri **Ayarlar**'dan değiştirebilirsin). Silinen kayıtlar dosyayı küçültmez, yalnızca boşalan yer yeniden kullanılır; yani veritabanı dosyası zamanla en yüksek boyutuna yaklaşır ve orada kalır. Bu sayılar bir tahmindir, ölçüm değildir; nasıl hesaplandığı ve varsayımları `docs/veritabani.md` belgesinde "Disk kullanımı tahmini" bölümünde, yeniden çalıştırılabilir bir betikle yazılıdır. Varsayımlar: 2 saniyelik ölçüm aralığı, aynı anda 10 oyun bağlantısı, 7 günlük varsayılan saklama ve en büyük boyutta rapor içerikleri.
+
+| Kullanım | Faz 1 kayıtları (ölçümler) | Faz 2 ile eklenenler | Veritabanı toplamı |
+|---|---|---|---|
+| Oyun günde 24 saat açık (en kötü durum) | yaklaşık 453 MB | yaklaşık 298 MB | yaklaşık 751 MB |
+| Oyun günde 4 saat açık | yaklaşık 172 MB | yaklaşık 96 MB | yaklaşık 268 MB |
+
+Faz 2 ile eklenenler: oyun bağlantılarının veri akışı kayıtları (en büyük kalem), bilgisayarın kendi durumu, yol takibi ve yapay zekâ raporları. Oyun kapalıyken yalnızca router, internet ve Discord ölçüldüğü için büyüme çok yavaştır.
+
+Paket kaydı özelliği (isteğe bağlıdır, ayrı kurulur; kurmazsan hiç yer tutmaz) veritabanından ayrı bir klasörde yer tutar: dönen arabellek 20 dosya × 10 MB = 200 MB, saklanan anlık görüntüler en çok 300 MB ve 7 gün; her şey birlikte en çok 1 GB'ı geçmez.
+
+Yerini şu komutla görebilirsin: `du -sh ~/.local/share/aion2-ag-izleyici/`
 
 ## Uygulama neye dokunmaz
 
@@ -127,6 +178,8 @@ Uygulama bilgisayarının ağ ayarlarını **değiştirmez**. Yalnızca okur: a�
 Oyun sunucularına **hiçbir bağlantı denemesi yapmaz**; oyun adreslerine ölçüm göndermez ve oyun açıkken oyunun adreslerini hedef olarak eklemene de izin vermez.
 
 Kendisinin aktif olarak ölçtüğü yalnızca şu hedefler vardır: ev router'ın (ping), 1.1.1.1 ve 8.8.8.8 (DNS sorgusu), Discord (`gateway.discord.gg`) ve senin elle eklediğin hedefler. Burada ping, karşıya küçük bir mesaj gönderip yanıt süresini ölçme yöntemidir.
+
+Yapay zekâ değerlendirmesini açtıysan, biten her saat için ayar dosyasındaki servislere internet üzerinden maskelenmiş bir özet gönderilir ; cevap alınamazsa sonra yeniden denenir. Ayrıntı için "Yapay zekâ değerlendirmesi" bölümüne bak. Açmadıysan bu özellik hiçbir yere bağlanmaz.
 
 ## Bilinen sınırlar
 

@@ -90,6 +90,7 @@ class _Server(ThreadingHTTPServer):
     db: Database
     on_shutdown: Callable[[], None]
     autostart: Any   # status/enable/disable işlevlerini taşıyan nesne (varsayılan: autostart modülü)
+    ai_enabled: Callable[[], bool]   # yapay zekâ değerlendirmesi açık mı (en az bir servis var mı)
 
     def server_bind(self) -> None:
         # HTTPServer.server_bind getfqdn çağırır (ters DNS araması); gereksiz ve ağa dokunur.
@@ -150,6 +151,16 @@ def _date_range(query: dict) -> tuple[int, int, datetime, datetime]:
     else:
         from_dt = to_dt - timedelta(hours=24)
     return int(from_dt.timestamp() * 1000), to_ms, from_dt, to_dt
+
+
+_REPORT_STATES = {"done": "tamam", "pending": "bekliyor", "failed": "basarisiz",
+                  "disabled": "kapali"}
+
+
+def _hour_range_text(hour_start_ms: int) -> str:
+    """Rapor saatinin yerel aralığı: "14:00–15:00"."""
+    start = datetime.fromtimestamp(hour_start_ms / 1000).astimezone()
+    return f"{start:%H:%M}–{start + timedelta(hours=1):%H:%M}"
 
 
 def _address(host: Optional[str], port) -> str:
@@ -326,6 +337,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send_json(200, self._state())
             if path == "/api/autostart":
                 return self._send_json(200, self._autostart(self.server.autostart.status))
+            if path == "/api/report/latest":
+                return self._send_json(200, self._report_latest())
             if path == "/api/series":
                 return self._send_json(200, self._series(query))
             if path == "/api/events":
@@ -369,6 +382,28 @@ class _Handler(BaseHTTPRequestHandler):
             "db_path": str(self.server.db.path),
             "targets": self.server.db.list_targets(),
         }
+
+    def _report_latest(self) -> dict:
+        """Arayüzdeki "son değerlendirme" kutusunun verisi. İçerik (payload), servis cevabının
+        ayrıntıları ve anahtarlar dışarı verilmez; yalnız durum, saat, genel durum, özet, servis adı."""
+        answer: dict[str, Any] = {"state": "kapali", "saat": None, "genel_durum": None,
+                                  "ozet": None, "servis": None}
+        if not self.server.ai_enabled():
+            return answer
+        report = self.server.db.latest_report()
+        if report is None:
+            answer["state"] = "yok"
+            return answer
+        state = _REPORT_STATES.get(report["status"])
+        if state is None or state == "kapali":
+            return answer
+        answer["state"] = state
+        answer["saat"] = _hour_range_text(report["hour_start_ms"])
+        if state == "tamam":
+            answer["genel_durum"] = report["overall"]
+            answer["ozet"] = report["summary"]
+            answer["servis"] = report["provider"]
+        return answer
 
     def _series(self, query: dict) -> dict:
         now_ms = int(time.time() * 1000)
@@ -512,13 +547,16 @@ def _safe_static_file(rel: str) -> Optional[Path]:
 
 def make_server(monitor: Monitor, db: Database, port: int = DEFAULT_PORT,
                 on_shutdown: Callable[[], None] = lambda: None,
-                autostart: Any = _autostart) -> ThreadingHTTPServer:
+                autostart: Any = _autostart,
+                ai_enabled: Callable[[], bool] = lambda: False) -> ThreadingHTTPServer:
     """Yalnızca 127.0.0.1'e bağlı sunucuyu kurar (port 0: sistem boş port seçer).
 
-    `autostart`: açılışta otomatik başlatma uygulaması; testler sahte bir nesne verir."""
+    `autostart`: açılışta otomatik başlatma uygulaması; testler sahte bir nesne verir.
+    `ai_enabled`: yapay zekâ servisi tanımlı mı (`Reporter.enabled`); verilmezse "kapalı" sayılır."""
     server = _Server(("127.0.0.1", port), _Handler)
     server.monitor = monitor
     server.db = db
     server.on_shutdown = on_shutdown
     server.autostart = autostart
+    server.ai_enabled = ai_enabled
     return server

@@ -299,6 +299,93 @@ Görünümler tabloları birleştirir ve okunur sütunlar ekler. Ham tablolar ye
 
 Ölçümler varsayılan olarak 7 gün, olaylar ve tanılar 90 gün tutulur (ayar panelinden değişir; tanılar olay saklama süresini izler). Faz 2 tablolarından `game_flow`, `host_samples`, `route_traces` (+ `route_hops`) ve `pcap_snapshots` ölçüm süresini; `alerts`, `ai_reports` ve `ai_attempts` olay süresini izler. Eski kayıtları uygulama siler, ama bunu yalnızca ölçüm çalışırken yapar: uygulama açıldıktan sonraki ilk turda ve sonra saatte bir (Durdur ile Başlat arasında temizlik yeniden tetiklenmez; saatlik sayaç uygulama açıkken sürer). Bu yüzden çalışan bir uygulamada bu sürelerden yaklaşık bir saate kadar eski kayıt görülebilir; uygulama kapalıyken temizlik yapılmaz, uzun süre kapalı kalmış bir veritabanında sürelerden çok daha eski kayıtlar bulunabilir ve bunlar uygulama bir sonraki açıldığında ilk turda silinir. Olaylardan, tanılardan ve uyarılardan yalnızca bitmiş olanlar silinir; rapor ve deneme satırları saatin başlangıcına göre silinir.
 
+## Disk kullanımı tahmini
+
+README'deki "Disk kullanımı" sayıları buradaki hesaptan gelir. Hesap iki adımdır: (1) gerçek şemayla geçici bir veritabanı kurulur, her tabloya gerçekçi değerli satırlar yazılır ve satır başına bayt ölçülür (dizinler dahil); (2) bu ölçüler, aşağıdaki varsayımlarla günlük satır sayısıyla çarpılır. Gerçek veritabanına dokunmaz; aşağıdaki betik proje klasöründe çalıştırılarak (kod bloğunu `disk.py` diye kaydedip `python3 disk.py`) yeniden üretilir:
+
+```python
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, ".")   # proje klasöründen çalıştırılır
+from aion2_ag_izleyici.db import Database
+
+# Varsayımlar (değiştirip yeniden çalıştırın)
+OYUN_SOKETI = 10          # aynı anda açık oyun soketi
+SONDA = 4                 # router, 1.1.1.1, 8.8.8.8, Discord
+TUR_S = 2                 # ölçüm aralığı (varsayılan); ölçümler ve game_flow her turda
+HOST_S = 10               # host_samples aralığı
+YOL_HEDEF, YOL_S, DURAK = 2, 300, 15   # yol takibi: 2 hedef, 5 dk, ortalama 15 durak
+OLCUM_GUN, OLAY_GUN = 7, 90            # varsayılan saklama süreleri
+RAPOR_BAYT = 18000        # rapor içeriği tavanı: 6000 belirteç x 3 karakter (en kötü durum)
+N = 20000
+T0 = 1_795_172_400_000
+
+SQL = {
+  "olcum_oyun": ("INSERT INTO measurements (ts_ms, target_id, ok, rtt_ms, jitter_ms, loss_pct, warp, tier, idle, rttvar_ms, retrans_total, data_segs_out, lastrcv_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+    lambda i: (T0 + i * 2000, i % 10 + 1, 1, 23.37 + i % 7, 1.23 + i % 3, 0.4, "connected", "ok", 0, 3.17, i // 40, 900 + i, 120 + i % 500)),
+  "olcum_sonda": ("INSERT INTO measurements (ts_ms, target_id, ok, rtt_ms, jitter_ms, loss_pct, warp, tier, idle) VALUES (?,?,?,?,?,?,?,?,?)",
+    lambda i: (T0 + i * 2000, i % 4 + 1, 1, 11.37 + i % 7, 0.83 + i % 3, 0.0, "connected", "ok", 0)),
+  "game_flow": ("INSERT INTO game_flow (ts_ms, target_id, bytes_in, bytes_out, in_bps, out_bps, lastsnd_ms, minrtt_ms, delivery_bps) VALUES (?,?,?,?,?,?,?,?,?)",
+    lambda i: (T0 + i * 2000, i % 10 + 1, 824982 + i * 900, 8337 + i * 90, 3600.5 + i % 97, 360.5 + i % 31, 25 + i % 400, 8.213, 2171136.5 + i)),
+  "host_samples": ("INSERT INTO host_samples (ts_ms, iface, cpu_psi, mem_psi, io_psi, rx_bps, tx_bps, rx_err, rx_drop, tx_err, tx_drop, game_cpu_pct, game_state, gpu_util_pct, gpu_temp_c, gpu_clock_mhz) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+    lambda i: (T0 + i * 10000, "wlan0", 1.37 + i % 5, 0.13, 0.27 + i % 3, 41234.5 + i, 9123.5 + i, 0, 0, 0, 0, 38.5 + i % 9, "S", 41.5 + i % 20, 52.5, 1650.5)),
+  "route_traces": ("INSERT INTO route_traces (ts_ms, label, host, warp, trigger, reached) VALUES (?,?,?,?,?,?)",
+    lambda i: (T0 + i * 300000, "frankfurt", "mirror.fra10.de.leaseweb.net", "connected", "periodic", 1)),
+  "route_hops": ("INSERT INTO route_hops (trace_id, hop, addr, rtt_ms, loss_pct) VALUES (?,?,?,?,?)",
+    lambda i: (i // 15 + 1, i % 15 + 1, "10.%d.%d.%d" % (i % 250, i % 200, i % 100), 12.37 + i % 40, 0.0)),
+  "ai_reports": ("INSERT INTO ai_reports (hour_start_ms, hour_local, status, created_ms, updated_ms, payload, response, provider, model, overall, summary) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+    lambda i: (T0 + i * 3600000, "2026-11-20T14:00:00+03:00", "done", T0, T0, "x" * RAPOR_BAYT, "y" * 2000, "groq", "openai/gpt-oss-120b", "dikkat", "z" * 300)),
+}
+
+
+def boyut(yol):
+    db = Database(yol)
+    db.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    sayfa = db.conn.execute("PRAGMA page_count").fetchone()[0] - db.conn.execute("PRAGMA freelist_count").fetchone()[0]
+    return db, sayfa * db.conn.execute("PRAGMA page_size").fetchone()[0]
+
+
+bayt = {}
+with tempfile.TemporaryDirectory() as tmp:
+    db, bos = boyut(Path(tmp) / "bos.db")
+    db.close()
+    for ad, (sql, uret) in SQL.items():
+        n = 2000 if ad == "ai_reports" else N
+        db, _ = boyut(Path(tmp) / (ad + ".db"))
+        db.conn.executemany(sql, (uret(i) for i in range(n)))
+        db.conn.commit()
+        db.close()
+        db, toplam = boyut(Path(tmp) / (ad + ".db"))
+        db.close()
+        bayt[ad] = (toplam - bos) / n
+print("satır başına bayt:", {k: round(v, 1) for k, v in bayt.items()})
+
+TUR_GUNDE = 86400 // TUR_S
+for oyun_saat in (24, 4):
+    oyun_tur = TUR_GUNDE * oyun_saat // 24           # oyun soketi ölçülen tur sayısı / gün
+    parca = {
+      "ölçümler": OLCUM_GUN * (SONDA * TUR_GUNDE * bayt["olcum_sonda"] + OYUN_SOKETI * oyun_tur * bayt["olcum_oyun"]),
+      "game_flow": OLCUM_GUN * OYUN_SOKETI * oyun_tur * bayt["game_flow"],
+      "host_samples": OLCUM_GUN * (86400 // HOST_S) * bayt["host_samples"],
+      "yol takibi": OLCUM_GUN * YOL_HEDEF * (86400 // YOL_S) * (bayt["route_traces"] + DURAK * bayt["route_hops"]),
+      "rapor içerikleri": OLAY_GUN * 24 * bayt["ai_reports"],
+    }
+    faz1 = parca["ölçümler"]
+    faz2 = sum(v for k, v in parca.items() if k != "ölçümler")
+    print(f"oyun günde {oyun_saat} saat -> " + ", ".join(f"{k} {v / 1e6:.0f} MB" for k, v in parca.items())
+          + f" | Faz 1 {faz1 / 1e6:.0f} MB, Faz 2 eki {faz2 / 1e6:.0f} MB, toplam {(faz1 + faz2) / 1e6:.0f} MB")
+```
+
+Varsayımlar ve sınırlar:
+
+- **Satır başına bayt ölçülür, tahmin edilmez.** Faz 1 ölçüm satırı oyun soketinde yaklaşık 111, sondada yaklaşık 96 bayttır; eskiden yazılan "yaklaşık 108 bayt" bu ikisinin karışımıdır. Ölçümde kullanılan değerler gerçekçidir ama uydurmadır; gerçek veritabanı bundan biraz farklı çıkabilir.
+- **Oyun soketi sayısı** (10) ve **oyunun günlük süresi** (24 ya da 4 saat) kullanıcıya göre değişir; hesap iki ucu gösterir. Oyun kapalıyken yalnız 4 sonda hedefi ölçülür. MB, 1 000 000 bayttır.
+- **Rapor içeriği** tavanda (18000 bayt) alınmıştır; sessiz saatlerde içerik saklanmaz, gerçek değer genellikle daha küçüktür. Rapor satırları olay süresince (90 gün) tutulduğu için bu kalemin payı büyüktür.
+- **Hesaba katılmayanlar:** `events`, `diagnostics`, `alerts`, `ai_attempts` ve `pcap_snapshots` satırları ile WAL dosyası (hepsi küçük; toplamları birkaç MB). Temizlik satırları siler ama dosyayı küçültmez; boşalan alan yeniden kullanılır, bu yüzden dosya yaklaşık tepe boyutunda kalır.
+- Paket kaydı dosyaları veritabanında değil ayrı klasördedir; sınırları README'de yazılıdır.
+
 ## Şemanın kendisi
 
 ```sql

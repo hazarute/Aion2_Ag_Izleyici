@@ -1,7 +1,8 @@
 """Komut satırı girişi: `python3 -m aion2_ag_izleyici run`.
 
 `start`, `stop` ve `status` masaüstü kısayollarının kullandığı komutlardır; `autostart`
-bilgisayara girişte otomatik başlatmayı açar/kapatır (iş `autostart.py`'de yapılır). Her alt komut
+bilgisayara girişte otomatik başlatmayı açar/kapatır (iş `autostart.py`'de yapılır); `rapor` son yapay zekâ
+değerlendirmelerini veritabanından salt okunur okuyup yazdırır. Her alt komut
 `build_parser` içinde kendi işlevini `set_defaults(func=...)` ile bağlar.
 """
 
@@ -15,13 +16,16 @@ import logging.handlers
 import os
 import shutil
 import signal
+import re
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
 import warnings
 import webbrowser
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -101,6 +105,7 @@ def start_background_threads(app: "_App", monitor: Monitor, db: Database) -> Non
     app.start_background("ag-izleyici-yol",
                          lambda stop_event: _run_route_tracer(tracer, monitor, stop_event))
     reporter = Reporter(db, cached_providers_loader(config_dir() / AI_CONFIG_NAME))
+    app.ai_enabled = reporter.enabled   # arayüzdeki "son değerlendirme" kutusu "kapalı"yı buradan bilir
     app.start_background("ag-izleyici-rapor", reporter.run_forever)
 
 
@@ -140,6 +145,7 @@ class _App:
         self.monitor = monitor
         self.pid_path = pid_path
         self.server = None
+        self.ai_enabled: Callable[[], bool] = lambda: False   # raporlayıcı kurulunca onun `enabled`i
         self._background: list[tuple[threading.Thread, threading.Event]] = []
         self._lock = threading.Lock()
         self._shutdown_requested = False
@@ -246,7 +252,8 @@ def _run(port: int, open_browser: bool, pid_path: Path) -> int:
         monitor = Monitor(db, host_sampler=HostSampler() if db.faz2_enabled else None)
         app = _App(db, monitor, pid_path)
         try:
-            server = make_server(monitor, db, port, on_shutdown=app.request_shutdown)
+            server = make_server(monitor, db, port, on_shutdown=app.request_shutdown,
+                                 ai_enabled=lambda: app.ai_enabled())
         except OSError as exc:   # boş görünen port arada alındı (yarış) ya da izin yok
             if exc.errno == errno.EADDRINUSE:
                 _report_start_error(_port_in_use_message(port))
@@ -567,6 +574,169 @@ def _cmd_autostart(args: argparse.Namespace) -> int:
     return 0
 
 
+# --- rapor -------------------------------------------------------------------------
+
+NO_REPORTS_TEXT = "Henüz değerlendirme raporu yok."
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_STATUS_TEXT = {"done": "Tamamlandı", "pending": "Bekliyor", "failed": "Başarısız",
+                "disabled": "Kapalı"}
+_OVERALL_TEXT = {"iyi": "İyi", "dikkat": "Dikkat", "kotu": "Kötü"}
+_CAUSE_TEXT = {"ev_agi": "ev ağı", "internet_saglayici": "internet sağlayıcı", "warp": "WARP",
+               "oyun_sunucusu_yolu": "oyun sunucusuna giden yol", "bilgisayar": "bilgisayar",
+               "belirsiz": "belirsiz"}
+_CONFIDENCE_TEXT = {"dusuk": "düşük", "orta": "orta", "yuksek": "yüksek"}
+_NOTE_KINDS = (("eksik_olcum", "Eksik ölçüm"), ("yanlis_alarm", "Yanlış alarm"),
+               ("sinir_onerisi", "Eşik önerisi"), ("diger", "Diğer"))
+_REPORT_QUERY = ("SELECT hour_start_ms, status, provider, model, overall, summary, fail_reason, "
+                 "payload, response FROM ai_reports WHERE status != 'quiet' "
+                 "ORDER BY hour_start_ms DESC, id DESC LIMIT ?")
+
+
+def _positive_int(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("sayı olmalı") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError("en az 1 olmalı")
+    return value
+
+
+def _plain(value) -> str:
+    """Servis cevabından gelen metin terminale yazılırken kontrol karakterlerinden arındırılır."""
+    return _CONTROL_CHARS.sub("", str(value)).strip()
+
+
+def _json_or_none(text) -> Optional[dict]:
+    if not text:
+        return None
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _read_reports(path: Path, limit: int) -> list[dict]:
+    """Veritabanından son `limit` raporu (quiet hariç, yeniden eskiye) salt okunur okur.
+    Dosya yoksa ya da rapor tablosu yoksa (eski şema) boş liste döner; hiçbir şey yazılmaz."""
+    if not path.is_file():
+        return []
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        rows = conn.execute(_REPORT_QUERY, (limit,)).fetchall()
+    except sqlite3.OperationalError:   # ai_reports tablosu yok: Faz 2 öncesi şema
+        return []
+    finally:
+        conn.close()
+    names = ("hour_start_ms", "status", "provider", "model", "overall", "summary", "fail_reason",
+             "payload", "response")
+    reports = []
+    for row in rows:
+        report = dict(zip(names, row))
+        report["payload"] = _json_or_none(report["payload"])
+        report["response"] = _json_or_none(report["response"])
+        reports.append(report)
+    return reports
+
+
+def _hour_label(hour_start_ms: int) -> str:
+    start = datetime.fromtimestamp(hour_start_ms / 1000).astimezone()
+    return f"{start:%Y-%m-%d %H:%M}–{start + timedelta(hours=1):%H:%M}"
+
+
+def _layer_by_moment(payload: Optional[dict]) -> dict[str, str]:
+    """İçerikteki an kimliği -> katman: pencereli anlardan `katman` alanı, tek satırlık anlardan
+    satırın üçüncü sözcüğü ("a5 olay router latency_ms ...")."""
+    layers: dict[str, str] = {}
+    if not payload:
+        return layers
+    for moment in payload.get("anlar") or []:
+        if isinstance(moment, dict) and moment.get("an_id") and moment.get("katman"):
+            layers[str(moment["an_id"])] = str(moment["katman"])
+    for line in payload.get("tek_satir_anlar") or []:
+        parts = line.split() if isinstance(line, str) else []
+        if len(parts) >= 3:
+            layers.setdefault(parts[0], parts[2])
+    return layers
+
+
+def _format_report(report: dict) -> list[str]:
+    lines = [f"== {_hour_label(report['hour_start_ms'])} =="]
+    status = _STATUS_TEXT.get(report["status"], _plain(report["status"]))
+    if report["status"] == "failed" and report["fail_reason"]:
+        status += f" ({_plain(report['fail_reason'])})"
+    lines.append(f"Durum: {status}")
+    response = report["response"]
+    if report["status"] != "done" or not response:
+        return lines
+    service = _plain(report["provider"] or "—")
+    if report["model"]:
+        service += f" ({_plain(report['model'])})"
+    lines.append(f"Cevap veren servis: {service}")
+    overall = response.get("genel_durum")
+    lines.append(f"Genel durum: {_OVERALL_TEXT.get(overall, _plain(overall))}")
+    lines.append(f"Özet: {_plain(response.get('ozet', ''))}")
+    layers = _layer_by_moment(report["payload"])
+    moments = [m for m in response.get("anlar") or [] if isinstance(m, dict)]
+    if moments:
+        lines.append("Anlar:")
+    for moment in moments:
+        an_id = _plain(moment.get("an_id", "?"))
+        cause = moment.get("sebep")
+        confidence = moment.get("guven")
+        lines.append(f"  - {an_id} (katman: {_plain(layers.get(an_id, 'bilinmiyor'))}) "
+                     f"sebep: {_CAUSE_TEXT.get(cause, _plain(cause))}, "
+                     f"güven: {_CONFIDENCE_TEXT.get(confidence, _plain(confidence))}")
+        lines.append(f"    Kanıt: {_plain(moment.get('kanit', ''))}")
+    notes = [n for n in response.get("gelistirme_notlari") or [] if isinstance(n, dict)]
+    if notes:
+        lines.append("Geliştirme notları:")
+    for note in notes:
+        lines.append(f"  - [{_note_kind_label(note.get('tur'))}] {_plain(note.get('metin', ''))}")
+    return lines
+
+
+def _note_kind_label(kind) -> str:
+    return dict(_NOTE_KINDS).get(kind, _plain(kind))
+
+
+def _format_notes(reports: list[dict]) -> list[str]:
+    """Son raporların geliştirme notları: türe göre gruplu, aynı metin tekrar sayılı."""
+    counts: dict[str, dict[str, int]] = {}
+    for report in reports:
+        response = report["response"] or {}
+        for note in response.get("gelistirme_notlari") or []:
+            if isinstance(note, dict) and _plain(note.get("metin", "")):
+                group = counts.setdefault(str(note.get("tur")), {})
+                text = _plain(note["metin"])
+                group[text] = group.get(text, 0) + 1
+    if not counts:
+        return [f"Son {len(reports)} raporda geliştirme notu yok."]
+    known = [kind for kind, _label in _NOTE_KINDS]
+    lines = [f"Geliştirme notları (son {len(reports)} rapor):"]
+    for kind in known + sorted(set(counts) - set(known)):
+        if kind not in counts:
+            continue
+        lines += ["", _note_kind_label(kind)]
+        for text, count in sorted(counts[kind].items(), key=lambda item: -item[1]):
+            lines.append(f"  - {text}" + (f" ({count} kez)" if count > 1 else ""))
+    return lines
+
+
+def _cmd_rapor(args: argparse.Namespace) -> int:
+    reports = _read_reports(db_path(), args.son)
+    if not reports:
+        print(NO_REPORTS_TEXT)
+        return 0
+    if args.notlar:
+        print("\n".join(_format_notes(reports)))
+        return 0
+    blocks = ["\n".join(_format_report(report)) for report in reports]
+    print("\n\n".join(blocks))
+    return 0
+
+
 # --- komut satırı -----------------------------------------------------------------
 
 def _port_arg(text: str) -> int:
@@ -601,6 +771,13 @@ def build_parser() -> argparse.ArgumentParser:
                       metavar="{enable,disable,status}",
                       help="enable: aç, disable: kapat, status: durumu göster")
     auto.set_defaults(func=_cmd_autostart)
+    rapor = sub.add_parser(
+        "rapor", help="Son yapay zekâ değerlendirmelerini yazdırır (uygulama açıkken de çalışır)")
+    rapor.add_argument("--son", type=_positive_int, default=5, metavar="N",
+                       help="Gösterilecek son rapor sayısı (varsayılan 5)")
+    rapor.add_argument("--notlar", action="store_true",
+                       help="Yalnız geliştirme notlarını türe göre gruplu ve tekrar sayılı yazdırır")
+    rapor.set_defaults(func=_cmd_rapor)
     return parser
 
 

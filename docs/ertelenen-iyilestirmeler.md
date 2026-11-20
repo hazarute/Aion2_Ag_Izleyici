@@ -5,7 +5,7 @@ Bu belge, geliştirme sırasında denetçilerin bulduğu ama bilinçli olarak so
 ## Kullanıcıyı etkileyebilecekler (önce bunlara bakılmalı)
 
 - **Oyun hedefleri hiç silinmez.** Oyunun dokunduğu her adres (özellikle sürekli değişen 443 numaralı portlu adresler) `targets` tablosunda kalır ve arayüzde şerit olarak listelenir; zamanla çoğalır. Güvenlik kuralı (oyun adreslerine aktif ölçüm yok) bu kayıtları bilmeye ihtiyaç duyar, bu yüzden satırlar silinmemeli; ama arayüzde yalnızca pencere içinde görülenler gösterilebilir.
-- **Veritabanı boyutu.** Satır başına yaklaşık 108 bayt. 14 hedef, 2 sn aralık, 7 gün saklamada tahminen 450 MB. Temizlik satırları siler ama dosyayı küçültmez. README'de disk kullanımı yazmıyor.
+- **Veritabanı boyutu.** Satır başına yaklaşık 108 bayt. 14 hedef, 2 sn aralık, 7 gün saklamada tahminen 450 MB. Temizlik satırları siler ama dosyayı küçültmez. Faz 2 ile birlikte README'de "Disk kullanımı" bölümü ve `docs/veritabani.md`'de yeniden üretilebilir hesap var.
 - **Ölçümün başarısızlık nedeni kaydedilmiyor.** "ICMP izni yok", "ad çözülemedi" gibi nedenler veritabanına ve arayüze ulaşmaz; yalnızca "yanıt yok" görünür.
 - **Varsayılan hedef oyun adresine çözülürse sessizce atlanır.** (Cloudflare/CloudFront adresleri örtüşürse.) Güvenlidir ama şerit "veri bekleniyor" der; açıklayıcı bir not yok.
 - **CSV'de `=`, `+`, `-`, `@` ile başlayan metin hücrelerinin başına `'` konur** (hedef adı ve ayrıntı sütunları). Tablo programlarının formül sanmasını önler; sayılar etkilenmez. Analizde bu önek temizlenmeli.

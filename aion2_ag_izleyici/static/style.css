@@ -148,6 +148,18 @@ input[type="text"] { width: 190px; }
 }
 .banner.info { background: var(--info-bg); color: var(--text); border-color: var(--accent); }
 
+.report-box {
+  margin: 12px 16px 0;
+  padding: 8px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+}
+.report-box.report-iyi { background: var(--ok-bg); color: var(--ok-text); border-color: var(--ok-text); }
+.report-box.report-dikkat { background: var(--strip-yellow); color: var(--text); border-color: var(--warp-yellow); }
+.report-box.report-kotu { background: var(--danger-bg); color: var(--danger); border-color: var(--danger); }
+
 .error-box {
   margin: 12px 16px 0;
   padding: 10px 14px;

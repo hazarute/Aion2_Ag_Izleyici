@@ -741,6 +741,78 @@ class WebAutostartTest(WebTestBase):
         self.assertIs(server.autostart, real_autostart)
 
 
+class WebReportLatestTest(WebTestBase):
+    """GET /api/report/latest: kutu için beş durum; yapay zekâ açık mı bilgisi dışarıdan gelir."""
+
+    HOUR_MS = 1_795_172_400_000   # 2026-11-20 11:00 UTC = 14:00 (TZ=XXX-3)
+
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, {"TZ": "XXX-3"})
+        patcher.start()
+        time.tzset()
+        self.addCleanup(time.tzset)
+        self.addCleanup(patcher.stop)
+        super().setUp()
+        self.enabled = True
+        self.server.ai_enabled = lambda: self.enabled
+
+    def latest(self):
+        status, body = self.get("/api/report/latest")
+        self.assertEqual(status, 200)
+        self.assertEqual(set(body), {"state", "saat", "genel_durum", "ozet", "servis"})
+        return body
+
+    def done(self, hour_ms, overall="iyi", summary="Her şey yolunda.", provider="groq"):
+        report_id = self.db.create_report(hour_ms, "pending", {"anlar": []})
+        self.db.complete_report(report_id, provider, "m", {"genel_durum": overall,
+                                "ozet": summary, "anlar": [], "gelistirme_notlari": []},
+                                overall, summary)
+
+    def test_report_latest_states(self):
+        empty = {"saat": None, "genel_durum": None, "ozet": None, "servis": None}
+        # yok: servis var, rapor yok
+        self.assertEqual(self.latest(), {"state": "yok", **empty})
+        # quiet satırı raporun yerini tutmaz
+        self.db.create_report(self.HOUR_MS - 3_600_000, "quiet", None)
+        self.assertEqual(self.latest()["state"], "yok")
+        # bekliyor
+        self.db.create_report(self.HOUR_MS, "pending", {"anlar": []})
+        self.assertEqual(self.latest(), {"state": "bekliyor", "saat": "14:00–15:00",
+                                         "genel_durum": None, "ozet": None, "servis": None})
+        # tamam
+        self.done(self.HOUR_MS + 3_600_000, overall="dikkat", summary="Kısa kopma.")
+        self.assertEqual(self.latest(), {"state": "tamam", "saat": "15:00–16:00",
+                                         "genel_durum": "dikkat", "ozet": "Kısa kopma.",
+                                         "servis": "groq"})
+        # basarisiz
+        failed = self.db.create_report(self.HOUR_MS + 7_200_000, "pending", {"anlar": []})
+        self.db.fail_report(failed, "değerlendirilemedi")
+        self.assertEqual(self.latest(), {"state": "basarisiz", "saat": "16:00–17:00",
+                                         "genel_durum": None, "ozet": None, "servis": None})
+        # kapali: hiç servis yok, eski raporlar olsa da
+        self.enabled = False
+        self.assertEqual(self.latest(), {"state": "kapali", **empty})
+
+    def test_default_without_ai_enabled_is_closed(self):
+        server = web.make_server(self.mon, self.db, 0)
+        self.addCleanup(server.server_close)
+        self.assertIs(server.ai_enabled(), False)
+        called = []
+        other = web.make_server(self.mon, self.db, 0, ai_enabled=lambda: called.append(1) or True)
+        self.addCleanup(other.server_close)
+        self.assertTrue(other.ai_enabled())
+
+    def test_report_latest_does_not_expose_the_payload_or_keys(self):
+        self.done(self.HOUR_MS)
+        _status, _resp, data = self.request("GET", "/api/report/latest")
+        for forbidden in (b"payload", b"api_key", b"response", b"anlar"):
+            self.assertNotIn(forbidden, data)
+
+    def test_report_latest_is_get_only(self):
+        status, _body = self.post("/api/report/latest", {})
+        self.assertEqual(status, 404)
+
+
 class WebEventsTest(WebTestBase):
     DATE_ERROR = "Tarih biçimi YYYY-AA-GGTSS:DD olmalı."
 

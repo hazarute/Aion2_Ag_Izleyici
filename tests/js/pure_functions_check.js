@@ -271,4 +271,30 @@ assert.equal(app.autostartNotice({ enabled: false, available: false, message: "x
 assert.equal(app.autostartNotice({ enabled: false, available: true, message: 5 }), "");
 assert.equal(app.autostartNotice(null), "");
 
+// son değerlendirme kutusu
+assert.equal(app.reportBoxText({ state: "tamam", saat: "14:00–15:00", ozet: "Kısa kopma.",
+  genel_durum: "dikkat", servis: "groq" }), "Son değerlendirme (14:00–15:00): Kısa kopma.");
+assert.equal(app.reportBoxText({ state: "kapali" }),
+  "Değerlendirme kapalı — API anahtarı eklenmemiş.");
+assert.equal(app.reportBoxText({ state: "yok" }), "Henüz değerlendirme yok.");
+assert.equal(app.reportBoxText({ state: "bekliyor", saat: "14:00–15:00" }),
+  "Değerlendirme bekliyor (servislere ulaşılamadı).");
+assert.equal(app.reportBoxText({ state: "basarisiz", saat: "14:00–15:00" }),
+  "Değerlendirme yapılamadı (14:00–15:00).");
+assert.equal(app.reportBoxText({ state: "tamam", saat: "14:00–15:00", ozet: null }),
+  "Son değerlendirme (14:00–15:00): —");
+// bozuk ya da bilinmeyen yanıt: kutu boş kalır (gizlenir)
+for (const bad of [null, undefined, "x", 5, [], {}, { state: "garip" }, { state: "constructor" }]) {
+  assert.equal(app.reportBoxText(bad), "", JSON.stringify(bad));
+  assert.equal(app.reportBoxClass(bad), "", JSON.stringify(bad));
+}
+assert.equal(app.reportBoxClass({ state: "tamam", genel_durum: "iyi" }), "report-iyi");
+assert.equal(app.reportBoxClass({ state: "tamam", genel_durum: "dikkat" }), "report-dikkat");
+assert.equal(app.reportBoxClass({ state: "tamam", genel_durum: "kotu" }), "report-kotu");
+// sunucu metni sınıfa girmez; tamam dışındaki durumlar renksizdir
+assert.equal(app.reportBoxClass({ state: "tamam", genel_durum: '"><x' }), "");
+assert.equal(app.reportBoxClass({ state: "tamam", genel_durum: "constructor" }), "");
+assert.equal(app.reportBoxClass({ state: "kapali", genel_durum: "kotu" }), "");
+assert.equal(app.reportBoxClass({ state: "bekliyor", genel_durum: "iyi" }), "");
+
 console.log("saf işlevler: tamam");

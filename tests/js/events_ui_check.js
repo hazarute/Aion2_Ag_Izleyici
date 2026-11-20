@@ -53,6 +53,8 @@ global.getComputedStyle = () => ({ getPropertyValue: () => "" });
 
 const log = [];
 let eventsReply = [];
+let reportReply = { state: "yok", saat: null, genel_durum: null, ozet: null, servis: null };
+let reportFails = false;
 let serverNow = Date.now();
 let seriesReply = () => ({ now_ms: serverNow, series: {} });
 const STATE = {
@@ -74,6 +76,10 @@ global.fetch = async function (url, options) {
   if (url === "api/state") { return reply(200, STATE); }
   if (url.startsWith("api/series")) { return reply(200, seriesReply(url)); }
   if (url.startsWith("api/events")) { return reply(200, eventsReply); }
+  if (url === "api/report/latest") {
+    if (reportFails) { throw new TypeError("ağ yok"); }
+    return reply(200, reportReply);
+  }
   return reply(404, { error: "Bulunamadı." });
 };
 
@@ -216,6 +222,32 @@ const cellTexts = (row) => row.children.map((cell) => cell.textContent);
   assert.equal(eventsCalls().length, before + 1, "liste yenilendi");
   await runTimers();
   assert.equal(to.value, fmt(Date.now()), "yeniden canlı");
+
+  // --- son değerlendirme kutusu: ilk yoklamada dolar, renk sınıfı genel duruma uyar ---
+  const box = stub("son-degerlendirme");
+  assert.equal(box.textContent, "Henüz değerlendirme yok.");
+  assert.equal(box.hidden, false);
+  assert.equal(box.className, "report-box");
+  reportReply = { state: "tamam", saat: "14:00–15:00", genel_durum: "kotu", ozet: "<b>Kesinti</b>",
+                  servis: "groq" };
+  await runTimers();
+  assert.equal(box.textContent, "Son değerlendirme (14:00–15:00): <b>Kesinti</b>");
+  assert.equal(box.className, "report-box report-kotu");
+  // sunucuya ulaşılamazsa son metin kalır
+  reportFails = true;
+  await runTimers();
+  assert.equal(box.textContent, "Son değerlendirme (14:00–15:00): <b>Kesinti</b>");
+  assert.equal(box.hidden, false);
+  // bilinmeyen durum kutuyu gizler
+  reportFails = false;
+  reportReply = { state: "garip" };
+  await runTimers();
+  assert.equal(box.hidden, true);
+  assert.equal(box.className, "report-box");
+  reportReply = { state: "kapali" };
+  await runTimers();
+  assert.equal(box.textContent, "Değerlendirme kapalı — API anahtarı eklenmemiş.");
+  assert.equal(box.hidden, false);
 
   console.log("olay listesi arayüzü: tamam");
 })().catch((error) => { console.error(error); process.exit(1); });

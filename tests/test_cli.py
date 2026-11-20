@@ -6,6 +6,7 @@ masaüstüne veya ağa dokunulmaz.
 """
 
 import contextlib
+import http.client
 import io
 import json
 import os
@@ -338,6 +339,9 @@ class _FakeReporter:
         self.thread_name = None
         _FakeReporter.instances.append(self)
 
+    def enabled(self):
+        return True
+
     def run_forever(self, stop_event):
         self.thread_name = threading.current_thread().name
         self.started.set()
@@ -401,6 +405,46 @@ class BackgroundThreadsTest(CliTestBase):
         self.assertEqual(len(add_listener.call_args.args), 2)
         self.assertEqual(add_listener.call_args.args[1], tracer.request_extra)
         self.assertEqual(len(reporter.providers_loader()), 1)      # ai.json okundu
+
+    def test_report_box_state_follows_the_reporter(self):
+        """Sunucu "kapalı" bilgisini raporlayıcının `enabled`inden alır (ai.json'a kendisi bakmaz)."""
+        enabled = {"value": False}
+        _FakeReporter.enabled = lambda self: enabled["value"]
+        self.addCleanup(lambda: setattr(_FakeReporter, "enabled", lambda self: True))
+        for target, fake in (("RouteTracer", _FakeTracer), ("Reporter", _FakeReporter)):
+            patcher = mock.patch.object(cli, target, fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(cli.Monitor, "is_running", return_value=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(cli.Monitor, "add_red_listener", autospec=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        seen = []
+
+        def latest():
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            try:
+                conn.request("GET", "/api/report/latest")
+                return json.loads(conn.getresponse().read())["state"]
+            finally:
+                conn.close()
+
+        def prober():
+            deadline = time.monotonic() + 10
+            while cli.health(self.port) != "ours" and time.monotonic() < deadline:
+                time.sleep(0.01)
+            seen.append(latest())
+            enabled["value"] = True
+            seen.append(latest())
+            while not cli._post_shutdown(self.port) and time.monotonic() < deadline + 5:
+                time.sleep(0.05)
+        helper = threading.Thread(target=prober, daemon=True)
+        helper.start()
+        self.assertEqual(cli._run(self.port, False, self.pid_file), 0)
+        helper.join(10)
+        self.assertEqual(seen, ["kapali", "yok"])
 
     def test_route_tracer_loop_does_not_probe_while_measuring_is_off(self):
         tracer = _FakeTracer(None, None, None, None, None)
@@ -860,6 +904,185 @@ class AutostartCommandTest(CliTestBase):
             self.assertEqual(caught.exception.code, 2)
 
 
+# --- rapor komutu ---------------------------------------------------------------------
+
+HOUR_14_LOCAL_MS = 1_795_172_400_000   # 2026-11-20 11:00 UTC = 14:00 (TZ=XXX-3)
+
+
+class RaporCommandTest(CliTestBase):
+    """`rapor`: veritabanını salt okunur açar, gerçek HOME/ağ yok; saat dilimi sabitlenir."""
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.dict(os.environ, {"TZ": "XXX-3"})   # UTC+3, tz veritabanı gerekmez
+        patcher.start()
+        time.tzset()
+        self.addCleanup(time.tzset)
+        self.addCleanup(patcher.stop)
+
+    def add_done(self, hour_ms, provider="groq", overall="dikkat", summary="Oyun bağlantısında kopma var.",
+                 moments=None, notes=None, payload_moments=None):
+        db = Database(self.db_file)
+        try:
+            payload = {"anlar": payload_moments if payload_moments is not None else [
+                {"an_id": "a1", "katman": "oyun", "metrik": "latency_ms"}],
+                "tek_satir_anlar": ["a2 olay router latency_ms kırmızı 10 sn"]}
+            report_id = db.create_report(hour_ms, "pending", payload)
+            response = {"genel_durum": overall, "ozet": summary,
+                        "anlar": moments if moments is not None else [
+                            {"an_id": "a1", "sebep": "ev_agi", "guven": "yuksek",
+                             "kanit": "Router gecikmesi de yükseldi."},
+                            {"an_id": "a2", "sebep": "belirsiz", "guven": "dusuk",
+                             "kanit": "Tek ölçüm."}],
+                        "gelistirme_notlari": notes if notes is not None else []}
+            db.complete_report(report_id, provider, "model-x", response, overall, summary)
+        finally:
+            db.close()
+
+    def test_rapor_prints_reports_and_notes(self):
+        self.add_done(HOUR_14_LOCAL_MS, notes=[
+            {"tur": "eksik_olcum", "metin": "Disk ölçümü yok."},
+            {"tur": "yanlis_alarm", "metin": "Alarm şüpheli."}])
+        self.add_done(HOUR_14_LOCAL_MS + 3_600_000, provider="gemini", overall="kotu",
+                      summary="Uzun kesinti.", notes=[
+                          {"tur": "eksik_olcum", "metin": "Disk ölçümü yok."},
+                          {"tur": "sinir_onerisi", "metin": "Eşiği yükselt."}])
+        db = Database(self.db_file)
+        pending = db.create_report(HOUR_14_LOCAL_MS + 7_200_000, "pending", {"anlar": []})
+        failed = db.create_report(HOUR_14_LOCAL_MS + 10_800_000, "pending", {"anlar": []})
+        db.fail_report(failed, "değerlendirilemedi")
+        db.create_report(HOUR_14_LOCAL_MS + 14_400_000, "quiet", None)
+        db.close()
+        self.assertIsNotNone(pending)
+
+        code, out, err = run_cli("rapor")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("2026-11-20 14:00–15:00", out)
+        self.assertIn("Durum: Tamamlandı", out)
+        self.assertIn("Cevap veren servis: groq", out)
+        self.assertIn("Genel durum: Dikkat", out)
+        self.assertIn("Özet: Oyun bağlantısında kopma var.", out)
+        self.assertIn("a1", out)
+        self.assertIn("katman: oyun", out)            # payload'daki an_id -> katman eşlemesi
+        self.assertIn("katman: router", out)          # tek satırlık anlardan
+        self.assertIn("sebep: ev ağı", out)
+        self.assertIn("güven: yüksek", out)
+        self.assertIn("Kanıt: Router gecikmesi de yükseldi.", out)
+        self.assertIn("Durum: Bekliyor", out)
+        self.assertIn("Durum: Başarısız (değerlendirilemedi)", out)
+        self.assertIn("Disk ölçümü yok.", out)         # geliştirme notları da görünür
+        self.assertEqual(out.count("== 2026-"), 4)     # quiet gösterilmez
+        self.assertLess(out.index("17:00–18:00"), out.index("14:00–15:00"))   # yeniden eskiye
+
+    def test_rapor_son_limits_the_count(self):
+        for n in range(4):
+            self.add_done(HOUR_14_LOCAL_MS + n * 3_600_000)
+        _code, out, _err = run_cli("rapor", "--son", "2")
+        self.assertEqual(out.count("== 2026-"), 2)
+        self.assertIn("16:00–17:00", out)
+        self.assertNotIn("14:00–15:00", out)
+        _code, out, _err = run_cli("rapor")
+        self.assertEqual(out.count("== 2026-"), 4)
+        for bad in ("0", "-1", "abc"):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+                cli.build_parser().parse_args(["rapor", "--son", bad])
+            self.assertEqual(caught.exception.code, 2)
+
+    def test_rapor_notlar_groups_by_kind_and_counts_repeats(self):
+        for n in range(3):
+            self.add_done(HOUR_14_LOCAL_MS + n * 3_600_000, notes=[
+                {"tur": "eksik_olcum", "metin": "Disk ölçümü yok."},
+                {"tur": "yanlis_alarm", "metin": "Alarm şüpheli."}] + (
+                [{"tur": "diger", "metin": "Başka şey."}] if n == 2 else []))
+        self.add_done(HOUR_14_LOCAL_MS - 3_600_000, notes=[   # --son 3 dışında kalır
+            {"tur": "sinir_onerisi", "metin": "Eski öneri."}])
+        code, out, err = run_cli("rapor", "--notlar", "--son", "3")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("Eksik ölçüm", out)
+        self.assertIn("Disk ölçümü yok. (3 kez)", out)
+        self.assertIn("Alarm şüpheli. (3 kez)", out)
+        self.assertIn("Başka şey.", out)
+        self.assertNotIn("Başka şey. (", out)          # tek geçen sayısız
+        self.assertNotIn("Eski öneri.", out)
+        self.assertNotIn("Özet:", out)                 # yalnız notlar
+        self.assertLess(out.index("Eksik ölçüm"), out.index("Yanlış alarm"))
+
+    def test_rapor_notlar_without_notes(self):
+        self.add_done(HOUR_14_LOCAL_MS)
+        code, out, _err = run_cli("rapor", "--notlar")
+        self.assertEqual(code, 0)
+        self.assertIn("geliştirme notu yok", out)
+
+    def test_rapor_empty_db(self):
+        for argv in (("rapor",), ("rapor", "--notlar")):
+            self.assertEqual(run_cli(*argv), (0, "Henüz değerlendirme raporu yok.\n", ""))
+
+    def test_rapor_missing_db_file_is_empty_and_creates_nothing(self):
+        missing = self.tmp / "yok" / "izleyici.db"
+        with mock.patch.dict(os.environ, {"AG_IZLEYICI_DB": str(missing)}):
+            self.assertEqual(run_cli("rapor"), (0, "Henüz değerlendirme raporu yok.\n", ""))
+        self.assertFalse(missing.exists())
+
+    def test_rapor_old_schema_without_report_table_is_empty(self):
+        import sqlite3
+        old = self.tmp / "eski.db"
+        conn = sqlite3.connect(old)
+        conn.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        conn.commit()
+        conn.close()
+        with mock.patch.dict(os.environ, {"AG_IZLEYICI_DB": str(old)}):
+            self.assertEqual(run_cli("rapor"), (0, "Henüz değerlendirme raporu yok.\n", ""))
+
+    def test_rapor_opens_the_database_read_only_and_leaves_it_unchanged(self):
+        self.add_done(HOUR_14_LOCAL_MS)
+        before = self.db_file.read_bytes()
+        real_connect = cli.sqlite3.connect
+        calls = []
+
+        def spy(*args, **kwargs):
+            calls.append((args, kwargs))
+            return real_connect(*args, **kwargs)
+
+        with mock.patch.object(cli.sqlite3, "connect", side_effect=spy):
+            code, _out, _err = run_cli("rapor")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("mode=ro", calls[0][0][0])
+        self.assertTrue(calls[0][1].get("uri"))
+        self.assertEqual(self.db_file.read_bytes(), before)
+
+    def test_rapor_works_while_db_open_elsewhere(self):
+        self.add_done(HOUR_14_LOCAL_MS)
+        running = Database(self.db_file)   # çalışan uygulamanın bağlantısı
+        self.addCleanup(running.close)
+        running.create_report(HOUR_14_LOCAL_MS + 3_600_000, "pending", {"anlar": []})
+        with running.conn:                 # yazma işlemi sürerken de okunabilir (WAL)
+            running.conn.execute("UPDATE ai_reports SET updated_ms = updated_ms + 1")
+            code, out, err = run_cli("rapor")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("14:00–15:00", out)
+        self.assertIn("Durum: Bekliyor", out)
+
+    def test_rapor_strips_control_characters_from_service_text(self):
+        self.add_done(HOUR_14_LOCAL_MS, summary="Normal\x1b[31m kırmızı\x07 metin.")
+        _code, out, _err = run_cli("rapor")
+        self.assertNotIn("\x1b", out)
+        self.assertNotIn("\x07", out)
+        self.assertIn("Normal", out)
+
+    def test_rapor_tolerates_unexpected_stored_values(self):
+        self.add_done(HOUR_14_LOCAL_MS, moments=[
+            {"an_id": "a9", "sebep": "yeni_sebep", "guven": "orta", "kanit": "x"}],
+            payload_moments=[])
+        code, out, _err = run_cli("rapor")
+        self.assertEqual(code, 0)
+        self.assertIn("katman: bilinmiyor", out)
+        self.assertIn("sebep: yeni_sebep", out)
+
+    def test_rapor_is_listed_in_help(self):
+        self.assertIn("rapor", cli.build_parser().format_help())
+
+
 # --- masaüstü kısayol betikleri ----------------------------------------------------
 
 DESKTOP_FILES = ("aion2-ag-izleyici.desktop", "aion2-ag-izleyici-kapat.desktop")
@@ -1142,8 +1365,8 @@ class ReadmeTest(unittest.TestCase):
         self.assertEqual(headings, [
             "Ne işe yarar", "Kurulum", "Açma", "Kapama", "Açılışta otomatik başlatma",
             "Ölçmeyi duraklatma",
-            "Ekranda ne görürüm", "Kayıtlar nerede", "Uygulama neye dokunmaz",
-            "Bilinen sınırlar", "Kaldırma"])
+            "Ekranda ne görürüm", "Yapay zekâ değerlendirmesi", "Kayıtlar nerede",
+            "Disk kullanımı", "Uygulama neye dokunmaz", "Bilinen sınırlar", "Kaldırma"])
 
     def test_udp_sentence_is_the_one_from_the_discovery_document(self):
         doc = (PROJECT_ROOT / "docs" / "kesif" / "udp-kesif.md").read_text(encoding="utf-8")
@@ -1189,6 +1412,65 @@ class ReadmeTest(unittest.TestCase):
             self.assertTrue((PROJECT_ROOT / path).is_file(), path)
         self.assertIn("~/.local/share/aion2-ag-izleyici/izleyici.db", self.text)
         self.assertIn("~/.local/state/aion2-ag-izleyici/", self.text)
+
+    def ai_section(self):
+        start = self.text.index("## Yapay zekâ değerlendirmesi")
+        return self.text[start:self.text.index("\n## ", start + 1)]
+
+    def test_ai_section_matches_the_code(self):
+        from aion2_ag_izleyici import ai_client, reporter
+        section = self.ai_section()
+        for phrase in ("isteğe bağlıdır ve kapalı başlar", "console.groq.com", "openrouter.ai",
+                       "aistudio.google.com", "chmod 600 ~/.config/aion2-ag-izleyici/ai.json",
+                       "~/.config/aion2-ag-izleyici/ai.json", "bin/ag-izleyici rapor",
+                       "bin/ag-izleyici rapor --son 10", "bin/ag-izleyici rapor --notlar",
+                       "Kotalar ve model adları sık değişir", "maskeleme", "yaklaşık 2 dakika",
+                       "son 24 saatin", "yeşilse", "sarıysa", "kırmızıysa",
+                       "API anahtarların (servislere girişte kullanılan gizli şifre)",
+                       "kota (servisin ücretsiz sunduğu kullanım sınırı)"):
+            self.assertIn(phrase, section)
+        self.assertEqual(reporter.REPORT_DELAY_S, 120)
+        self.assertEqual(reporter.PENDING_MAX_AGE_MS, 24 * 3600 * 1000)
+        self.assertEqual(cli.AI_CONFIG_NAME, "ai.json")
+        # örnekteki servis listesi gerçekten okunabilen bir ai.json'dur
+        import re
+        import tempfile
+        block = re.search(r"```json\n(.*?)```", section, re.S).group(1)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ai.json"
+            path.write_text(block.replace('"api_key": ""', '"api_key": "x"'), encoding="utf-8")
+            path.chmod(0o600)
+            names = [p.name for p in ai_client.load_providers(path)]
+        self.assertEqual(names, ["groq", "openrouter", "gemini"])
+        # kutudaki metinler arayüzdekilerle aynı
+        app_js = (PROJECT_ROOT / "aion2_ag_izleyici" / "static" / "app.js").read_text(encoding="utf-8")
+        for box_text in ("Değerlendirme kapalı — API anahtarı eklenmemiş.",
+                         "Henüz değerlendirme yok.",
+                         "Değerlendirme bekliyor (servislere ulaşılamadı)."):
+            self.assertIn(box_text, section)
+            self.assertIn(box_text, app_js)
+        self.assertIn("Henüz değerlendirme raporu yok.", section)
+        self.assertEqual(cli.NO_REPORTS_TEXT, "Henüz değerlendirme raporu yok.")
+
+    def test_disk_section_numbers_come_from_the_documented_calculation(self):
+        import re
+        doc = (PROJECT_ROOT / "docs" / "veritabani.md").read_text(encoding="utf-8")
+        script = re.search(r"```python\n(.*?)```", doc[doc.index("## Disk kullanımı tahmini"):],
+                           re.S).group(1)
+        result = subprocess.run([sys.executable, "-I", "-c", script], cwd=PROJECT_ROOT,
+                                capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = re.findall(r"oyun günde (\d+) saat .*Faz 1 (\d+) MB, Faz 2 eki (\d+) MB, "
+                          r"toplam (\d+) MB", result.stdout)
+        self.assertEqual([r[0] for r in rows], ["24", "4"], result.stdout)
+        start = self.text.index("## Disk kullanımı")
+        section = self.text[start:self.text.index("\n## ", start + 1)]
+        for row, label in zip(rows, ("günde 24 saat", "günde 4 saat")):
+            line = next(l for l in section.splitlines() if f"Oyun {label}" in l)
+            self.assertEqual(re.findall(r"yaklaşık (\d+) MB", line), list(row[1:]), line)
+        self.assertIn("20 dosya × 10 MB = 200 MB", section)
+        self.assertIn("en çok 300 MB ve 7 gün", section)
+        self.assertIn("1 GB", section)
 
     def test_port_busy_sentence_does_not_promise_a_log(self):
         # `start` ile port başka programa aitse yalnızca bildirim/stderr olur; günlüğe yazılmaz.

@@ -123,6 +123,7 @@ class StaticFilesTest(unittest.TestCase):
         self.assertNotIn("http", js.lower())
         for endpoint in ("api/state", "api/series", "api/events", "api/control",
                          "api/settings", "api/targets", "api/shutdown", "api/autostart",
+                         "api/report/latest",
                          "api/export/events.csv", "api/export/measurements.csv"):
             self.assertIn(endpoint, js)
 
@@ -176,6 +177,26 @@ class StaticFilesTest(unittest.TestCase):
         ]
         for label in labels:
             self.assertIn(label, text, label)
+
+    def test_report_box_present_and_no_external_urls(self):
+        html = read("index.html")
+        boxes = [attrs for tag, attrs in index_tags() if attrs.get("id") == "son-degerlendirme"]
+        self.assertEqual(len(boxes), 1)
+        self.assertIn("hidden", boxes[0])              # ilk yanıta dek görünmez
+        # üst çubuğun altında, şeritlerin üstünde
+        self.assertLess(html.index('id="topbar"'), html.index('id="son-degerlendirme"'))
+        self.assertLess(html.index('id="son-degerlendirme"'), html.index("<main>"))
+        js, css = read("app.js"), read("style.css")
+        self.assertIn("api/report/latest", js)
+        self.assertRegex(js, r"REPORT_POLL_MS\s*=\s*60\s*\*\s*1000")
+        for text in ("Son değerlendirme (", "Değerlendirme kapalı — API anahtarı eklenmemiş.",
+                     "Henüz değerlendirme yok.",
+                     "Değerlendirme bekliyor (servislere ulaşılamadı)."):
+            self.assertIn(text, js)
+        for cls in ("report-iyi", "report-dikkat", "report-kotu"):
+            self.assertIn(f".{cls}", css)
+        for name in ("index.html", "app.js", "style.css"):
+            self.assertNotRegex(read(name), r"(?i)https?://(?!www\.w3\.org/)", name)
 
     def test_events_range_back_to_live_button_and_hint(self):
         html = read("index.html")
