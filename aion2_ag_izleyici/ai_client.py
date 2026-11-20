@@ -359,14 +359,26 @@ def run_chain(
     valid_ids: set[str],
     on_attempt: Callable[[ProviderConfig, AttemptResult], None],
     caller=call_provider,
-    prepare: Callable[[ProviderConfig], tuple[str, set[str]]] | None = None,
+    prepare: Callable[[ProviderConfig], tuple[str, set[str]] | None] | None = None,
 ) -> tuple[ProviderConfig, dict] | None:
     """Servisleri sırayla dener; ilk geçerli cevabı döndürür, hiçbiri olmazsa None.
 
     `prepare` verilirse her servis için (içerik, geçerli an kimlikleri) ondan alınır;
-    böylece girdi sınırı küçük servise kısaltılmış içerik gider."""
+    böylece girdi sınırı küçük servise kısaltılmış içerik gider. None dönerse ya da
+    hata atarsa o servis denenmeden sıradakine geçilir."""
     for cfg in providers:
-        content, ids = prepare(cfg) if prepare else (user_content, valid_ids)
+        if prepare:
+            try:
+                prepared = prepare(cfg)
+            except Exception:
+                log.warning("Yapay zekâ servisi %s için içerik hazırlanamadı; atlandı.",
+                            cfg.name, exc_info=True)
+                prepared = None
+            if prepared is None:
+                continue
+            content, ids = prepared
+        else:
+            content, ids = user_content, valid_ids
         result = caller(cfg, system_prompt, content)
         if result.outcome == "ok":
             try:

@@ -1485,8 +1485,11 @@ class ReadmeTest(unittest.TestCase):
             path = Path(tmp) / "ai.json"
             path.write_text(block.replace('"api_key": ""', '"api_key": "x"'), encoding="utf-8")
             path.chmod(0o600)
-            names = [p.name for p in ai_client.load_providers(path)]
-        self.assertEqual(names, ["groq", "openrouter", "gemini"])
+            loaded = ai_client.load_providers(path)
+        names = [p.name for p in loaded]
+        self.assertEqual(names, [d["name"] for d in ai_client.DEFAULT_PROVIDERS])
+        self.assertEqual([p.max_input_tokens for p in loaded],
+                         [d.get("max_input_tokens") for d in ai_client.DEFAULT_PROVIDERS])
         # kutudaki metinler arayüzdekilerle aynı
         app_js = (PROJECT_ROOT / "aion2_ag_izleyici" / "static" / "app.js").read_text(encoding="utf-8")
         for box_text in ("Değerlendirme kapalı — API anahtarı eklenmemiş.",

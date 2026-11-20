@@ -501,6 +501,18 @@ class FitPayloadTest(PayloadTestBase):
             small = fit_payload(payload, limit=limit)
             self.assertLessEqual(estimate_tokens(small), limit)
 
+    def test_fit_payload_accepts_already_short_payload(self):
+        payload = self._busy_payload()
+        short = fit_payload(payload, limit=1500)
+        self.assertTrue(short["kisaltildi"])
+        self.assertNotIn("anlar", short)
+        frozen = json.dumps(short, sort_keys=True)
+        for limit in (1000, 500):
+            smaller = fit_payload(short, limit=limit)        # istisna atmaz
+            self.assertLessEqual(estimate_tokens(smaller), limit)
+            self.assertTrue(smaller["kisaltildi"])
+        self.assertEqual(json.dumps(short, sort_keys=True), frozen)   # girdi değişmez
+
     def test_fit_payload_returns_unchanged_copy_when_small(self):
         self.db.open_alert("main", "latency_ms", "ana", "red", HOUR + 1000, 200.0, 150.0)
         payload = build_payload(self.db, HOUR, END)

@@ -191,6 +191,18 @@ class QuietAndSendTest(ReporterTestBase):
         self.assertEqual(prepare(roomy)[0], full)        # sığıyorsa dokunulmaz
         self.assertEqual(self.by_hour()[hour]["payload"], payload)   # saklanan içerik değişmez
 
+    def test_prepare_skips_provider_when_shortened_content_leaks(self):
+        hour = BASE + 9 * H
+        self.add_game_hour(hour)
+        self.reporter.step(NOW)
+        payload = self.by_hour()[hour]["payload"]
+        prepare = self.chain.calls[0]["prepare"]
+        small = ProviderConfig("kucuk", "https://k.invalid/v1", "m", "k", max_input_tokens=50)
+        with mock.patch.object(rep, "find_leaks", return_value=["sizinti"]):
+            self.assertIsNone(prepare(small))
+            self.assertIsNotNone(prepare(PROVIDER))    # kısaltılmayan içerik zaten tarandı
+        self.assertTrue(payload)
+
     def test_payload_reports_packet_capture_from_the_availability_callback(self):
         hour = BASE + 9 * H
         self.add_game_hour(hour)

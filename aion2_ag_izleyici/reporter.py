@@ -199,10 +199,15 @@ class Reporter:
             except Exception:
                 log.warning("Yapay zekâ denemesi kaydedilemedi", exc_info=True)
 
-        def prepare(cfg: ProviderConfig) -> tuple[str, set[str]]:
+        def prepare(cfg: ProviderConfig) -> Optional[tuple[str, set[str]]]:
+            """Servise gidecek içerik; kısaltılmış içerik taramadan geçmezse None (servis atlanır)."""
             body = payload
             if cfg.max_input_tokens and estimate_tokens(payload) > cfg.max_input_tokens:
                 body = fit_payload(payload, cfg.max_input_tokens)
+                if find_leaks(body, known_hosts=self._known_hosts()):
+                    log.warning("Kısaltılmış özet gizlilik taramasından geçmedi; %s atlandı.",
+                                cfg.name)
+                    return None
             return json.dumps(body, ensure_ascii=False), _moment_ids(body)
 
         outcome = self._chain(providers, SYSTEM_PROMPT, json.dumps(payload, ensure_ascii=False),

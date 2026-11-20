@@ -659,6 +659,8 @@ def fit_payload(payload: dict, limit: int = DEFAULT_TOKEN_LIMIT) -> dict:
 
     if fits():
         return p
+    if "anlar" not in p:                             # zaten kısa biçim (ör. saklanmış kısa içerik
+        return _trim_short(p, limit)                 # daha küçük sınırlı servise gidiyor)
     while len(p["anlar"]) > 1 and not fits():       # fazla pencereli anlar tek satıra iner
         p["tek_satir_anlar"].insert(0, _line(p["anlar"].pop()))
     if not fits():
@@ -676,6 +678,14 @@ def fit_payload(payload: dict, limit: int = DEFAULT_TOKEN_LIMIT) -> dict:
     lines = [_line(m) for m in p["anlar"]] + p["tek_satir_anlar"]
     short = {"saat": p["saat"], "oyun_acik_dk": p["oyun_acik_dk"], "kisaltildi": True,
              "ozet": p["ozet"], "tek_satir_anlar": lines}
+    return _trim_short(short, limit)
+
+
+def _trim_short(short: dict, limit: int) -> dict:
+    """Kısa biçimi sınıra indirir: önce sondaki satırlar, gerekirse özet ölçümleri."""
+    short["kisaltildi"] = True
+    lines = short.setdefault("tek_satir_anlar", [])
+    short.setdefault("ozet", {})
     while lines and estimate_tokens(short) > limit:
         lines.pop()
     if estimate_tokens(short) > limit:               # çok küçük sınırda özet de kırpılır:

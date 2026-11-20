@@ -533,6 +533,24 @@ class ChainTests(unittest.TestCase):
         self.assertEqual(dropped["anlar"], [])  # kısa içerikte olmayan an kimliği atılır
 
 
+    def test_prepare_none_or_error_skips_provider(self):
+        caller, calls = self._caller({"a": self._ok("x"), "b": self._ok("x"),
+                                      "c": self._ok(json.dumps(_good_report()))})
+
+        def prepare(cfg):
+            if cfg.name == "a":
+                return None
+            if cfg.name == "b":
+                raise KeyError("anlar")
+            return "U", {"a1"}
+
+        with self.assertLogs("aion2_ag_izleyici", level="WARNING"):
+            cfg, _ = run_chain([_cfg("a"), _cfg("b"), _cfg("c")], "S", "U", set(),
+                               lambda c, r: None, caller=caller, prepare=prepare)
+        self.assertEqual(calls, ["c"])
+        self.assertEqual(cfg.name, "c")
+
+
 class SecretTests(unittest.TestCase):
     def test_key_never_in_repr_or_logs(self):
         cfg = _cfg()
