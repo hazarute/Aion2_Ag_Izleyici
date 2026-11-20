@@ -590,11 +590,13 @@ _HOME_PATH_RE = re.compile(r"(?<!\w)/(?:home|root|Users)/")
 
 def find_leaks(payload: dict, known_hosts: Iterable[str] = ()) -> list[str]:
     """Gönderilecek içerikte kalan sızıntılar: IPv4/IPv6 eşleşmeleri, bilinen ad/host dizgeleri
-    (büyük/küçük harf duyarsız) ve `/home/` türü yollar. Boş liste = temiz."""
+    (büyük/küçük harf duyarsız, sözcük sınırında: "oyun" adı "oyunlar" içinde eşleşmez ama
+    "x gateway.discord.gg y" içindeki host eşleşir) ve `/home/` türü yollar. Boş liste = temiz."""
     text = json.dumps(payload, ensure_ascii=False)
-    lowered = text.lower()
     leaks = IPV4_RE.findall(text) + IPV6_RE.findall(text)
-    leaks += [h for h in known_hosts if h and h.lower() in lowered]
+    for known in known_hosts:
+        if known and re.search(rf"(?<!\w){re.escape(known)}(?!\w)", text, re.IGNORECASE):
+            leaks.append(known)
     leaks += [m.group(0) for m in _HOME_PATH_RE.finditer(text)]
     return list(dict.fromkeys(leaks))
 

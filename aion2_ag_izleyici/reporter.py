@@ -3,7 +3,9 @@
 Her adımda: süresi dolan bekleyenleri düşürür, kapanmış ve ölçümü olan saatler için içerik
 kurar (sessizse `quiet`, değilse `pending`), bekleyenleri eskiden yeniye en çok
 `MAX_SENDS_PER_STEP` kadar servis zincirine gönderir. Gönderimden hemen önce son bir gizlilik
-taraması yapılır; sızıntı varsa içerik gönderilmez. Servis yoksa hiçbir satır açılmaz.
+taraması yapılır; sızıntı varsa içerik gönderilmez. Servis yoksa hiçbir satır açılmaz. Başarısız rapor 5, 15, sonra 60 dk arayla yeniden denenir
+(bellekte; yeniden başlatmada sıfırlanır) ve sıradaki yeni saatleri engellemez; kotası biten
+servis 60 dk dinlendirilir.
 """
 
 import json
@@ -23,6 +25,9 @@ REPORT_DELAY_S = 120
 CHECK_EVERY_S = 60
 PENDING_MAX_AGE_MS = 24 * 3600 * 1000
 MAX_SENDS_PER_STEP = 3
+RETRY_BACKOFF_MS = (5 * 60_000, 15 * 60_000, 60 * 60_000)   # sonraki hep 60 dk
+QUOTA_COOLDOWN_MS = 60 * 60_000
+MIN_NAME_LEN = 4
 
 FAIL_EXPIRED = "değerlendirilemedi"
 FAIL_PRIVACY = "gizlilik taraması: gönderilmedi"
@@ -71,6 +76,8 @@ class Reporter:
         self._chain = chain
         self._state: Optional[str] = None       # "disabled" | "enabled"; bellekte tutulur
         self._stop: Optional[threading.Event] = None
+        self._failures: dict[int, tuple[int, int]] = {}   # rapor kimliği -> (hata sayısı, sonraki deneme ms)
+        self._cooldown: dict[str, int] = {}               # servis adı -> kota dinlenmesi bitişi ms
 
     def enabled(self) -> bool:
         return bool(self._load_providers())
@@ -150,25 +157,36 @@ class Reporter:
     def _send_pending(self, providers: list[ProviderConfig], now_ms: int) -> None:
         pending = [r for r in self._db.pending_reports()
                    if r["hour_start_ms"] >= now_ms - PENDING_MAX_AGE_MS]
-        for report in pending[:MAX_SENDS_PER_STEP]:
+        live = {r["id"] for r in pending}
+        for report_id in [i for i in self._failures if i not in live]:
+            del self._failures[report_id]
+        due = [r for r in pending if self._failures.get(r["id"], (0, 0))[1] <= now_ms]
+        for report in due[:MAX_SENDS_PER_STEP]:
             if self._stopping():
                 return
-            self._send_one(report, providers)
+            available = [p for p in providers if self._cooldown.get(p.name, 0) <= now_ms]
+            if not available:
+                return                      # hepsi dinleniyor: deneme sayılmaz
+            if self._send_one(report, available, now_ms) is False:
+                return                      # servisler çalışmıyor: bu adımda daha fazla denenmez
 
-    def _send_one(self, report: dict, providers: list[ProviderConfig]) -> None:
+    def _send_one(self, report: dict, providers: list[ProviderConfig],
+                  now_ms: int) -> Optional[bool]:
+        """False: zincir cevap alamadı (geri çekilme kuruldu); True: tamamlandı; None: gönderilmedi."""
         report_id = report["id"]
         payload = report.get("payload")
         if not isinstance(payload, dict):
             self._db.fail_report(report_id, FAIL_EXPIRED)
-            return
-        known_hosts = self._known_hosts()
-        leaks = find_leaks(payload, known_hosts=known_hosts)
+            return None
+        leaks = find_leaks(payload, known_hosts=self._known_hosts())
         if leaks:
             self._db.fail_report(report_id, FAIL_PRIVACY)
             log.warning("Gizlilik taraması %d bulgu buldu; rapor gönderilmedi.", len(leaks))
-            return
+            return None
 
         def on_attempt(cfg: ProviderConfig, result) -> None:
+            if result.outcome == "quota":
+                self._cooldown[cfg.name] = now_ms + QUOTA_COOLDOWN_MS
             try:
                 self._db.insert_ai_attempt(
                     report_id, int(self._clock() * 1000), cfg.name, cfg.model, result.outcome,
@@ -179,17 +197,27 @@ class Reporter:
         outcome = self._chain(providers, SYSTEM_PROMPT, json.dumps(payload, ensure_ascii=False),
                               _moment_ids(payload), on_attempt)
         if outcome is None:
-            log.info("Hiçbir servis geçerli cevap vermedi; rapor bekliyor (saat %s).",
-                     payload.get("saat"))
-            return
+            count = self._failures.get(report_id, (0, 0))[0] + 1
+            delay = RETRY_BACKOFF_MS[min(count, len(RETRY_BACKOFF_MS)) - 1]
+            self._failures[report_id] = (count, now_ms + delay)
+            if count == 1:                  # günlüğü doldurmamak için yalnız ilk başarısızlıkta
+                log.info("Hiçbir servis geçerli cevap vermedi; rapor bekliyor (saat %s).",
+                         payload.get("saat"))
+            return False
+        self._failures.pop(report_id, None)
         cfg, response = outcome
         self._db.complete_report(report_id, cfg.name, cfg.model, response,
                                  response["genel_durum"], response["ozet"])
+        return True
 
     def _known_hosts(self) -> list[str]:
+        """Her hedefin adresi (kapalılar dahil) ve kullanıcının koyduğu (`manual`) en az 4
+        karakterlik adlar. Varsayılan/otomatik hedef adları ("Ev router'ı") içerikte meşrudur."""
         hosts: list[str] = []
         for target in self._db.list_targets(include_disabled=True):
-            hosts += [target["host"], target["name"]]
+            hosts.append(target["host"])
+            if target["source"] == "manual" and len(target["name"] or "") >= MIN_NAME_LEN:
+                hosts.append(target["name"])
         return [h for h in hosts if h]
 
     def _stopping(self) -> bool:

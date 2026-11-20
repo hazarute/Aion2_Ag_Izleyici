@@ -404,6 +404,22 @@ class FindLeaksTest(unittest.TestCase):
         self.assertTrue(find_leaks({"a": "v6:2001:db8::1"}))
         self.assertTrue(find_leaks({"a": "::ffff:193.202.112.94"}))
 
+    def test_known_strings_match_on_word_boundaries_case_insensitively(self):
+        for text in ("x gateway.discord.gg y", "GATEWAY.DISCORD.GG:443", "(gateway.discord.gg)",
+                     "ana-gateway.discord.gg"):
+            self.assertEqual(find_leaks({"a": text}, ["gateway.discord.gg"]),
+                             ["gateway.discord.gg"], text)
+        for text in ("oyunlar", "boyun", "oyun_x", "1oyun"):
+            self.assertEqual(find_leaks({"a": text}, ["oyun"]), [], text)
+        self.assertEqual(find_leaks({"a": "Özel Sunucum burada"}, ["özel sunucum"]),
+                         ["özel sunucum"])
+        self.assertEqual(find_leaks({"a": "a (evdeki-nas) b"}, ["evdeki-nas"]), ["evdeki-nas"])
+        self.assertEqual(find_leaks({"a": "xgateway.discord.gg"}, ["gateway.discord.gg"]), [])
+
+    def test_ip_in_free_text_is_still_caught_with_known_hosts_given(self):
+        self.assertEqual(find_leaks({"a": "bağlandı 193.202.112.94 evet"}, ["193.202.112.94"]),
+                         ["193.202.112.94"])
+
     def test_deduplicates_and_accepts_any_iterable(self):
         payload = {"a": "1.2.3.4 ve 1.2.3.4", "b": "srv.test"}
         self.assertEqual(find_leaks(payload, iter(["srv.test"])), ["1.2.3.4", "srv.test"])
