@@ -208,6 +208,22 @@ class MomentsTest(PayloadTestBase):
         self.assertEqual(window[6]["main"]["latency_ms"], 304.5)
         self.assertEqual(window[11]["main"]["latency_ms"], 354.5)
 
+    def test_truncated_trace_with_reach_history_is_analysed_as_total_loss(self):
+        start = HOUR + 600_000
+        self.db.open_alert("main", "latency_ms", "ana", "red", start, 200.0, 150.0)
+        full = [NS(hop=1, addr=GATEWAY_IP, rtt_ms=1.0, loss_pct=0.0),
+                NS(hop=2, addr="203.0.113.9", rtt_ms=9.0, loss_pct=0.0)]
+        for i in range(3):
+            self.db.insert_route_trace(HOUR - 3_600_000 + i * 1000, "frankfurt", "198.51.100.7",
+                                       "connected", "periodic", True, full)
+        cut = full + [NS(hop=3, addr=None, rtt_ms=None, loss_pct=100.0)]
+        self.db.insert_route_trace(start + 30_000, "frankfurt", "198.51.100.7", "connected",
+                                   "alert", False, cut)
+        [moment] = build_payload(self.db, HOUR, END)["anlar"]
+        trace = moment["yol_takibi"]
+        self.assertEqual((trace["ulasti"], trace["ilk_kotu_durak"], trace["kayip_yuzde"]),
+                         (False, 3, 100.0))
+
     def test_route_trace_and_packet_summary_attach_to_nearest_moment(self):
         start = HOUR + 600_000
         self.db.open_alert("main", "latency_ms", "ana", "red", start, 200.0, 150.0)

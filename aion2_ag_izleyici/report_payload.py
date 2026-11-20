@@ -462,7 +462,10 @@ def _trace_summaries(db, hour_start: int, hour_end: int, masker: Masker) -> list
     """Saatin (±TRACE_NEAR_MS) yol takipleri, her biri çözümlenmiş ve maskelenmiş."""
     traces = db.route_traces_between(hour_start - TRACE_NEAR_MS, hour_end + TRACE_NEAR_MS)
     history: dict[str, dict[int, list[float]]] = {}
+    reached_count: dict[str, int] = {}
     for old in db.route_traces_between(hour_end - DAY_MS, hour_start - 1):
+        if old["reached"]:
+            reached_count[old["label"]] = reached_count.get(old["label"], 0) + 1
         for hop in old["hops"]:
             if hop["rtt_ms"] is not None:
                 history.setdefault(old["label"], {}).setdefault(hop["hop"], []).append(hop["rtt_ms"])
@@ -472,7 +475,8 @@ def _trace_summaries(db, hour_start: int, hour_end: int, masker: Masker) -> list
                     for hop, vals in history.get(trace["label"], {}).items()}
         hops = [SimpleNamespace(hop=h["hop"], addr=h["addr"], rtt_ms=h["rtt_ms"],
                                 loss_pct=h["loss_pct"] or 0.0) for h in trace["hops"]]
-        result = analyze_trace(hops, baseline)
+        result = analyze_trace(hops, baseline, bool(trace["reached"]),
+                               reached_count.get(trace["label"], 0))
         hop_labels = {h.hop: (masker.label(h.addr, "durak") if h.addr else None) for h in hops}
         first_bad = result["first_bad_hop"]
         bad_hops = [] if first_bad is None else [

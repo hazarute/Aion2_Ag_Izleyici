@@ -38,6 +38,9 @@ BASELINE_WINDOW_S = 24 * 3600
 # yalnız 3 denemenin 2'si kaybolduysa sayılır.
 MIN_BAD_HOPS = 2
 SINGLE_HOP_MIN_LOSS_PCT = 66.6
+# Hedefe ulaşamayan bir takip, temel çizgi penceresinde aynı hedefe en az bu kadar takip
+# ulaştıysa "yarıda kesildi" sayılır (hep ulaşılamayan hedefte uyarı üretilmez).
+MIN_BASELINE_REACHED = 3
 
 MAX_HOPS = 20
 PROBES_PER_HOP = 3
@@ -184,7 +187,8 @@ def _persistent_from(flags: list[tuple[int, bool]]) -> int | None:
     return start
 
 
-def analyze_trace(hops, baseline: dict[int, float]) -> dict:
+def analyze_trace(hops, baseline: dict[int, float], reached: bool = True,
+                  baseline_reached: int = 0) -> dict:
     """Bir takibi değerlendirir.
 
     Bir durak yalnız kendisi ve ondan SONRAKİ TÜM yanıt veren duraklar kötüyse kötü sayılır;
@@ -194,6 +198,10 @@ def analyze_trace(hops, baseline: dict[int, float]) -> dict:
     Döner: `max_increase_ms` (kötü artış bölgesindeki en büyük artış; bölge yoksa 0.0;
     karşılaştırılabilir durak yoksa None), `loss_pct_from_hop` (ilk kötü kayıp durağındaki
     kayıp; yoksa 0.0; hiç yanıt veren durak yoksa None), `first_bad_hop`.
+
+    Yarıda kesilen takip: `reached` False ve temel çizgi penceresinde aynı hedefe en az
+    `MIN_BASELINE_REACHED` takip ulaşmışsa (`baseline_reached`), son yanıt veren duraktan
+    sonraki ilk durak %100 kayıplı bir bölgenin başı sayılır (en az 2 durak kuralına bakılmaz).
     """
     responding = [h for h in hops if h.rtt_ms is not None]
     if not responding:
@@ -208,6 +216,10 @@ def analyze_trace(hops, baseline: dict[int, float]) -> dict:
             loss_value = tail[0].loss_pct
         else:
             loss_start = None
+
+    if not reached and baseline_reached >= MIN_BASELINE_REACHED:
+        loss_start = max(h.hop for h in responding) + 1
+        loss_value = 100.0
 
     yellow = LAYER_THRESHOLDS[("route", "hop_increase_ms")][0]
     comparable = [(h.hop, h.rtt_ms - baseline[h.hop]) for h in responding if h.hop in baseline]
@@ -294,14 +306,17 @@ class RouteTracer:
                 except Exception:
                     log.warning("Yol uyarıları kapatılamadı (%s)", label, exc_info=True)
 
-    def _baseline(self, label: str, now_ms: int) -> dict[int, float]:
+    def _baseline(self, label: str, now_ms: int) -> tuple[dict[int, float], int]:
+        """(durak başına ortanca gecikme, penceredeki hedefe ulaşan takip sayısı)."""
         samples: dict[int, list[float]] = {}
+        reached = 0
         for item in self._db.route_traces_between(
                 now_ms - BASELINE_WINDOW_S * 1000, now_ms, label):
+            reached += 1 if item["reached"] else 0
             for hop in item["hops"]:
                 if hop["rtt_ms"] is not None:
                     samples.setdefault(hop["hop"], []).append(hop["rtt_ms"])
-        return {hop: statistics.median(values) for hop, values in samples.items()}
+        return {hop: statistics.median(values) for hop, values in samples.items()}, reached
 
     def _trace_target(self, label: str, host: str, trigger: str) -> None:
         ts_ms = int(self._clock() * 1000)
@@ -309,10 +324,10 @@ class RouteTracer:
         if ip is None or ip in self._game_ips():
             self._alerts.close_key(ts_ms, "route", None, label)
             return
-        baseline = self._baseline(label, ts_ms)
+        baseline, baseline_reached = self._baseline(label, ts_ms)
         hops, reached = self._tracer(ip)
         self._db.insert_route_trace(ts_ms, label, ip, self._warp(), trigger, reached, hops)
-        result = analyze_trace(hops, baseline)
+        result = analyze_trace(hops, baseline, reached, baseline_reached)
         detail = ("" if result["first_bad_hop"] is None
                   else f"{result['first_bad_hop']}. duraktan itibaren")
         for metric, field in (("hop_increase_ms", "max_increase_ms"),

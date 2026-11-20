@@ -263,6 +263,30 @@ class AnalyzeTest(unittest.TestCase):
         self.assertIsNone(result["max_increase_ms"])
         self.assertEqual(result["loss_pct_from_hop"], 0.0)
 
+    def test_analyze_truncated_trace_with_reach_history_is_total_loss_from_next_hop(self):
+        hops = [hop(1, 2), hop(2, 8), hop(3, 15), hop(4, None, 100.0), hop(5, None, 100.0)]
+        result = analyze_trace(hops, {}, reached=False, baseline_reached=3)
+        self.assertEqual(result["first_bad_hop"], 4)
+        self.assertEqual(result["loss_pct_from_hop"], 100.0)
+
+    def test_analyze_truncated_trace_without_enough_history_is_unchanged(self):
+        hops = [hop(1, 2), hop(2, 8), hop(3, 15), hop(4, None, 100.0)]
+        for history in (0, 2):
+            result = analyze_trace(hops, {}, reached=False, baseline_reached=history)
+            self.assertEqual(result["loss_pct_from_hop"], 0.0)
+            self.assertIsNone(result["first_bad_hop"])
+
+    def test_analyze_reached_trace_ignores_reach_history(self):
+        hops = [hop(1, 2), hop(2, 8), hop(3, 15)]
+        result = analyze_trace(hops, {}, reached=True, baseline_reached=10)
+        self.assertEqual(result["loss_pct_from_hop"], 0.0)
+        self.assertIsNone(result["first_bad_hop"])
+
+    def test_analyze_truncated_trace_overrides_earlier_partial_loss_region(self):
+        hops = [hop(1, 2), hop(2, 8, 66.7), hop(3, 15, 66.7), hop(4, None, 100.0)]
+        result = analyze_trace(hops, {}, reached=False, baseline_reached=5)
+        self.assertEqual((result["first_bad_hop"], result["loss_pct_from_hop"]), (4, 100.0))
+
 
 class TracerTest(unittest.TestCase):
     def setUp(self):
@@ -409,6 +433,38 @@ class TracerTest(unittest.TestCase):
         rows = {(a["layer"], a["metric"], a["key"]): a for a in self.db.alerts_between(0, 2 ** 62)}
         self.assertIsNotNone(rows[("route", "hop_increase_ms", label)]["end_ms"])
         self.assertIsNotNone(rows[("route", "hop_loss_pct", label)]["end_ms"])
+
+    def test_truncated_trace_after_reach_history_raises_route_alert(self):
+        label = ROUTE_TARGETS[0][0]
+        base = [RouteHop(1, "192.168.1.1", 2.0, 0.0), RouteHop(2, "10.0.0.1", 20.0, 0.0),
+                RouteHop(3, DEST, 30.0, 0.0)]
+        for i in range(3):
+            self.db.insert_route_trace(
+                int((self.clock_s - 3600 + i) * 1000), label, "x", "connected", "periodic",
+                True, base)
+        # ulaşılamayan eski takipler "ulaştı" sayısına girmez
+        self.db.insert_route_trace(int((self.clock_s - 1800) * 1000), label, "x", "connected",
+                                   "periodic", False, base[:2])
+
+        def truncated(dest_ip, **_kw):
+            return [RouteHop(1, "192.168.1.1", 2.0, 0.0), RouteHop(2, "10.0.0.1", 20.0, 0.0),
+                    RouteHop(3, None, None, 100.0), RouteHop(4, None, None, 100.0)], False
+
+        self.make(tracer=truncated).step(0.0)
+        rows = {(a["layer"], a["metric"], a["key"]): a for a in self.db.alerts_between(0, 2 ** 62)}
+        loss = rows[("route", "hop_loss_pct", label)]
+        self.assertEqual(loss["level"], "red")
+        self.assertAlmostEqual(loss["worst_value"], 100.0)
+        self.assertIn("3. duraktan itibaren", loss["detail"])
+
+    def test_truncated_trace_without_reach_history_raises_no_loss_alert(self):
+        def truncated(dest_ip, **_kw):
+            return [RouteHop(1, "192.168.1.1", 2.0, 0.0), RouteHop(2, "10.0.0.1", 20.0, 0.0),
+                    RouteHop(3, None, None, 100.0)], False
+
+        self.make(tracer=truncated).step(0.0)
+        self.assertEqual([a for a in self.db.alerts_between(0, 2 ** 62)
+                          if a["layer"] == "route"], [])
 
     def open_loss_alert(self, label):
         self.hops = [RouteHop(1, "192.168.1.1", 2.0, 0.0), RouteHop(2, "10.0.0.1", 10.0, 50.0),
