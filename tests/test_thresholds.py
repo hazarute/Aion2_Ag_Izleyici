@@ -141,6 +141,27 @@ class AlertTrackerTest(unittest.TestCase):
         self.tr.observe(7000, "main", "latency_ms", "A", 90)
         self.assertEqual(len(self._alerts()), 3)
 
+    def test_close_key_closes_one_metric_or_all_metrics_of_a_key(self):
+        self.tr.observe(1000, "main", "latency_ms", "ana", 90)
+        self.tr.observe(1000, "main", "silence_ms", "ana", 2000)
+        self.tr.observe(1000, "main", "latency_ms", "baska", 90)
+        self.tr.observe(1000, "router", "latency_ms", "ana", 30)
+        self.tr.close_key(2000, "main", "latency_ms", "ana")
+        ends = {(a["layer"], a["metric"], a["key"]): a["end_ms"] for a in self._alerts()}
+        self.assertEqual(ends, {("main", "latency_ms", "ana"): 2000,
+                                ("main", "silence_ms", "ana"): None,
+                                ("main", "latency_ms", "baska"): None,
+                                ("router", "latency_ms", "ana"): None})
+        self.tr.close_key(3000, "main", None, "ana")     # metric None: anahtarın hepsi
+        ends = {(a["layer"], a["metric"], a["key"]): a["end_ms"] for a in self._alerts()}
+        self.assertEqual(ends[("main", "silence_ms", "ana")], 3000)
+        self.assertEqual(ends[("main", "latency_ms", "ana")], 2000)   # zaten kapalıydı, değişmez
+        self.assertIsNone(ends[("main", "latency_ms", "baska")])
+        self.assertIsNone(ends[("router", "latency_ms", "ana")])
+        self.tr.close_key(4000, "main", None, "ana")     # tekrar çağrı zararsız
+        self.tr.observe(5000, "main", "latency_ms", "ana", 90)   # kapanan anahtar yeniden açılır
+        self.assertEqual(len(self._alerts()), 5)
+
 
 if __name__ == "__main__":
     unittest.main()

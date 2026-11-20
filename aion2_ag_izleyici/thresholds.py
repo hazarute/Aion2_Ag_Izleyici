@@ -123,6 +123,16 @@ class AlertTracker:
             except Exception:
                 log.warning("Kırmızı uyarı geri çağrısı başarısız oldu", exc_info=True)
 
+    def close_key(self, ts_ms: int, layer: str, metric: Optional[str], key: str) -> None:
+        """Girdisi kaybolan (soket kapandı, hedef kalktı...) açık uyarıları `ts_ms`'de kapatır.
+
+        `metric` None ise o katman ve anahtarın tüm ölçümleri kapanır.
+        """
+        with self._lock:
+            for open_key in [k for k in self._open
+                             if k[0] == layer and k[2] == key and (metric is None or k[1] == metric)]:
+                self._db.close_alert(self._open.pop(open_key)["id"], ts_ms)
+
     def close_all(self, ts_ms: int) -> None:
         with self._lock:
             for state in self._open.values():

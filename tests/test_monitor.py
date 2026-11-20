@@ -1549,6 +1549,69 @@ class MonitorAlertFeedTest(MonitorFaz2TestBase):
         self.assertIsNotNone(alert["end_ms"])
 
 
+class MonitorAlertLifecycleTest(MonitorFaz2TestBase):
+    """Girdisi kaybolan uyarılar bayat kalmaz (Faz 1 olay yaşam döngüsünün karşılığı)."""
+    PEER, PORT = "193.202.112.94", 13328
+
+    def line(self, lastrcv, rtt="20.0/5.0", segs=100):
+        return _flow_line(self.PEER, self.PORT, 1000, 100, lastrcv=lastrcv, segs=segs, rtt=rtt)
+
+    def open_ends(self, layer=None, metric=None):
+        return [a for a in self.alerts(layer, metric) if a["end_ms"] is None]
+
+    def test_main_alerts_close_when_main_socket_disappears(self):
+        self.ss_text = self.line(500)
+        self.tick()
+        self.ss_text = self.line(3500, rtt="200.0/60.0")
+        self.tick()
+        self.assertTrue(self.open_ends("main", "silence_ms"))
+        self.assertTrue(self.open_ends("main", "latency_ms"))
+        self.ss_text = NON_GAME_TEXT                       # ss başarılı, ana soket yok
+        self.tick(3600.0)                                  # 1 saat sonra bile açık kalmaz
+        closed_ms = int(self.now * 1000)
+        self.assertEqual(self.open_ends("main"), [])
+        for alert in self.alerts("main"):
+            self.assertEqual(alert["end_ms"], closed_ms)
+
+    def test_ss_read_failure_keeps_main_alerts_open(self):
+        self.ss_text = self.line(3500)
+        self.tick()
+        self.ss_text = ""                                  # geçici boş okuma: tur atlanır
+        self.tick()
+        self.assertEqual(self.mon._tick_game, None)
+        self.assertTrue(self.open_ends("main", "silence_ms"))
+
+    def test_idle_main_closes_latency_jitter_loss_but_not_silence(self):
+        self.ss_text = self.line(500)
+        self.tick()
+        self.ss_text = self.line(3000, rtt="200.0/60.0")   # veri yok, sessiz < 10 sn: boşta değil
+        self.tick()
+        self.assertEqual(len(self.open_ends("main")), 3)   # gecikme, titreme, sessizlik
+        self.ss_text = self.line(15_000, rtt="200.0/60.0")   # artık boşta
+        self.tick()
+        closed_ms = int(self.now * 1000)
+        self.assertEqual([a["metric"] for a in self.open_ends("main")], ["silence_ms"])
+        self.assertEqual(self.alerts("main", "latency_ms")[0]["end_ms"], closed_ms)
+        self.assertEqual(self.alerts("main", "jitter_ms")[0]["end_ms"], closed_ms)
+
+    def test_default_target_that_is_no_longer_active_closes_its_alert(self):
+        self.tcp_rtt = 500.0
+        self.tick()
+        self.assertTrue(self.open_ends("internet", "latency_ms"))
+        self.db.conn.execute("UPDATE targets SET enabled = 0 WHERE name = 'Discord'")
+        self.db.conn.commit()
+        self.tick()
+        closed_ms = int(self.now * 1000)
+        self.assertEqual(self.alerts("internet", "latency_ms")[0]["end_ms"], closed_ms)
+        self.assertTrue(self.open_ends("router", "latency_ms"))   # etkin hedefin uyarısı sürer
+
+    def test_rate_limited_default_target_keeps_its_alert(self):
+        self.tcp_rtt = 500.0
+        self.tick()
+        self.tick(0.5)                                     # hız sınırı: Discord bu turda ölçülmez
+        self.assertTrue(self.open_ends("internet", "latency_ms"))
+
+
 class MonitorHostFeedTest(MonitorFaz2TestBase):
     def host_rows(self):
         return self.db.conn.execute(
@@ -1583,6 +1646,26 @@ class MonitorHostFeedTest(MonitorFaz2TestBase):
             ("host", "gpu_temp_c", "ekran kartı"): ("red", 90.0),
             ("nic", "errors_per_min", "eth0"): ("red", 30.0),
         })
+
+    def test_nic_alert_closes_when_iface_changes(self):
+        sampler = FakeHostSampler(rx_err=20)
+        self.mon = self.make_monitor(sampler)
+        self.tick(2.0)
+        self.tick(10.0)
+        [alert] = self.alerts("nic")
+        self.assertEqual((alert["key"], alert["end_ms"]), ("eth0", None))
+        sampler.overrides.update(iface="wlan0", rx_err=0)
+        self.tick(10.0)
+        self.assertEqual(self.alerts("nic")[0]["end_ms"], int(self.now * 1000))
+
+    def test_gpu_temp_alert_closes_when_temperature_becomes_unreadable(self):
+        sampler = FakeHostSampler(gpu_temp_c=90.0)
+        self.mon = self.make_monitor(sampler)
+        self.tick(2.0)
+        self.assertIsNone(self.alerts("host", "gpu_temp_c")[0]["end_ms"])
+        sampler.overrides.update(gpu_temp_c=None)
+        self.tick(10.0)
+        self.assertEqual(self.alerts("host", "gpu_temp_c")[0]["end_ms"], int(self.now * 1000))
 
     def test_no_sampler_still_feeds_game_flow_and_alerts(self):
         self.tick()

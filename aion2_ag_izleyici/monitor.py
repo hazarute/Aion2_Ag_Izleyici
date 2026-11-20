@@ -204,6 +204,8 @@ class Monitor:
         self._last_game_pids: list[int] = []
         self._flow_state: dict[tuple[str, int], tuple] = {}
         self._last_host_mono: Optional[float] = None
+        self._conn_alert_keys: set[tuple[str, str]] = set()   # (katman, anahtar): router/internet
+        self._nic_alert_key: Optional[str] = None
         self._state_lock = threading.RLock()   # önbellekler ve oyun IP kümesi
         self._tick_lock = threading.Lock()     # turlar birbirini beklesin
         self._target_ids: dict[tuple, int] = {}
@@ -508,17 +510,23 @@ class Monitor:
                                 active: list[_Sample]) -> None:
         if self.alerts is None:
             return
-        main = [(sample, sock) for _tid, _key, sock, sample, is_main in (self._tick_game or [])
-                if is_main and not sample.grace]
-        if main:    # birden çok ana soket varsa en yeni trafik alan olan
-            sample, sock = min(main, key=lambda m: m[1].lastrcv_ms
-                               if m[1].lastrcv_ms is not None else float("inf"))
-            self._observe_connection("main", _MAIN_ALERT_KEY, "Oyun ana bağlantısı", sample,
-                                     now_ms, evaluate_quality=not sample.idle)
+        if self._tick_game is not None:    # ss okunamadıysa ana uyarılara dokunulmaz
+            main = [(sample, sock) for _tid, _key, sock, sample, is_main in self._tick_game
+                    if is_main and not sample.grace]
+            if main:    # birden çok ana soket varsa en yeni trafik alan olan
+                sample, sock = min(main, key=lambda m: m[1].lastrcv_ms
+                                   if m[1].lastrcv_ms is not None else float("inf"))
+                self._observe_connection("main", _MAIN_ALERT_KEY, "Oyun ana bağlantısı",
+                                         sample, now_ms, evaluate_quality=not sample.idle)
+                if sample.idle:    # bayat gecikme/titreme/kayıp uyarıları kapanır; sessizlik sürer
+                    for metric in ("latency_ms", "jitter_ms", "loss_pct"):
+                        self.alerts.close_key(now_ms, "main", metric, _MAIN_ALERT_KEY)
+            else:
+                self.alerts.close_key(now_ms, "main", None, _MAIN_ALERT_KEY)
         by_id = {s.target_id: s for s in active}
+        current: set[tuple[str, str]] = set()
         for t in targets:
-            sample = by_id.get(t["id"])
-            if sample is None or t["source"] != "default":
+            if t["source"] != "default":
                 continue
             if t["kind"] == "icmp":
                 layer = "router"
@@ -526,7 +534,13 @@ class Monitor:
                 layer = "internet"
             else:
                 continue
-            self._observe_connection(layer, t["name"], t["name"], sample, now_ms)
+            current.add((layer, t["name"]))
+            sample = by_id.get(t["id"])
+            if sample is not None:
+                self._observe_connection(layer, t["name"], t["name"], sample, now_ms)
+        for layer, key in self._conn_alert_keys - current:   # hedef artık etkin değil
+            self.alerts.close_key(now_ms, layer, None, key)
+        self._conn_alert_keys = current
 
     def _observe_connection(self, layer: str, key: str, detail: str, sample: _Sample,
                             now_ms: int, evaluate_quality: bool = True) -> None:
@@ -560,11 +574,17 @@ class Monitor:
             return
         for metric in _HOST_PSI_METRICS:
             self.alerts.observe(now_ms, "host", metric, _HOST_ALERT_KEY, getattr(sample, metric))
-        self.alerts.observe(now_ms, "host", "gpu_temp_c", _GPU_ALERT_KEY, sample.gpu_temp_c)
+        if sample.gpu_temp_c is None:    # ekran kartı okunamıyor: açık uyarı bayat kalmasın
+            self.alerts.close_key(now_ms, "host", "gpu_temp_c", _GPU_ALERT_KEY)
+        else:
+            self.alerts.observe(now_ms, "host", "gpu_temp_c", _GPU_ALERT_KEY, sample.gpu_temp_c)
+        nic_key = sample.iface or _NIC_ALERT_FALLBACK_KEY
+        if self._nic_alert_key is not None and self._nic_alert_key != nic_key:
+            self.alerts.close_key(now_ms, "nic", None, self._nic_alert_key)   # kart değişti
+        self._nic_alert_key = nic_key
         if previous_mono is not None and mono_s > previous_mono:
             errors = sample.rx_err + sample.rx_drop + sample.tx_err + sample.tx_drop
-            self.alerts.observe(now_ms, "nic", "errors_per_min",
-                                sample.iface or _NIC_ALERT_FALLBACK_KEY,
+            self.alerts.observe(now_ms, "nic", "errors_per_min", nic_key,
                                 errors * 60 / (mono_s - previous_mono))
 
     # oyun (pasif)
@@ -866,6 +886,8 @@ class Monitor:
             if locked:   # Başlat sonrası hızlar duraklamayı kapsamasın: sayaçlar sıfırdan başlar
                 self._flow_state = {}
                 self._last_host_mono = None
+                self._conn_alert_keys = set()
+                self._nic_alert_key = None
         finally:
             if locked:
                 self._tick_lock.release()
