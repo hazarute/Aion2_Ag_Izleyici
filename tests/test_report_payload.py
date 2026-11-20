@@ -7,7 +7,7 @@ from types import SimpleNamespace as NS
 from aion2_ag_izleyici import report_payload as rp
 from aion2_ag_izleyici.db import Database, MeasurementRow
 from aion2_ag_izleyici.report_payload import (
-    IPV4_RE, IPV6_RE, Masker, build_payload, estimate_tokens, fit_payload, is_quiet)
+    IPV4_RE, IPV6_RE, Masker, build_payload, estimate_tokens, find_leaks, fit_payload, is_quiet)
 
 HOUR = 497_222 * 3_600_000          # tam saat başı (epoch)
 END = HOUR + 3_600_000
@@ -274,6 +274,34 @@ class NoLeakTest(PayloadTestBase):
         self.assertIn("durak_2_saglayici", text)
         fitted = json.dumps(fit_payload(payload, limit=400), ensure_ascii=False)
         self.assertEqual(IPV4_RE.findall(fitted) + IPV6_RE.findall(fitted), [])
+        hosts = [t["host"] for t in self.db.list_targets(include_disabled=True)]
+        self.assertEqual(find_leaks(payload, hosts), [])
+        self.assertEqual(find_leaks(fit_payload(payload, limit=400), hosts), [])
+        self.assertEqual(find_leaks(fit_payload(payload, limit=1500), hosts), [])
+
+    def test_truncated_detail_never_leaves_address_fragments(self):
+        start = HOUR + 600_000
+        custom_host = "oyun.ornek.internal"
+        self.db.upsert_target("tcp", custom_host, 443, "Özel", "manual")
+        details = [("y" * 152) + f" {MAIN_IP}:13328 sonra",
+                   ("y" * 150) + f" {DISCORD_HOST} sonra",
+                   ("y" * 148) + f" {custom_host} sonra",
+                   ("y" * 150) + " 2001:db8:85a3::8a2e:370:7334 sonra",
+                   ("y" * 140) + " /home/hazars/.local/share/x sonra"]
+        for i, detail in enumerate(details):
+            ev = self.db.open_event(self.main, "connection", "info", start + i * 1000, None, None,
+                                    detail)
+            self.db.close_event(ev, start + i * 1000 + 500)
+        payload = build_payload(self.db, HOUR, END)
+        texts = [m["ayrinti"] for m in payload["anlar"]]
+        self.assertEqual(len(texts), 5)
+        text = json.dumps(payload, ensure_ascii=False)
+        for fragment in ("193.", "202.", "gateway", "discord", "oyun.", "ornek", "2001", "8a2e",
+                         "/home", "hazars"):
+            self.assertNotIn(fragment, text)
+        for detail_text in texts:
+            self.assertLessEqual(len(detail_text), 160)
+        self.assertEqual(find_leaks(payload, [DISCORD_HOST, custom_host, MAIN_IP]), [])
 
 
 class MaskerTest(unittest.TestCase):
@@ -306,11 +334,51 @@ class MaskerTest(unittest.TestCase):
         out = masker.scrub_obj({"1.2.3.4": ["a 5.6.7.8", {"k": "/home/x/y"}, 3, None]})
         self.assertEqual(out, {"[adres]": ["a [adres]", {"k": "[yol]"}, 3, None]})
 
+    def test_ipv6_after_colon_or_letters_is_masked(self):
+        masker = Masker()
+        for text in ("v6:2001:db8::1", "addr:fe80::1%eth0", "abc2001:db8::1", "ip=2001:db8::1."):
+            out = masker.scrub(text)
+            self.assertEqual(IPV6_RE.findall(out), [], out)
+            self.assertNotIn("2001", out)
+            self.assertNotIn("fe80", out)
+        self.assertEqual(masker.scrub("v6:2001:db8::1"), "v[adres]")
+        self.assertEqual(IPV6_RE.findall("a:2001:db8::1 b"), ["a:2001:db8::1"])
+
+    def test_ipv4_mapped_ipv6_is_masked_whole(self):
+        masker = Masker()
+        label = masker.label("193.202.112.94", "ana_sunucu")
+        out = masker.scrub("x ::ffff:193.202.112.94 y ::ffff:10.9.8.7:80 z")
+        self.assertEqual(out, f"x {label} y [adres]:80 z")
+        for octet in ("193", "202", "112", "94", "10.9"):
+            self.assertNotIn(octet, out.replace(label, ""))
+        self.assertEqual(len(IPV6_RE.findall("::ffff:193.202.112.94")), 1)
+
     def test_time_and_mac_strings_are_not_ipv6(self):
         for text in ("2026-11-20T14:00:00+03:00", "aa:bb:cc:dd:ee:ff", "12:30"):
             self.assertEqual(IPV6_RE.findall(text), [], text)
         for text in ("2001:db8::1", "::1", "fe80::1%eth0", "1:2:3:4:5:6:7:8", "2001:db8:85a3::8a2e"):
             self.assertEqual(len(IPV6_RE.findall(text)), 1, text)
+
+
+class FindLeaksTest(unittest.TestCase):
+    def test_clean_payload_returns_empty(self):
+        clean = {"saat": "2026-11-20T14:00:00+03:00", "a": ["ana_sunucu_A", "[adres]", "[ad]"]}
+        self.assertEqual(find_leaks(clean, ["gateway.discord.gg", ""]), [])
+
+    def test_reports_addresses_hosts_and_home_paths(self):
+        payload = {"x": "gelen 193.202.112.94:13328", "y": ["fe80::1", "GATEWAY.Discord.gg"],
+                   "z": {"yol": "/home/hazars/x.db", "k": "/root/a"}, "t": "14:00:00"}
+        leaks = find_leaks(payload, ["gateway.discord.gg", "yok.example"])
+        self.assertEqual(leaks, ["193.202.112.94", "fe80::1", "gateway.discord.gg", "/home/",
+                                 "/root/"])
+
+    def test_detects_ipv6_after_colon_and_mapped_ipv4(self):
+        self.assertTrue(find_leaks({"a": "v6:2001:db8::1"}))
+        self.assertTrue(find_leaks({"a": "::ffff:193.202.112.94"}))
+
+    def test_deduplicates_and_accepts_any_iterable(self):
+        payload = {"a": "1.2.3.4 ve 1.2.3.4", "b": "srv.test"}
+        self.assertEqual(find_leaks(payload, iter(["srv.test"])), ["1.2.3.4", "srv.test"])
 
 
 class FitPayloadTest(PayloadTestBase):

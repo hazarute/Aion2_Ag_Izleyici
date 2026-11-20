@@ -16,7 +16,7 @@ import re
 import statistics
 from datetime import datetime
 from types import SimpleNamespace
-from typing import Optional
+from typing import Iterable, Optional
 
 from .host_readers import HOST_INTERVAL_S
 from .route_trace import ROUTE_TARGETS, analyze_trace
@@ -39,22 +39,65 @@ MAX_WARP_CHANGES = 10
 
 # --- adres kalıpları ---------------------------------------------------------------------
 
-_H = r"[0-9a-f]{1,4}"
-_IPV6_FORMS = (
-    rf"(?:{_H}:){{7}}{_H}",
-    rf"(?:{_H}:){{1,7}}:",
-    rf"(?:{_H}:){{1,6}}:{_H}",
-    rf"(?:{_H}:){{1,5}}(?::{_H}){{1,2}}",
-    rf"(?:{_H}:){{1,4}}(?::{_H}){{1,3}}",
-    rf"(?:{_H}:){{1,3}}(?::{_H}){{1,4}}",
-    rf"(?:{_H}:){{1,2}}(?::{_H}){{1,5}}",
-    rf"{_H}:(?::{_H}){{1,6}}",
-    rf":(?::{_H}){{1,7}}",
-)
-# Saat dizgeleri ("14:00:00") eşleşmez: sıkıştırılmış biçim "::" ister, tam biçim 8 öbek ister.
+# IPv6 adayı: en az iki ":" içeren onaltılık/":"/"." dizisinin ipaddress ile doğrulanan en uzun
+# parçası. Saat dizgeleri ("14:00:00") ve MAC adresleri geçerli IPv6 olmadığından eşleşmez; ":"
+# ya da harfle bitişik yazılmış adresler ("v6:2001:db8::1") ve IPv4 gömülü adresler
+# ("::ffff:1.2.3.4") yakalanır.
+_RUN_RE = re.compile(r"[0-9A-Fa-f:.]{2,}")
+_SCOPE_RE = re.compile(r"%[0-9A-Za-z._-]+")
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _is_ipv6(candidate: str) -> bool:
+    try:
+        ipaddress.IPv6Address(candidate)
+        return True
+    except ValueError:
+        return False
+
+
+class _Ipv6Matcher:
+    """`re.Pattern` benzeri: `findall`, `sub` (geri çağrı `.group(0)` olan bir nesne alır)."""
+
+    @staticmethod
+    def spans(text: str) -> list[tuple[int, int]]:
+        found = []
+        for run in _RUN_RE.finditer(text):
+            token, base = run.group(0), run.start()
+            if token.count(":") < 2 or _HEX_DIGITS.isdisjoint(token):
+                continue
+            i = 0
+            while i < len(token):
+                end = None
+                if token[i] in _HEX_DIGITS or token.startswith("::", i):
+                    for j in range(len(token), i + 1, -1):
+                        if _is_ipv6(token[i:j]):
+                            end = j
+                            break
+                if end is None:
+                    i += 1
+                    continue
+                stop = base + end
+                scope = _SCOPE_RE.match(text, stop) if end == len(token) else None
+                found.append((base + i, scope.end() if scope else stop))
+                i = end
+        return found
+
+    def findall(self, text: str) -> list[str]:
+        return [text[a:b] for a, b in self.spans(text)]
+
+    def sub(self, repl, text: str) -> str:
+        out, last = [], 0
+        for a, b in self.spans(text):
+            out.append(text[last:a])
+            out.append(repl(SimpleNamespace(group=lambda _n=0, _t=text[a:b]: _t)))
+            last = b
+        out.append(text[last:])
+        return "".join(out)
+
+
 IPV4_RE = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?!\d)")
-IPV6_RE = re.compile(
-    rf"(?<![0-9a-z:.])(?:{'|'.join(_IPV6_FORMS)})(?:%[0-9a-z._-]+)?(?![0-9a-z:])", re.IGNORECASE)
+IPV6_RE = _Ipv6Matcher()
 
 _IPV4_WITH_PORT_RE = re.compile(IPV4_RE.pattern + r"(?::\d{1,5}(?!\d))?")
 _PATH_RE = re.compile(r"(?<!\w)(?:/(?:home|root|Users)(?:/[^\s\"'<>,;()\[\]{}]*)?|~/[^\s\"'<>,;()\[\]{}]*)")
@@ -74,9 +117,11 @@ def _letters(n: int) -> str:
 
 def _parse_ip(text: str):
     try:
-        return ipaddress.ip_address(text.split("%", 1)[0])
+        parsed = ipaddress.ip_address(text.split("%", 1)[0])
     except ValueError:
         return None
+    mapped = getattr(parsed, "ipv4_mapped", None)    # ::ffff:1.2.3.4 -> 1.2.3.4
+    return mapped if mapped is not None else parsed
 
 
 _CGNAT = ipaddress.ip_network("100.64.0.0/10")
@@ -306,6 +351,7 @@ def _window(series: _Series, anchor_ms: int, span_s: int = WINDOW_SPAN_S) -> lis
 
 
 def _cut(text: str) -> str:
+    """Kısaltır; adres/ad parçası kalmasın diye YALNIZ maskelenmiş metin verilmelidir."""
     text = " ".join(str(text).split())
     return text if len(text) <= DETAIL_MAX_CHARS else text[:DETAIL_MAX_CHARS - 1] + "…"
 
@@ -314,7 +360,7 @@ _EVENT_LEVELS = {"red": "kirmizi", "yellow": "sari", "info": "bilgi"}
 
 
 def _moments(db, hour_start: int, hour_end: int, targets: list[dict],
-             labels: dict[int, str]) -> list[dict]:
+             labels: dict[int, str], masker: Masker) -> list[dict]:
     by_id = {t["id"]: t for t in targets}
     by_name = {t["name"]: t["id"] for t in targets}
     found = []
@@ -372,7 +418,7 @@ def _moments(db, hour_start: int, hour_end: int, targets: list[dict],
                   "_anchor": min(max(m["start"], hour_start), hour_end)}
         for optional in ("hedef", "ayrinti", "kanit"):
             if m.get(optional) is not None:
-                moment[optional] = _cut(m[optional]) if optional == "ayrinti" else m[optional]
+                moment[optional] = _cut(masker.scrub(m[optional])) if optional == "ayrinti" else m[optional]
         moments.append(moment)
     return moments
 
@@ -483,7 +529,7 @@ def build_payload(db, hour_start_ms: int, hour_end_ms: int, pcap_installed: bool
         if values:
             day.setdefault(layer, {})[metric] = _num(statistics.median(values))
 
-    moments = _moments(db, hour_start_ms, hour_end_ms, targets, labels)
+    moments = _moments(db, hour_start_ms, hour_end_ms, targets, labels, masker)
     total_moments = len(moments)
     moments = moments[:MAX_MOMENTS]
     traces = _trace_summaries(db, hour_start_ms, hour_end_ms, masker)
@@ -517,6 +563,20 @@ def build_payload(db, hour_start_ms: int, hour_end_ms: int, pcap_installed: bool
         "paket_kaydi": "kurulu" if recent_pcap else "yok",
     }
     return masker.scrub_obj(payload)
+
+
+_HOME_PATH_RE = re.compile(r"(?<!\w)/(?:home|root|Users)/")
+
+
+def find_leaks(payload: dict, known_hosts: Iterable[str] = ()) -> list[str]:
+    """Gönderilecek içerikte kalan sızıntılar: IPv4/IPv6 eşleşmeleri, bilinen ad/host dizgeleri
+    (büyük/küçük harf duyarsız) ve `/home/` türü yollar. Boş liste = temiz."""
+    text = json.dumps(payload, ensure_ascii=False)
+    lowered = text.lower()
+    leaks = IPV4_RE.findall(text) + IPV6_RE.findall(text)
+    leaks += [h for h in known_hosts if h and h.lower() in lowered]
+    leaks += [m.group(0) for m in _HOME_PATH_RE.finditer(text)]
+    return list(dict.fromkeys(leaks))
 
 
 def _line(moment: dict) -> str:
