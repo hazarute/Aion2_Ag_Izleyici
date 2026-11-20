@@ -57,30 +57,50 @@ def _is_ipv6(candidate: str) -> bool:
 
 
 class _Ipv6Matcher:
-    """`re.Pattern` benzeri: `findall`, `sub` (geri çağrı `.group(0)` olan bir nesne alır)."""
+    """`re.Pattern` benzeri: `findall`, `sub` (geri çağrı `.group(0)` olan bir nesne alır).
 
-    @staticmethod
-    def spans(text: str) -> list[tuple[int, int]]:
+    Bir dizide (run) herhangi bir yerde geçerli bir IPv6 varsa dizinin, EN ERKEN geçerli
+    başlangıçtan EN GEÇ geçerli bitişe kadar olan kısmı bütünüyle adres sayılır: öndeki serbest
+    bir onaltılık karakter ("c:1:2:...") fazla maskelenebilir ama adresin hiçbir parçası açıkta
+    kalmaz. Aday uzunluğu en çok 45 karakterdir (bir IPv6 metninin üst sınırı); bu yüzden
+    maliyet dizi uzunluğuyla doğrusal artar.
+    """
+
+    MAX_ADDRESS_CHARS = 45
+
+    @classmethod
+    def _run_span(cls, token: str) -> Optional[tuple[int, int]]:
+        colons = [i for i, c in enumerate(token) if c == ":"]
+        if len(colons) < 2:
+            return None
+        first = last = None
+        limit = cls.MAX_ADDRESS_CHARS
+        for i in range(len(token)):
+            if token[i] not in _HEX_DIGITS and not token.startswith("::", i):
+                continue
+            k = bisect.bisect_left(colons, i)
+            if k + 1 >= len(colons) or colons[k + 1] - i >= limit:
+                continue             # 45 karakter içinde iki ":" yok: geçerli adres olamaz
+            for j in range(min(len(token), i + limit), colons[k + 1], -1):
+                if _is_ipv6(token[i:j]):
+                    first = i if first is None else first
+                    last = j if last is None else max(last, j)
+                    break
+        return None if first is None else (first, last)
+
+    @classmethod
+    def spans(cls, text: str) -> list[tuple[int, int]]:
         found = []
         for run in _RUN_RE.finditer(text):
-            token, base = run.group(0), run.start()
+            token = run.group(0)
             if token.count(":") < 2 or _HEX_DIGITS.isdisjoint(token):
                 continue
-            i = 0
-            while i < len(token):
-                end = None
-                if token[i] in _HEX_DIGITS or token.startswith("::", i):
-                    for j in range(len(token), i + 1, -1):
-                        if _is_ipv6(token[i:j]):
-                            end = j
-                            break
-                if end is None:
-                    i += 1
-                    continue
-                stop = base + end
-                scope = _SCOPE_RE.match(text, stop) if end == len(token) else None
-                found.append((base + i, scope.end() if scope else stop))
-                i = end
+            span = cls._run_span(token)
+            if span is None:
+                continue
+            start, end = run.start() + span[0], run.start() + span[1]
+            scope = _SCOPE_RE.match(text, end) if span[1] == len(token) else None
+            found.append((start, scope.end() if scope else end))
         return found
 
     def findall(self, text: str) -> list[str]:
@@ -102,7 +122,7 @@ IPV6_RE = _Ipv6Matcher()
 _IPV4_WITH_PORT_RE = re.compile(IPV4_RE.pattern + r"(?::\d{1,5}(?!\d))?")
 _PATH_RE = re.compile(r"(?<!\w)(?:/(?:home|root|Users)(?:/[^\s\"'<>,;()\[\]{}]*)?|~/[^\s\"'<>,;()\[\]{}]*)")
 _DOMAIN_RE = re.compile(
-    r"\b(?:[a-z0-9-]+\.)+(?:com|net|org|io|gg|tr|de|co|gov|edu|app|dev|tv|me|us|uk|eu|ru|info)\b",
+    r"(?<![\w.-])(?:[a-z0-9-]+\.)+(?:com|net|org|io|gg|tr|de|co|gov|edu|app|dev|tv|me|us|uk|eu|ru|info)(?![\w-])",
     re.IGNORECASE)
 
 

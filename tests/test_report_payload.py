@@ -1,5 +1,6 @@
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -343,6 +344,33 @@ class MaskerTest(unittest.TestCase):
             self.assertNotIn("fe80", out)
         self.assertEqual(masker.scrub("v6:2001:db8::1"), "v[adres]")
         self.assertEqual(IPV6_RE.findall("a:2001:db8::1 b"), ["a:2001:db8::1"])
+
+    def test_full_form_ipv6_after_hex_prefix_is_masked_whole(self):
+        masker = Masker()
+        cases = {
+            "src:2001:0db8:85a3:0000:0000:8a2e:0370:7334": "sr[adres]",
+            "v6:2001:db8:85a3:0:0:8a2e:370:7334": "v[adres]",
+            "c:1:2:3:4:5:6:7:8": "[adres]",
+            "ip 2001:0db8:85a3:0000:0000:8a2e:0370:7334 son": "ip [adres] son",
+        }
+        for text, expected in cases.items():
+            out = masker.scrub(text)
+            self.assertEqual(out, expected, text)
+            self.assertEqual(find_leaks({"a": out}), [])
+        self.assertNotIn("7334", masker.scrub("src:2001:0db8:85a3:0000:0000:8a2e:0370:7334"))
+        self.assertNotIn(":8", masker.scrub("c:1:2:3:4:5:6:7:8"))
+        # saat ve MAC dizgeleri olduğu gibi kalır
+        keep = "12:30:45.123 aa:bb:cc:dd:ee:ff 14:00:00"
+        self.assertEqual(masker.scrub(keep), keep)
+
+    def test_scrub_is_linear_on_long_pathological_runs(self):
+        masker = Masker()
+        for text in ("1." * 5000 + "::", "1:" * 5000 + "1", "a::" * 3000, "1." * 5000 + "com",
+                     " ".join(["abc.def.ghij"] * 2000)):
+            started = time.monotonic()
+            masker.scrub(text)
+            IPV6_RE.findall(text)
+            self.assertLess(time.monotonic() - started, 0.5, text[:12])
 
     def test_ipv4_mapped_ipv6_is_masked_whole(self):
         masker = Masker()
