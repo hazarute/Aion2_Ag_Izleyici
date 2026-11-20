@@ -99,5 +99,55 @@ class FindGameSocketsTest(unittest.TestCase):
             self.assertEqual(found[("1.2.3.4", 443)].lastrcv_ms, 20)
 
 
+GAME_FIXTURE = (
+    Path(__file__).parent / "fixtures" / "ss_tinp_game_sample.txt"
+).read_text(encoding="utf-8")
+
+
+def ss_block(detail, users=' users:(("GameThread",pid=4242,fd=88))'):
+    header = f"ESTAB 0 0 192.168.1.100:50000 1.2.3.4:13328{users}\n"
+    return header + "\t " + detail + "\n"
+
+
+class GameSocketFieldsTest(unittest.TestCase):
+    def test_game_fixture_parses_new_fields(self):
+        s = by_peer("193.202.112.94", 13328, GAME_FIXTURE)
+        self.assertEqual(s.pids, (343828, 343730))
+        self.assertEqual((s.bytes_acked, s.bytes_received), (6797, 57356))
+        self.assertEqual(s.lastsnd_ms, 15)
+        self.assertEqual(s.minrtt_ms, 7.973)
+        self.assertEqual(s.delivery_rate_bps, 3992600.0)
+
+    def test_delivery_rate_units(self):
+        cases = {
+            "1.5Kbps": 1500.0,
+            "12Mbps": 12e6,
+            "1.2Gbps": 1.2e9,
+            "800bps": 800.0,
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                sock = parse_ss_tinp(ss_block(f"cubic rtt:1/1 delivery_rate {text} delivered:1"))[0]
+                self.assertEqual(sock.delivery_rate_bps, expected)
+
+    def test_pids_parsed_from_users(self):
+        sock = parse_ss_tinp(ss_block("cubic rtt:1/1"))[0]
+        self.assertEqual(sock.pids, (4242,))
+
+    def test_missing_new_fields_are_none(self):
+        sock = parse_ss_tinp(ss_block("cubic rtt:1/1", users=""))[0]
+        self.assertEqual(sock.pids, ())
+        self.assertIsNone(sock.bytes_received)
+        self.assertIsNone(sock.bytes_acked)
+        self.assertIsNone(sock.lastsnd_ms)
+        self.assertIsNone(sock.minrtt_ms)
+        self.assertIsNone(sock.delivery_rate_bps)
+
+    def test_make_socket_defaults_keep_old_constructors_working(self):
+        sock = make_socket()
+        self.assertEqual(sock.pids, ())
+        self.assertIsNone(sock.delivery_rate_bps)
+
+
 if __name__ == "__main__":
     unittest.main()

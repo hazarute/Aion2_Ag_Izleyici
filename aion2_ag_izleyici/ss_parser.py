@@ -6,6 +6,9 @@ from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 
 _PROCESS_NAME_RE = re.compile(r'\("([^"]*)"')
+_PID_RE = re.compile(r"pid=(\d+)")
+_DELIVERY_RATE_RE = re.compile(r"(?:^|\s)delivery_rate\s+(\d+(?:\.\d+)?)([KMG]?)bps(?:\s|$)")
+_RATE_MULTIPLIERS = {"": 1.0, "K": 1e3, "M": 1e6, "G": 1e9}
 
 
 @dataclass(frozen=True)
@@ -23,6 +26,12 @@ class TcpSocketInfo:
     segs_out: int
     segs_in: int
     lastrcv_ms: int | None
+    pids: tuple[int, ...] = ()
+    bytes_received: int | None = None
+    bytes_acked: int | None = None
+    lastsnd_ms: int | None = None
+    minrtt_ms: float | None = None
+    delivery_rate_bps: float | None = None
 
 
 def _split_address(text: str) -> tuple[str, int]:
@@ -49,6 +58,21 @@ def _int_token(tokens: dict[str, str], key: str, default: int | None) -> int | N
         return int(tokens[key])
     except (KeyError, ValueError):
         return default
+
+
+def _float_token(tokens: dict[str, str], key: str) -> float | None:
+    try:
+        return float(tokens[key])
+    except (KeyError, ValueError):
+        return None
+
+
+def _parse_delivery_rate(detail: str) -> float | None:
+    """`delivery_rate 1.5Kbps` iki belirteçli biçimini bit/sn'ye çevirir."""
+    match = _DELIVERY_RATE_RE.search(detail)
+    if match is None:
+        return None
+    return float(match.group(1)) * _RATE_MULTIPLIERS[match.group(2)]
 
 
 def _build_socket(header: str, detail: str) -> TcpSocketInfo | None:
@@ -90,6 +114,12 @@ def _build_socket(header: str, detail: str) -> TcpSocketInfo | None:
         segs_out=_int_token(tokens, "segs_out", 0),
         segs_in=_int_token(tokens, "segs_in", 0),
         lastrcv_ms=_int_token(tokens, "lastrcv", None),
+        pids=tuple(int(pid) for pid in _PID_RE.findall(users)),
+        bytes_received=_int_token(tokens, "bytes_received", None),
+        bytes_acked=_int_token(tokens, "bytes_acked", None),
+        lastsnd_ms=_int_token(tokens, "lastsnd", None),
+        minrtt_ms=_float_token(tokens, "minrtt"),
+        delivery_rate_bps=_parse_delivery_rate(detail),
     )
 
 
