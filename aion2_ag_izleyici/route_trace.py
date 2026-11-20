@@ -34,6 +34,10 @@ ROUTE_TARGETS: tuple[tuple[str, str], ...] = (
 ROUTE_INTERVAL_S = 300
 ROUTE_EXTRA_MIN_GAP_S = 60
 BASELINE_WINDOW_S = 24 * 3600
+# Kötü bölge en az bu kadar yanıt veren durağa yayılmalı; tek duraklık kayıp bölgesi
+# yalnız 3 denemenin 2'si kaybolduysa sayılır.
+MIN_BAD_HOPS = 2
+SINGLE_HOP_MIN_LOSS_PCT = 66.6
 
 MAX_HOPS = 20
 PROBES_PER_HOP = 3
@@ -198,7 +202,12 @@ def analyze_trace(hops, baseline: dict[int, float]) -> dict:
     loss_start = _persistent_from([(h.hop, h.loss_pct > 0) for h in responding])
     loss_value = 0.0
     if loss_start is not None:
-        loss_value = next(h.loss_pct for h in responding if h.hop == loss_start)
+        tail = [h for h in responding if h.hop >= loss_start]
+        # Tek duraklık kuyruk yalnız denemelerin en az 2/3'ü kaybolduysa sayılır.
+        if len(tail) >= MIN_BAD_HOPS or tail[0].loss_pct >= SINGLE_HOP_MIN_LOSS_PCT:
+            loss_value = tail[0].loss_pct
+        else:
+            loss_start = None
 
     yellow = LAYER_THRESHOLDS[("route", "hop_increase_ms")][0]
     comparable = [(h.hop, h.rtt_ms - baseline[h.hop]) for h in responding if h.hop in baseline]
@@ -208,7 +217,11 @@ def analyze_trace(hops, baseline: dict[int, float]) -> dict:
         increase_start = _persistent_from([(hop, inc >= yellow) for hop, inc in comparable])
         increase_value = 0.0
         if increase_start is not None:
-            increase_value = max(inc for hop, inc in comparable if hop >= increase_start)
+            tail = [inc for hop, inc in comparable if hop >= increase_start]
+            if len(tail) >= MIN_BAD_HOPS:
+                increase_value = max(tail)
+            else:
+                increase_start = None
 
     starts = [s for s in (loss_start, increase_start) if s is not None]
     return {"max_increase_ms": increase_value, "loss_pct_from_hop": loss_value,
@@ -276,6 +289,10 @@ class RouteTracer:
                 self._trace_target(label, host, trigger)
             except Exception:
                 log.warning("Yol takibi başarısız oldu (%s)", label, exc_info=True)
+                try:
+                    self._alerts.close_key(int(self._clock() * 1000), "route", None, label)
+                except Exception:
+                    log.warning("Yol uyarıları kapatılamadı (%s)", label, exc_info=True)
 
     def _baseline(self, label: str, now_ms: int) -> dict[int, float]:
         samples: dict[int, list[float]] = {}
@@ -287,10 +304,11 @@ class RouteTracer:
         return {hop: statistics.median(values) for hop, values in samples.items()}
 
     def _trace_target(self, label: str, host: str, trigger: str) -> None:
+        ts_ms = int(self._clock() * 1000)
         ip = self._resolver.resolve(host)
         if ip is None or ip in self._game_ips():
+            self._alerts.close_key(ts_ms, "route", None, label)
             return
-        ts_ms = int(self._clock() * 1000)
         baseline = self._baseline(label, ts_ms)
         hops, reached = self._tracer(ip)
         self._db.insert_route_trace(ts_ms, label, ip, self._warp(), trigger, reached, hops)
@@ -302,3 +320,5 @@ class RouteTracer:
             if result[field] is not None:
                 self._alerts.observe(ts_ms, "route", metric, label, result[field],
                                      detail=detail)
+            else:
+                self._alerts.close_key(ts_ms, "route", metric, label)

@@ -224,6 +224,37 @@ class AnalyzeTest(unittest.TestCase):
         self.assertEqual(result["max_increase_ms"], 0.0)
         self.assertIsNone(result["first_bad_hop"])
 
+    def test_analyze_single_lost_probe_at_destination_is_not_bad(self):
+        hops = [hop(1, 2), hop(2, 8), hop(3, 20, 33.3)]
+        result = analyze_trace(hops, {})
+        self.assertEqual(result["loss_pct_from_hop"], 0.0)
+        self.assertIsNone(result["first_bad_hop"])
+
+    def test_analyze_two_of_three_lost_at_destination_counts(self):
+        hops = [hop(1, 2), hop(2, 8), hop(3, 20, 66.7)]
+        result = analyze_trace(hops, {})
+        self.assertAlmostEqual(result["loss_pct_from_hop"], 66.7)
+        self.assertEqual(result["first_bad_hop"], 3)
+
+    def test_analyze_rate_limited_tail_router_is_not_bad(self):
+        # hedefe ulaşılamadı; son yanıt veren yönlendirici tek paket kaybetti
+        hops = [hop(1, 2), hop(2, 8, 33.3), hop(3, None, 100.0), hop(4, None, 100.0)]
+        self.assertEqual(analyze_trace(hops, {})["loss_pct_from_hop"], 0.0)
+
+    def test_analyze_increase_at_destination_only_is_not_bad(self):
+        hops = [hop(1, 2), hop(2, 8), hop(3, 120)]
+        baseline = {1: 2.0, 2: 8.0, 3: 20.0}
+        result = analyze_trace(hops, baseline)
+        self.assertEqual(result["max_increase_ms"], 0.0)
+        self.assertIsNone(result["first_bad_hop"])
+
+    def test_analyze_increase_on_last_two_hops_counts(self):
+        hops = [hop(1, 2), hop(2, 108), hop(3, 120)]
+        baseline = {1: 2.0, 2: 8.0, 3: 20.0}
+        result = analyze_trace(hops, baseline)
+        self.assertAlmostEqual(result["max_increase_ms"], 100.0)
+        self.assertEqual(result["first_bad_hop"], 2)
+
     def test_analyze_without_data(self):
         self.assertEqual(analyze_trace([], {}), {
             "max_increase_ms": None, "loss_pct_from_hop": None, "first_bad_hop": None})
@@ -378,6 +409,64 @@ class TracerTest(unittest.TestCase):
         rows = {(a["layer"], a["metric"], a["key"]): a for a in self.db.alerts_between(0, 2 ** 62)}
         self.assertIsNotNone(rows[("route", "hop_increase_ms", label)]["end_ms"])
         self.assertIsNotNone(rows[("route", "hop_loss_pct", label)]["end_ms"])
+
+    def open_loss_alert(self, label):
+        self.hops = [RouteHop(1, "192.168.1.1", 2.0, 0.0), RouteHop(2, "10.0.0.1", 10.0, 50.0),
+                     RouteHop(3, DEST, 20.0, 33.3)]
+        self.make().step(0.0)
+        rows = [a for a in self.db.alerts_between(0, 2 ** 62)
+                if a["layer"] == "route" and a["key"] == label]
+        self.assertEqual(len(rows), 1)
+        self.assertIsNone(rows[0]["end_ms"])
+        self.calls.clear()
+
+    def route_alerts(self, label):
+        return [a for a in self.db.alerts_between(0, 2 ** 62)
+                if a["layer"] == "route" and a["key"] == label]
+
+    def test_single_lost_probe_at_destination_opens_no_alert(self):
+        self.hops = [RouteHop(1, "192.168.1.1", 2.0, 0.0), RouteHop(2, DEST, 20.0, 33.3)]
+        self.make().step(0.0)
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual([a for a in self.db.alerts_between(0, 2 ** 62)
+                          if a["layer"] == "route"], [])
+
+    def test_open_alert_closes_when_target_is_skipped_as_game_ip(self):
+        label, host = ROUTE_TARGETS[0]
+        self.open_loss_alert(label)
+        self.game_ips = {self.resolved[host]}
+        self.clock_s += 400
+        self.make().step(0.0)
+        self.assertNotIn(self.resolved[host], self.calls)
+        self.assertIsNotNone(self.route_alerts(label)[0]["end_ms"])
+
+    def test_open_alert_closes_when_target_is_unresolved(self):
+        label, host = ROUTE_TARGETS[0]
+        self.open_loss_alert(label)
+        self.resolved.pop(host)
+        self.clock_s += 400
+        self.make().step(0.0)
+        self.assertIsNotNone(self.route_alerts(label)[0]["end_ms"])
+
+    def test_open_alert_closes_when_tracer_raises(self):
+        label, _host = ROUTE_TARGETS[0]
+        self.open_loss_alert(label)
+        self.clock_s += 400
+
+        def broken(dest_ip, **_kw):
+            raise RuntimeError("takip bozuldu")
+
+        with self.assertLogs("aion2_ag_izleyici", level="WARNING"):
+            self.make(tracer=broken).step(0.0)
+        self.assertIsNotNone(self.route_alerts(label)[0]["end_ms"])
+
+    def test_open_alert_closes_when_every_hop_is_silent(self):
+        label, _host = ROUTE_TARGETS[0]
+        self.open_loss_alert(label)
+        self.clock_s += 400
+        self.hops = [RouteHop(1, None, None, 100.0), RouteHop(2, None, None, 100.0)]
+        self.make().step(0.0)
+        self.assertIsNotNone(self.route_alerts(label)[0]["end_ms"])
 
     def test_tracer_exception_does_not_kill_thread(self):
         stop = threading.Event()
