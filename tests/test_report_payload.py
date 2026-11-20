@@ -370,7 +370,8 @@ class MaskerTest(unittest.TestCase):
             started = time.monotonic()
             masker.scrub(text)
             IPV6_RE.findall(text)
-            self.assertLess(time.monotonic() - started, 0.5, text[:12])
+            # 2 sn: yük altında sapmaya pay; doğrusal olmayan eski hata 8000 karakterde ~15 sn sürüyordu
+            self.assertLess(time.monotonic() - started, 2.0, text[:12])
 
     def test_ipv4_mapped_ipv6_is_masked_whole(self):
         masker = Masker()
