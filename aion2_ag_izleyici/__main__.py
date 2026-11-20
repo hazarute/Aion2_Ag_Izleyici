@@ -98,22 +98,34 @@ def _run_route_tracer(tracer: RouteTracer, monitor: Monitor, stop_event: threadi
 def start_background_threads(app: "_App", monitor: Monitor, db: Database) -> None:
     """Yol takibi (`ag-izleyici-yol`), paket kaydı anlık görüntüsü (`ag-izleyici-paket`) ve
     saatlik raporlayıcıyı (`ag-izleyici-rapor`) başlatır.
-    Faz 2 tabloları yoksa (eski/yarım şema) hiçbiri başlamaz."""
+    Faz 2 tabloları yoksa (eski/yarım şema) hiçbiri başlamaz.
+    Her biri kendi içinde korunur: biri başlatılamazsa diğerleri yine başlar."""
     if not db.faz2_enabled or monitor.alerts is None:
         return
-    tracer = RouteTracer(db, monitor.alerts, monitor.game_ips_snapshot, Resolver(),
-                         read_warp_status)
-    monitor.add_red_listener(tracer.request_extra)
-    app.start_background("ag-izleyici-yol",
-                         lambda stop_event: _run_route_tracer(tracer, monitor, stop_event))
-    snapshotter = PcapSnapshotter(db, pcap_ring_dir(), pcap_saved_dir(),
-                                  monitor.game_peers_between)
-    monitor.add_red_listener(snapshotter.on_red)
-    app.start_background("ag-izleyici-paket", snapshotter.run_forever)
-    reporter = Reporter(db, cached_providers_loader(config_dir() / AI_CONFIG_NAME),
-                        pcap_available=snapshotter.available)
-    app.ai_enabled = reporter.enabled   # arayüzdeki "son değerlendirme" kutusu "kapalı"yı buradan bilir
-    app.start_background("ag-izleyici-rapor", reporter.run_forever)
+    pcap_available: Callable[[], bool] = lambda: False
+    try:
+        tracer = RouteTracer(db, monitor.alerts, monitor.game_ips_snapshot, Resolver(),
+                             read_warp_status)
+        monitor.add_red_listener(tracer.request_extra)
+        app.start_background("ag-izleyici-yol",
+                             lambda stop_event: _run_route_tracer(tracer, monitor, stop_event))
+    except Exception:
+        log.exception("Yol takibi başlatılamadı; diğer arka plan işleri sürüyor")
+    try:
+        snapshotter = PcapSnapshotter(db, pcap_ring_dir(), pcap_saved_dir(),
+                                      monitor.game_peers_between)
+        monitor.add_red_listener(snapshotter.on_red)
+        pcap_available = snapshotter.available
+        app.start_background("ag-izleyici-paket", snapshotter.run_forever)
+    except Exception:
+        log.exception("Paket kaydı anlık görüntüsü başlatılamadı; diğer arka plan işleri sürüyor")
+    try:
+        reporter = Reporter(db, cached_providers_loader(config_dir() / AI_CONFIG_NAME),
+                            pcap_available=pcap_available)
+        app.ai_enabled = reporter.enabled   # arayüzdeki "son değerlendirme" kutusu "kapalı"yı buradan bilir
+        app.start_background("ag-izleyici-rapor", reporter.run_forever)
+    except Exception:
+        log.exception("Saatlik değerlendirme başlatılamadı; diğer arka plan işleri sürüyor")
 
 
 def _port_is_free(port: int) -> bool:

@@ -481,6 +481,41 @@ class BackgroundThreadsTest(CliTestBase):
         tracer_cls.assert_not_called()
         reporter_cls.assert_not_called()
 
+    def _start_with_failure(self, failing):
+        """`failing` (RouteTracer | PcapSnapshotter | Reporter) kurulurken patlar; kalanlar sahte."""
+        app = mock.Mock()
+        db = mock.Mock(faz2_enabled=True)
+        monitor = mock.Mock()
+        patches = {name: mock.patch.object(cli, name, mock.Mock(name=name))
+                   for name in ("RouteTracer", "PcapSnapshotter", "Reporter")}
+        started = {name: p.start() for name, p in patches.items()}
+        for p in patches.values():
+            self.addCleanup(p.stop)
+        started[failing].side_effect = RuntimeError("kurulamadı")
+        started["Reporter"].return_value.enabled = lambda: True
+        with self.assertLogs("aion2_ag_izleyici", "WARNING") as logs:
+            cli.start_background_threads(app, monitor, db)
+        names = [call.args[0] for call in app.start_background.call_args_list]
+        return app, names, started, "\n".join(logs.output)
+
+    def test_route_tracer_failure_does_not_block_snapshotter_and_reporter(self):
+        app, names, _started, log_text = self._start_with_failure("RouteTracer")
+        self.assertEqual(names, ["ag-izleyici-paket", "ag-izleyici-rapor"])
+        self.assertTrue(app.ai_enabled())                      # raporlayıcı yine bağlandı
+        self.assertIn("Yol takibi başlatılamadı", log_text)
+
+    def test_snapshotter_failure_does_not_block_tracer_and_reporter(self):
+        app, names, started, log_text = self._start_with_failure("PcapSnapshotter")
+        self.assertEqual(names, ["ag-izleyici-yol", "ag-izleyici-rapor"])
+        self.assertTrue(app.ai_enabled())
+        self.assertFalse(started["Reporter"].call_args.kwargs["pcap_available"]())  # kayıt kurulu değil
+        self.assertIn("Paket kaydı anlık görüntüsü başlatılamadı", log_text)
+
+    def test_reporter_failure_does_not_block_tracer_and_snapshotter(self):
+        _app, names, _started, log_text = self._start_with_failure("Reporter")
+        self.assertEqual(names, ["ag-izleyici-yol", "ag-izleyici-paket"])
+        self.assertIn("Saatlik değerlendirme başlatılamadı", log_text)
+
     def test_close_logs_when_a_background_thread_ignores_stop(self):
         app = cli._App(mock.Mock(), mock.Mock(), self.pid_file)
         release = threading.Event()
