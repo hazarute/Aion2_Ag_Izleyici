@@ -842,6 +842,18 @@ class Faz2ApiTest(unittest.TestCase):
         with self.assertRaises(Exception):
             GameFlowRow(1, 2).ts_ms = 5          # donmuş
 
+    def test_game_flow_between_returns_dicts_in_time_order(self):
+        tid = self.db.upsert_target("game", "10.0.0.5", 7000, "Oyun", "auto")
+        self.db.insert_game_flow([
+            GameFlowRow(3000, tid, 1, 2, 3.0, 4.0, 5, 6.0, 7.0),
+            GameFlowRow(1000, tid, None, None, None, None, None, None, None),
+            GameFlowRow(9000, tid, 1, 2, 3.0, 4.0, 5, 6.0, 7.0)])
+        rows = self.db.game_flow_between(1000, 3000)
+        self.assertEqual([r["ts_ms"] for r in rows], [1000, 3000])
+        self.assertEqual(rows[1], {"ts_ms": 3000, "target_id": tid, "in_bps": 3.0, "out_bps": 4.0,
+                                   "lastsnd_ms": 5, "minrtt_ms": 6.0, "delivery_bps": 7.0})
+        self.assertEqual(self.db.game_flow_between(4000, 5000), [])
+
     def test_insert_host_sample_reads_attributes_by_name(self):
         from types import SimpleNamespace
         sample = SimpleNamespace(

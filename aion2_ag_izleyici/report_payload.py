@@ -265,12 +265,15 @@ class _Series:
 
 def _stats(layer: str, metric: str, values: list[float]) -> dict:
     ordered = sorted(values)
-    tiers = [layer_tier(layer, metric, v) for v in values]
     count = len(values)
-    return {"ortanca": _num(statistics.median(ordered)), "p95": _num(_p95(ordered)),
-            "en_kotu": _num(ordered[-1]),
-            "sari_yuzde": _num(100 * tiers.count("yellow") / count),
-            "kirmizi_yuzde": _num(100 * tiers.count("red") / count), "ornek": count}
+    result = {"ortanca": _num(statistics.median(ordered)), "p95": _num(_p95(ordered)),
+              "en_kotu": _num(ordered[-1])}
+    if (layer, metric) in LAYER_THRESHOLDS:      # eşiksiz ölçümde sarı/kırmızı yüzdesi anlamsız
+        tiers = [layer_tier(layer, metric, v) for v in values]
+        result["sari_yuzde"] = _num(100 * tiers.count("yellow") / count)
+        result["kirmizi_yuzde"] = _num(100 * tiers.count("red") / count)
+    result["ornek"] = count
+    return result
 
 
 def _role_labels(targets: list[dict]) -> dict[int, str]:
@@ -306,7 +309,13 @@ _ROLE_OF_LAYER = {"main": "ana_sunucu", "yan": "yan_sunucu", "router": "router",
 
 # --- içerik kurma ------------------------------------------------------------------------
 
-def _collect_series(measurements, host_rows, targets_by_id) -> tuple:
+# Eşiği olmayan, yalnız dağılımı raporlanan akış ve bilgisayar ölçümleri.
+_FLOW_METRICS = ("in_bps", "out_bps", "lastsnd_ms", "minrtt_ms", "delivery_bps")
+_HOST_METRICS = ("cpu_psi", "mem_psi", "io_psi", "gpu_temp_c",
+                 "rx_bps", "tx_bps", "game_cpu_pct", "gpu_util_pct", "gpu_clock_mhz")
+
+
+def _collect_series(measurements, host_rows, targets_by_id, flow_rows=()) -> tuple:
     series = _Series()
     game_minutes: set[int] = set()
     warp_rows: list[tuple[int, str]] = []
@@ -328,12 +337,18 @@ def _collect_series(measurements, host_rows, targets_by_id) -> tuple:
         series.add(layer, "latency_ms", ts, row["rtt_ms"])
         series.add(layer, "jitter_ms", ts, row["jitter_ms"])
         series.add(layer, "loss_pct", ts, row["loss_pct"])
+    for row in flow_rows:          # yalnız ana soketin akışı; yan soketler özete girmez
+        target = targets_by_id.get(row["target_id"])
+        if target is None or _layer_of(target) != "main":
+            continue
+        for metric in _FLOW_METRICS:
+            series.add("akis", metric, row["ts_ms"], row[metric])
     previous_ts = None
     for row in host_rows:
         ts = row["ts_ms"]
         if row["game_state"] is not None:
             game_minutes.add(ts // 60_000)
-        for metric in ("cpu_psi", "mem_psi", "io_psi", "gpu_temp_c"):
+        for metric in _HOST_METRICS:
             series.add("host", metric, ts, row[metric])
         errors = sum(row[k] or 0 for k in ("rx_err", "rx_drop", "tx_err", "tx_drop"))
         elapsed_ms = ts - previous_ts if previous_ts is not None else HOST_INTERVAL_S * 1000
@@ -536,7 +551,8 @@ def build_payload(db, hour_start_ms: int, hour_end_ms: int, pcap_installed: bool
     from_ms = min(hour_start_ms - margin, hour_end_ms - DAY_MS)
     series, game_minutes, warp_rows = _collect_series(
         db.measurements_between(from_ms, hour_end_ms + margin),
-        db.host_samples_between(from_ms, hour_end_ms + margin), by_id)
+        db.host_samples_between(from_ms, hour_end_ms + margin), by_id,
+        db.game_flow_between(from_ms, hour_end_ms + margin))
 
     summary: dict = {}
     for layer, metric in series.keys():
@@ -649,4 +665,16 @@ def fit_payload(payload: dict, limit: int = 6000) -> dict:
              "ozet": p["ozet"], "tek_satir_anlar": lines}
     while lines and estimate_tokens(short) > limit:
         lines.pop()
+    if estimate_tokens(short) > limit:               # çok küçük sınırda özet de kırpılır:
+        short["ozet"] = copy.deepcopy(short["ozet"])  # önce eşiksiz ölçümler, sonra sondakiler
+        order = [(l, m) for l, ms in short["ozet"].items() for m in ms
+                 if (l, m) not in LAYER_THRESHOLDS]
+        order += [(l, m) for l, ms in short["ozet"].items() for m in ms
+                  if (l, m) in LAYER_THRESHOLDS][::-1]
+        for layer, metric in order:
+            if estimate_tokens(short) <= limit:
+                break
+            short["ozet"][layer].pop(metric, None)
+            if not short["ozet"][layer]:
+                del short["ozet"][layer]
     return short

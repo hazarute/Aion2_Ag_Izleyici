@@ -71,9 +71,36 @@ class PayloadStatsTest(PayloadTestBase):
         self.assertEqual(latency, {"ortanca": 50.5, "p95": 95.0, "en_kotu": 100.0,
                                    "sari_yuzde": 21.0, "kirmizi_yuzde": 0.0, "ornek": 100})
         self.assertEqual(payload["ozet"]["host"]["cpu_psi"]["sari_yuzde"], 100.0)
+        # eşiği olmayan yeni ölçümler: yalnız dağılım, sarı/kırmızı yüzdesi yok
+        self.assertEqual(payload["ozet"]["host"]["game_cpu_pct"],
+                         {"ortanca": 10.0, "p95": 10.0, "en_kotu": 10.0, "ornek": 1})
+        for metric, value in (("gpu_util_pct", 10.0), ("gpu_clock_mhz", 1000.0),
+                              ("rx_bps", 1.0), ("tx_bps", 1.0)):
+            self.assertEqual(payload["ozet"]["host"][metric]["ortanca"], value)
         self.assertEqual(payload["sinirlar"]["main"]["latency_ms"], [80, 150])
         self.assertEqual(payload["sinirlar"]["paket"]["sessizlik_ms"], [1500, 3000])
         self.assertTrue(payload["saat"].startswith("20"))
+
+    def test_main_socket_flow_reaches_summary_and_windows_but_side_socket_does_not(self):
+        from aion2_ag_izleyici.db import GameFlowRow
+        self.db.insert_game_flow([
+            GameFlowRow(HOUR + 10_000, self.main, 1, 1, 8000.0, 4000.0, 20, 11.0, 90_000.0),
+            GameFlowRow(HOUR + 12_000, self.main, 2, 2, 12000.0, 6000.0, 40, 13.0, 110_000.0),
+            GameFlowRow(HOUR + 10_000, self.side, 1, 1, 999_999.0, 999_999.0, 9999, 99.0, 1.0)])
+        alert = self.db.open_alert("main", "latency_ms", "ana", "red", HOUR + 11_000, 200.0, 150.0)
+        self.db.close_alert(alert, HOUR + 15_000)
+        payload = build_payload(self.db, HOUR, END)
+        akis = payload["ozet"]["akis"]
+        self.assertEqual(set(akis), {"in_bps", "out_bps", "lastsnd_ms", "minrtt_ms",
+                                     "delivery_bps"})
+        self.assertEqual(akis["in_bps"], {"ortanca": 10000.0, "p95": 12000.0, "en_kotu": 12000.0,
+                                          "ornek": 2})
+        self.assertEqual(akis["lastsnd_ms"]["en_kotu"], 40.0)
+        self.assertEqual(payload["son_24_saat"]["katman_ortancalari"]["akis"]["minrtt_ms"], 12.0)
+        slices = [s for s in payload["anlar"][0]["pencere"] if "akis" in s]
+        self.assertTrue(slices)
+        self.assertEqual([s["akis"]["in_bps"] for s in slices], [8000.0, 12000.0])
+        self.assertNotIn("999999", json.dumps(payload))
 
     def test_samples_outside_hour_are_not_counted_in_summary(self):
         self.db.insert_measurements([

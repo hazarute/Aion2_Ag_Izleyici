@@ -617,6 +617,16 @@ class Database:
                 f"INSERT INTO game_flow ({', '.join(_GAME_FLOW_FIELDS)}) "
                 f"VALUES ({', '.join('?' * len(_GAME_FLOW_FIELDS))})", data)
 
+    def game_flow_between(self, from_ms: int, to_ms: int) -> list[dict]:
+        """[from_ms, to_ms] içindeki akış satırları, eskiden yeniye (sayaçlar hariç, hızlar ve gecikme)."""
+        if not self.faz2_enabled:
+            return []
+        with self._lock:
+            cur = self.conn.execute(
+                "SELECT ts_ms, target_id, in_bps, out_bps, lastsnd_ms, minrtt_ms, delivery_bps "
+                "FROM game_flow WHERE ts_ms BETWEEN ? AND ? ORDER BY ts_ms, id", (from_ms, to_ms))
+            return _dicts(cur)
+
     def insert_host_sample(self, s) -> None:
         """`s` bir HostSample'dır; yalnızca alan adları okunur (sütun adlarıyla aynı)."""
         self._require_faz2()
