@@ -1372,7 +1372,8 @@ class ReadmeTest(unittest.TestCase):
         self.assertEqual(headings, [
             "Ne işe yarar", "Kurulum", "Açma", "Kapama", "Açılışta otomatik başlatma",
             "Ölçmeyi duraklatma",
-            "Ekranda ne görürüm", "Yapay zekâ değerlendirmesi", "Kayıtlar nerede",
+            "Ekranda ne görürüm", "Yapay zekâ değerlendirmesi", "Paket kaydı (isteğe bağlı)",
+            "Kayıtlar nerede",
             "Disk kullanımı", "Uygulama neye dokunmaz", "Bilinen sınırlar", "Kaldırma"])
 
     def test_udp_sentence_is_the_one_from_the_discovery_document(self):

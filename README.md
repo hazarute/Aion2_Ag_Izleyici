@@ -144,6 +144,30 @@ bin/ag-izleyici rapor
 
 Her rapor için yerel saat, durum, cevap veren servis, genel durum, özet, sorunlu anlar (her biri için kimliği, hangi katmanda olduğu, büyük ihtimalle sebebi, ne kadar emin olunduğu ve kanıtı) ve geliştirme notları yazılır; en yeni rapor en üsttedir. Varsayılan olarak son 5 rapor gösterilir; `bin/ag-izleyici rapor --son 10` sayıyı değiştirir. `bin/ag-izleyici rapor --notlar` yalnız son raporların geliştirme notlarını türüne göre gruplayıp aynı notun kaç kez tekrarlandığıyla birlikte yazar; bu, uygulamayı geliştirirken neyin eksik olduğunu görmek içindir. Hiç rapor yoksa "Henüz değerlendirme raporu yok." yazılır.
 
+## Paket kaydı (isteğe bağlı)
+
+Bu özellik **isteğe bağlıdır ve ayrı kurulur**; kurmazsan Ağ İzleyici bunsuz da tam çalışır, hiç disk yeri tutmaz. Kurarsan, bilgisayar açıkken arka planda küçük bir kayıt servisi çalışır. Ağ İzleyici bir kırmızı uyarı (kötü bir an) yakaladığında, o anın etrafındaki paket kaydına bakıp sorunun izini sürmeye çalışır. Kurulmadıysa uygulama bunu sorun etmez: değerlendirmeye paket bilgisi eklenmez (servise özetle birlikte "paket kaydı yok" bilgisi gider).
+
+**Neyi kaydeder.** Yalnızca paketlerin **başlıklarını** kaydeder (paket, internette gönderilen veri parçasıdır; başlık da üstündeki "kimden kime" etiketidir). Paketin içindekilere, yani oyunun ya da başka bir programın gönderdiği asıl veriye bakmaz, onu kaydetmez. Yalnızca iki tür trafiği dinler: oyunun ana bağlantısı (port 13328; port, bilgisayarın bir programa ayırdığı numaralı kapıdır) ve DNS, web (443), saat ve yerel ağ duyurusu kapıları dışındaki UDP trafiği. UDP, TCP'ye benzeyen ikinci bir veri alışverişi yöntemidir. Web gezintisi dahil diğer TCP trafiği ve DNS (site adlarını sayılara çeviren sistem) sorguları kaydedilmez. Servis yalnızca dinler; hiçbir şey göndermez.
+
+**Ne kadar yer tutar.** Servis her biri 10 MB olan 20 dosyayı sırayla yazar; dolunca en eskisinin üstüne yazar. Yani dönen kayıt hiçbir zaman 200 MB'ı geçmez. Kırmızı bir anın kaydı kopyalanıp ayrıca saklanır; bu kopyalar toplam en çok 300 MB tutar ve **7 gün** sonra silinir. Her şey birlikte en çok 1 GB'ı geçmez.
+
+**Kurmak için.** Önce oyunu kapat; oyun açıkken kurulum yapılmaz. Sonra bu klasörde terminalde şunu çalıştır:
+
+```
+sudo bash scripts/paket-kaydi-kur.sh
+```
+
+Betik senden yönetici şifresini ister. Kurulum, `tcpdump` programının bilgisayarında kurulu olmasını gerektirir (`tcpdump`, ağ paketlerini dinleyen standart bir araçtır); yoksa betik bunu söyler ve durur, kendisi bir şey kurmaz. Bitince "Paket kaydı kuruldu ve çalışıyor." yazar. Servis bilgisayar her açıldığında kendiliğinden başlar. Kayıtlar `~/.local/state/aion2-ag-izleyici/pcap/ring` klasöründe durur ve yalnızca senin okuyabileceğin biçimde saklanır. Betik, bilgisayarın ağ ayarlarına (WARP, rota, DNS, güvenlik duvarı) dokunmaz ve `tcpdump`'a kalıcı bir yetki de vermez.
+
+**Kaldırmak için.**
+
+```
+sudo bash scripts/paket-kaydi-kaldir.sh
+```
+
+Servis durdurulur ve silinir, dönen kayıt klasörü de silinir. Kırmızı anlardan saklanan kopyalar (`~/.local/state/aion2-ag-izleyici/pcap/saved`) **silinmez**; betik bunu söyler, istersen o klasörü elle silebilirsin.
+
 ## Kayıtlar nerede
 
 Ölçümler ve olaylar tek bir veritabanı dosyasında tutulur:
@@ -167,7 +191,7 @@ Uygulamanın günlük dosyası (uygulamanın tuttuğu not defteri) ve çalışı
 
 Faz 2 ile eklenenler: oyun bağlantılarının veri akışı kayıtları (en büyük kalem), bilgisayarın kendi durumu, yol takibi ve yapay zekâ raporları. Oyun kapalıyken yalnızca router, internet ve Discord ölçüldüğü için büyüme çok yavaştır.
 
-Paket kaydı özelliği (isteğe bağlıdır, ayrı kurulur; kurmazsan hiç yer tutmaz) veritabanından ayrı bir klasörde yer tutar: dönen arabellek 20 dosya × 10 MB = 200 MB, saklanan anlık görüntüler en çok 300 MB ve 7 gün; her şey birlikte en çok 1 GB'ı geçmez.
+Paket kaydı özelliği (isteğe bağlıdır, ayrı kurulur; kurmazsan hiç yer tutmaz; ayrıntı için "Paket kaydı (isteğe bağlı)" bölümüne bak) veritabanından ayrı bir klasörde yer tutar: dönen arabellek 20 dosya × 10 MB = 200 MB, saklanan anlık görüntüler en çok 300 MB ve 7 gün; her şey birlikte en çok 1 GB'ı geçmez.
 
 Yerini şu komutla görebilirsin: `du -sh ~/.local/share/aion2-ag-izleyici/`
 
@@ -178,6 +202,10 @@ Uygulama bilgisayarının ağ ayarlarını **değiştirmez**. Yalnızca okur: a�
 Oyun sunucularına **hiçbir bağlantı denemesi yapmaz**; oyun adreslerine ölçüm göndermez ve oyun açıkken oyunun adreslerini hedef olarak eklemene de izin vermez.
 
 Kendisinin aktif olarak ölçtüğü yalnızca şu hedefler vardır: ev router'ın (ping), 1.1.1.1 ve 8.8.8.8 (DNS sorgusu), Discord (`gateway.discord.gg`) ve senin elle eklediğin hedefler. Burada ping, karşıya küçük bir mesaj gönderip yanıt süresini ölçme yöntemidir.
+
+Yol takibi (verinin internette hangi duraklardan geçtiğini gösteren izleme) için yalnızca iki tarafsız sunucuya küçük ICMP yoklamaları gönderilir: Leaseweb'in Frankfurt yansısı (`mirror.fra10.de.leaseweb.net`) ve ULAKBİM (`www.ulakbim.gov.tr`). ICMP, ping'in kullandığı küçük deneme mesajıdır. Bu yoklamalar hiçbir zaman oyun sunucularına gönderilmez; oyunun bağlandığı bir adres yol takibinin hedefi olursa o tur atlanır.
+
+Paket kaydı servisini kurduysan o da yalnızca dinler: ağdan geçen paketlerin başlıklarını dosyaya yazar, hiçbir şey göndermez ve ağ ayarlarını değiştirmez. Kurmadıysan hiçbir şey dinlenmez.
 
 Yapay zekâ değerlendirmesini açtıysan, biten her saat için ayar dosyasındaki servislere internet üzerinden maskelenmiş bir özet gönderilir ; cevap alınamazsa sonra yeniden denenir. Ayrıntı için "Yapay zekâ değerlendirmesi" bölümüne bak. Açmadıysan bu özellik hiçbir yere bağlanmaz.
 
