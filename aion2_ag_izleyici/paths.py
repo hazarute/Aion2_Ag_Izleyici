@@ -22,6 +22,10 @@ def state_dir() -> Path:
     return _xdg_dir("XDG_STATE_HOME", ".local/state")
 
 
+def config_dir() -> Path:
+    return _xdg_dir("XDG_CONFIG_HOME", ".config")
+
+
 def db_path() -> Path:
     override = os.environ.get("AG_IZLEYICI_DB")
     if override:

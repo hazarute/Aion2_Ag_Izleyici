@@ -1,0 +1,347 @@
+"""Ücretsiz yapay zekâ servislerine (OpenAI uyumlu) istemci ve sıralı servis zinciri.
+
+API anahtarı yalnız ``ProviderConfig.api_key`` içinde yaşar; repr'e, günlüğe,
+hata mesajına ve sonuç nesnelerine yazılmaz.
+"""
+
+import json
+import logging
+import os
+import socket
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+log = logging.getLogger("aion2_ag_izleyici")
+
+USER_AGENT = "aion2-ag-izleyici/1.0"
+
+# ai.json örneği için anahtarsız şablon (liste sırası = zincir sırası).
+# Uç noktalar ve model adları servislerin resmi belgelerinden doğrulandı
+# (README "Yapay zekâ değerlendirmesi" bölümüne bakın).
+DEFAULT_PROVIDERS = [
+    {
+        "name": "groq",
+        "base_url": "https://api.groq.com/openai/v1",
+        "model": "openai/gpt-oss-120b",
+        "api_key": "",
+        "timeout_s": 60,
+    },
+    {
+        "name": "openrouter",
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "openrouter/free",
+        "api_key": "",
+        "timeout_s": 60,
+    },
+    {
+        "name": "gemini",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "model": "gemini-3.8-flash",
+        "api_key": "",
+        "timeout_s": 60,
+    },
+]
+
+SYSTEM_PROMPT = (
+    "Sen bir ev ağı ve oyun bağlantısı tanı uzmanısın. Sana bir saatlik, adresleri "
+    "maskelenmiş ölçüm özeti verilir. Görevin, bağlantı bozulmalarının en olası "
+    "sebebini kanıta dayanarak değerlendirmektir.\n"
+    "Kurallar:\n"
+    "1. Özetteki bütün sayılar uygulama tarafından hesaplanmıştır. Sayıları yeniden "
+    "hesaplama, düzeltme veya yuvarlama; yalnız yorumla.\n"
+    "2. Yalnız verilen kanıta dayan. Veride olmayan bir şeyi varsayma, uydurma.\n"
+    "3. Emin değilsen sebep için \"belirsiz\", güven için \"dusuk\" kullan.\n"
+    "4. Geliştirme notlarını yalnız şu türlerde yaz: \"eksik_olcum\" (hangi ölçüm "
+    "eksik), \"yanlis_alarm\" (alarm şüpheli görünüyor), \"sinir_onerisi\" (eşik "
+    "değişikliği önerisi), \"diger\".\n"
+    "5. Cevabın YALNIZ aşağıdaki JSON şemasında olsun; JSON dışında hiçbir metin, "
+    "açıklama veya kod çiti yazma:\n"
+    "{\n"
+    "  \"genel_durum\": \"iyi\" | \"dikkat\" | \"kotu\",\n"
+    "  \"ozet\": \"1-600 karakterlik Türkçe özet\",\n"
+    "  \"anlar\": [\n"
+    "    {\n"
+    "      \"an_id\": \"içerikteki an kimliklerinden biri\",\n"
+    "      \"sebep\": \"ev_agi\" | \"internet_saglayici\" | \"warp\" | "
+    "\"oyun_sunucusu_yolu\" | \"bilgisayar\" | \"belirsiz\",\n"
+    "      \"guven\": \"dusuk\" | \"orta\" | \"yuksek\",\n"
+    "      \"kanit\": \"kısa Türkçe kanıt cümlesi\"\n"
+    "    }\n"
+    "  ],\n"
+    "  \"gelistirme_notlari\": [\n"
+    "    {\"tur\": \"eksik_olcum\" | \"yanlis_alarm\" | \"sinir_onerisi\" | \"diger\", "
+    "\"metin\": \"Türkçe not\"}\n"
+    "  ]\n"
+    "}\n"
+    "Liste boşsa boş liste ([]) yaz. Yalnız içerikte verilen an kimliklerini kullan."
+)
+
+GENEL_DURUM = ("iyi", "dikkat", "kotu")
+SEBEP = ("ev_agi", "internet_saglayici", "warp", "oyun_sunucusu_yolu", "bilgisayar", "belirsiz")
+GUVEN = ("dusuk", "orta", "yuksek")
+NOT_TUR = ("eksik_olcum", "yanlis_alarm", "sinir_onerisi", "diger")
+OZET_MAX = 600
+
+
+@dataclass(frozen=True)
+class ProviderConfig:
+    name: str
+    base_url: str
+    model: str
+    api_key: str = field(repr=False)
+    timeout_s: float = 60.0
+
+
+@dataclass(frozen=True)
+class AttemptResult:
+    outcome: str  # ok | quota | http_error | timeout | network | invalid
+    duration_ms: int
+    text: str | None
+    tokens_in: int | None
+    tokens_out: int | None
+    rate_info: dict
+
+
+def _str(value) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def load_providers(path: Path) -> list[ProviderConfig]:
+    """ai.json'dan servis zincirini okur; bozuk/anahtarsız girdiler atlanır."""
+    path = Path(path)
+    try:
+        raw = path.read_text(encoding="utf-8")
+        mode = path.stat().st_mode
+    except FileNotFoundError:
+        log.info("ai.json bulunamadı; yapay zekâ değerlendirmesi kapalı.")
+        return []
+    except OSError as exc:
+        log.warning("ai.json okunamadı (%s); yapay zekâ değerlendirmesi kapalı.", type(exc).__name__)
+        return []
+    if mode & 0o177:
+        log.warning(
+            "ai.json izinleri 600'den geniş; yalnız sahibi okuyabilsin (chmod 600 ai.json)."
+        )
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        log.warning("ai.json geçerli JSON değil; yapay zekâ değerlendirmesi kapalı.")
+        return []
+    entries = data.get("providers") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        log.warning("ai.json biçimi geçersiz ('providers' listesi yok); değerlendirme kapalı.")
+        return []
+    providers = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        name, base_url = _str(entry.get("name")), _str(entry.get("base_url"))
+        model, api_key = _str(entry.get("model")), _str(entry.get("api_key"))
+        if not (name and base_url and model and api_key):
+            continue
+        timeout = entry.get("timeout_s", 60.0)
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+            timeout = 60.0
+        providers.append(ProviderConfig(name, base_url, model, api_key, float(timeout)))
+    return providers
+
+
+def _rate_info(headers) -> dict:
+    try:
+        items = headers.items()
+    except AttributeError:
+        return {}
+    return {
+        str(k).lower(): str(v) for k, v in items if "ratelimit" in str(k).lower()
+    }
+
+
+def _safe(text, cfg: ProviderConfig) -> str:
+    return str(text).replace(cfg.api_key, "***")
+
+
+def _elapsed_ms(start: float) -> int:
+    return int((time.monotonic() - start) * 1000)
+
+
+def _usage_int(usage, key):
+    value = usage.get(key) if isinstance(usage, dict) else None
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def call_provider(
+    cfg: ProviderConfig,
+    system_prompt: str,
+    user_content: str,
+    opener=urllib.request.urlopen,
+) -> AttemptResult:
+    body = json.dumps(
+        {
+            "model": cfg.model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            "temperature": 0.2,
+            "response_format": {"type": "json_object"},
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        cfg.base_url.rstrip("/") + "/chat/completions",
+        data=body,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {cfg.api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            # Python'un varsayılan istemci adı bazı servislerde engelleniyor.
+            "User-Agent": USER_AGENT,
+        },
+    )
+    start = time.monotonic()
+
+    def fail(outcome, rate=None):
+        return AttemptResult(outcome, _elapsed_ms(start), None, None, None, rate or {})
+
+    try:
+        with opener(req, timeout=cfg.timeout_s) as resp:
+            raw = resp.read()
+            rate = _rate_info(resp.headers)
+    except urllib.error.HTTPError as exc:
+        rate = _rate_info(exc.headers)
+        exc.close()
+        outcome = "quota" if exc.code == 429 else "http_error"
+        log.warning("Yapay zekâ servisi %s: HTTP %s (%s).", cfg.name, exc.code, outcome)
+        return fail(outcome, rate)
+    except (socket.timeout, TimeoutError):
+        log.warning("Yapay zekâ servisi %s: zaman aşımı.", cfg.name)
+        return fail("timeout")
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, (socket.timeout, TimeoutError)):
+            log.warning("Yapay zekâ servisi %s: zaman aşımı.", cfg.name)
+            return fail("timeout")
+        log.warning(
+            "Yapay zekâ servisi %s: bağlantı hatası (%s).", cfg.name, _safe(exc.reason, cfg)
+        )
+        return fail("network")
+    except OSError as exc:
+        log.warning(
+            "Yapay zekâ servisi %s: bağlantı hatası (%s).", cfg.name, type(exc).__name__
+        )
+        return fail("network")
+
+    try:
+        data = json.loads(raw)
+        text = data["choices"][0]["message"]["content"]
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("boş içerik")
+    except (ValueError, KeyError, IndexError, TypeError):
+        log.warning("Yapay zekâ servisi %s: cevap gövdesi okunamadı.", cfg.name)
+        return fail("invalid", rate)
+    usage = data.get("usage")
+    return AttemptResult(
+        "ok",
+        _elapsed_ms(start),
+        text,
+        _usage_int(usage, "prompt_tokens"),
+        _usage_int(usage, "completion_tokens"),
+        rate,
+    )
+
+
+def _enum(item: dict, key: str, allowed: tuple, where: str) -> str:
+    value = item.get(key)
+    if value not in allowed:
+        raise ValueError(f"{where}: '{key}' geçersiz")
+    return value
+
+
+def _text(item: dict, key: str, where: str) -> str:
+    value = item.get(key)
+    if not isinstance(value, str):
+        raise ValueError(f"{where}: '{key}' metin olmalı")
+    return value
+
+
+def parse_report_response(text: str, valid_ids: set[str] | None = None) -> dict:
+    """Servis cevabını şemaya göre doğrular ve temizler; olmazsa ValueError."""
+    if not isinstance(text, str):
+        raise ValueError("cevap metin değil")
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        raise ValueError("cevapta JSON nesnesi yok")
+    try:
+        data = json.loads(text[start : end + 1])
+    except ValueError as exc:
+        raise ValueError("JSON ayrıştırılamadı") from exc
+    if not isinstance(data, dict):
+        raise ValueError("JSON nesnesi bekleniyordu")
+
+    genel = _enum(data, "genel_durum", GENEL_DURUM, "rapor")
+    ozet = _text(data, "ozet", "rapor").strip()
+    if not 1 <= len(ozet) <= OZET_MAX:
+        raise ValueError("ozet 1-600 karakter olmalı")
+    anlar_raw, notlar_raw = data.get("anlar"), data.get("gelistirme_notlari")
+    if not isinstance(anlar_raw, list) or not isinstance(notlar_raw, list):
+        raise ValueError("'anlar' ve 'gelistirme_notlari' liste olmalı")
+
+    anlar = []
+    for item in anlar_raw:
+        if not isinstance(item, dict):
+            raise ValueError("an girdisi nesne olmalı")
+        an = {
+            "an_id": _text(item, "an_id", "an"),
+            "sebep": _enum(item, "sebep", SEBEP, "an"),
+            "guven": _enum(item, "guven", GUVEN, "an"),
+            "kanit": _text(item, "kanit", "an"),
+        }
+        if valid_ids is None or an["an_id"] in valid_ids:
+            anlar.append(an)
+    notlar = []
+    for item in notlar_raw:
+        if not isinstance(item, dict):
+            raise ValueError("not girdisi nesne olmalı")
+        notlar.append(
+            {
+                "tur": _enum(item, "tur", NOT_TUR, "not"),
+                "metin": _text(item, "metin", "not"),
+            }
+        )
+    return {"genel_durum": genel, "ozet": ozet, "anlar": anlar, "gelistirme_notlari": notlar}
+
+
+def run_chain(
+    providers: list[ProviderConfig],
+    system_prompt: str,
+    user_content: str,
+    valid_ids: set[str],
+    on_attempt: Callable[[ProviderConfig, AttemptResult], None],
+    caller=call_provider,
+) -> tuple[ProviderConfig, dict] | None:
+    """Servisleri sırayla dener; ilk geçerli cevabı döndürür, hiçbiri olmazsa None."""
+    for cfg in providers:
+        result = caller(cfg, system_prompt, user_content)
+        if result.outcome == "ok":
+            try:
+                report = parse_report_response(result.text, valid_ids)
+            except ValueError as exc:
+                log.warning("Yapay zekâ servisi %s: cevap şemaya uymuyor (%s).", cfg.name, exc)
+                result = AttemptResult(
+                    "invalid",
+                    result.duration_ms,
+                    result.text,
+                    result.tokens_in,
+                    result.tokens_out,
+                    result.rate_info,
+                )
+                on_attempt(cfg, result)
+                continue
+            on_attempt(cfg, result)
+            return cfg, report
+        on_attempt(cfg, result)
+    return None

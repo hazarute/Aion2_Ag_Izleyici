@@ -99,6 +99,27 @@ Uygulama ayrıca bir tanı günlüğü tutar: ağ sorunlarının deseni (ne zama
 
 Uygulamanın günlük dosyası (uygulamanın tuttuğu not defteri) ve çalışırken tuttuğu küçük süreç numarası dosyası `~/.local/state/aion2-ag-izleyici/` klasöründedir. Bir sorun olursa iki dosyaya bak: `izleyici-baslatma.log` son açılış denemesinin hata mesajlarını tutar (her açılışta sıfırlanır), `izleyici.log` uygulamanın çalışırken yazdığı notları ve hataları tutar.
 
+### Yapay zekâ servisi ayarı (anahtar dosyası)
+
+Saatlik değerlendirme için ücretsiz yapay zekâ servisleri sırayla denenir; biri kota, zaman aşımı veya hata verirse sıradakine geçilir. Servis listesi ve API anahtarları (servislere girişte kullanılan gizli şifre) yalnızca şu dosyada durur ve dosya izni 600 olmalıdır (yalnız sen okuyabilirsin):
+
+`~/.config/aion2-ag-izleyici/ai.json`
+
+```json
+{
+  "providers": [
+    {"name": "groq", "base_url": "https://api.groq.com/openai/v1",
+     "model": "openai/gpt-oss-120b", "api_key": "", "timeout_s": 60},
+    {"name": "openrouter", "base_url": "https://openrouter.ai/api/v1",
+     "model": "openrouter/free", "api_key": "", "timeout_s": 60},
+    {"name": "gemini", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+     "model": "gemini-3.8-flash", "api_key": "", "timeout_s": 60}
+  ]
+}
+```
+
+Liste sırası, servislerin deneme sırasıdır. `api_key` alanı boş olan servis atlanır; hiç anahtar yoksa değerlendirme kapalı kalır. Anahtarlar veritabanına, günlüğe veya rapora yazılmaz. Model adları servislerin belgelerinden alındı; servisler model adlarını zamanla değiştirir, bir servis "model bulunamadı" derse `model` alanını güncelle. OpenRouter'daki `openrouter/free`, ücretsiz modellerden birini kendisi seçer; ücretsiz kullanımda günlük istek sınırı düşüktür (belgeye göre en az 10 kredi yüklemeden günde 50). Gemini modelinin ücretsiz katmanda bulunduğu belgede model bazında **doğrulanamadı**.
+
 ## Uygulama neye dokunmaz
 
 Uygulama bilgisayarının ağ ayarlarını **değiştirmez**. Yalnızca okur: açık bağlantıları (`ss`, açık ağ bağlantılarını listeleyen sistem komutu), WARP durumunu (`warp-cli status`) ve varsayılan ağ geçidini (router'ın adresi; sistemin `/proc` kayıtlarından, yani işletim sisteminin kendi bilgi dosyalarından). WARP'ı, trafiğin izlediği yolu (rota), DNS (site adlarını sayılara çeviren sistem) ayarını ve güvenlik duvarını değiştirmez.

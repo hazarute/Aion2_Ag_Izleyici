@@ -37,6 +37,21 @@ class PathsTest(unittest.TestCase):
                 )
                 self.assertTrue(paths.state_dir().is_dir())
 
+    def test_config_dir_uses_xdg_config_home(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}):
+                self.assertEqual(paths.config_dir(), Path(tmp) / "aion2-ag-izleyici")
+                self.assertTrue(paths.config_dir().is_dir())
+
+    def test_config_dir_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = _env_without("XDG_CONFIG_HOME")
+            env["HOME"] = tmp
+            with mock.patch.dict(os.environ, env, clear=True):
+                self.assertEqual(
+                    paths.config_dir(), Path(tmp) / ".config/aion2-ag-izleyici"
+                )
+
     def test_db_path_env_override(self):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.dict(os.environ, {"AG_IZLEYICI_DB": str(Path(tmp) / "x.db")}):

@@ -1,0 +1,450 @@
+import io
+import json
+import logging
+import os
+import socket
+import tempfile
+import unittest
+import urllib.error
+from email.message import Message
+from pathlib import Path
+
+from aion2_ag_izleyici import ai_client
+from aion2_ag_izleyici.ai_client import (
+    DEFAULT_PROVIDERS,
+    AttemptResult,
+    ProviderConfig,
+    call_provider,
+    load_providers,
+    parse_report_response,
+    run_chain,
+)
+
+FAKE_KEY = "gsk_FAKEKEY1234567890secret"
+
+_null_handler = logging.NullHandler()
+
+
+def setUpModule():
+    # Uyarılar testlerde stderr'e taşmasın (assertLogs kendi işleyicisini ekler).
+    logging.getLogger("aion2_ag_izleyici").addHandler(_null_handler)
+
+
+def tearDownModule():
+    logging.getLogger("aion2_ag_izleyici").removeHandler(_null_handler)
+
+
+def _cfg(name="groq", key=FAKE_KEY, timeout_s=60.0):
+    return ProviderConfig(
+        name=name,
+        base_url="https://example.invalid/v1",
+        model="model-x",
+        api_key=key,
+        timeout_s=timeout_s,
+    )
+
+
+class _FakeResponse:
+    def __init__(self, body, status=200, headers=None):
+        self._body = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.status = status
+        self.headers = headers or {}
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _ok_body(content="{}", tokens=(11, 7)):
+    return {
+        "choices": [{"message": {"content": content}}],
+        "usage": {"prompt_tokens": tokens[0], "completion_tokens": tokens[1]},
+    }
+
+
+def _http_error(code, headers=None):
+    msg = Message()
+    for k, v in (headers or {}).items():
+        msg[k] = v
+    return urllib.error.HTTPError(
+        "https://example.invalid/v1/chat/completions",
+        code,
+        "boom",
+        msg,
+        io.BytesIO(b'{"error": "x"}'),
+    )
+
+
+def _good_report(**over):
+    data = {
+        "genel_durum": "dikkat",
+        "ozet": "Bağlantı genel olarak kararlı, iki kısa bozulma var.",
+        "anlar": [
+            {
+                "an_id": "a1",
+                "sebep": "ev_agi",
+                "guven": "orta",
+                "kanit": "Yönlendirici gecikmesi yükseldi.",
+            }
+        ],
+        "gelistirme_notlari": [{"tur": "eksik_olcum", "metin": "Wi-Fi sinyali ölçülmüyor."}],
+    }
+    data.update(over)
+    return data
+
+
+class ConfigTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.path = Path(self._tmp.name) / "ai.json"
+
+    def _write(self, data, mode=0o600):
+        self.path.write_text(data if isinstance(data, str) else json.dumps(data))
+        os.chmod(self.path, mode)
+
+    def test_missing_or_broken_config_yields_no_providers(self):
+        self.assertEqual(load_providers(self.path), [])
+        self._write("{bozuk json")
+        with self.assertLogs("aion2_ag_izleyici", level="WARNING") as logs:
+            self.assertEqual(load_providers(self.path), [])
+        self.assertTrue(any("ai.json" in m for m in logs.output))
+        self._write(["liste", "dict degil"])
+        self.assertEqual(load_providers(self.path), [])
+        self._write({"providers": "yanlis"})
+        self.assertEqual(load_providers(self.path), [])
+        self._write({"providers": []})
+        self.assertEqual(load_providers(self.path), [])
+
+    def test_config_order_is_chain_order_and_keyless_entries_skipped(self):
+        self._write(
+            {
+                "providers": [
+                    {"name": "openrouter", "base_url": "https://o/v1", "model": "m2",
+                     "api_key": "k2", "timeout_s": 30},
+                    {"name": "groq", "base_url": "https://g/v1", "model": "m1",
+                     "api_key": ""},
+                    {"name": "bosluk", "base_url": "https://b/v1", "model": "m",
+                     "api_key": "   "},
+                    {"name": "anahtarsiz", "base_url": "https://a/v1", "model": "m"},
+                    "bozuk-girdi",
+                    {"name": "gemini", "base_url": "https://ge/v1", "model": "m3",
+                     "api_key": "k3"},
+                ]
+            }
+        )
+        got = load_providers(self.path)
+        self.assertEqual([p.name for p in got], ["openrouter", "gemini"])
+        self.assertEqual(got[0].timeout_s, 30.0)
+        self.assertEqual(got[1].timeout_s, 60.0)
+        self.assertEqual(got[0].api_key, "k2")
+
+    def test_wide_permissions_warn_without_leaking_key(self):
+        entry = {"name": "groq", "base_url": "https://g/v1", "model": "m", "api_key": FAKE_KEY}
+        self._write({"providers": [entry]}, mode=0o644)
+        with self.assertLogs("aion2_ag_izleyici", level="WARNING") as logs:
+            got = load_providers(self.path)
+        self.assertEqual(len(got), 1)
+        text = "\n".join(logs.output)
+        self.assertIn("600", text)
+        self.assertNotIn(FAKE_KEY, text)
+        # 600 izinde uyarı yok.
+        self._write({"providers": [entry]}, mode=0o600)
+        with self.assertNoLogs("aion2_ag_izleyici", level="WARNING"):
+            self.assertEqual(len(load_providers(self.path)), 1)
+
+    def test_default_providers_template_has_no_keys(self):
+        self.assertEqual(
+            [d["name"] for d in DEFAULT_PROVIDERS], ["groq", "openrouter", "gemini"]
+        )
+        self.assertEqual(
+            DEFAULT_PROVIDERS[0]["base_url"], "https://api.groq.com/openai/v1"
+        )
+        self.assertEqual(
+            DEFAULT_PROVIDERS[1]["base_url"], "https://openrouter.ai/api/v1"
+        )
+        self.assertEqual(
+            DEFAULT_PROVIDERS[2]["base_url"],
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+        )
+        for d in DEFAULT_PROVIDERS:
+            self.assertEqual(d["api_key"], "")
+            self.assertTrue(d["model"])
+        # Şablon, yüklenince anahtarsız olduğu için hiç servis vermez.
+        self.path.write_text(json.dumps({"providers": DEFAULT_PROVIDERS}))
+        os.chmod(self.path, 0o600)
+        self.assertEqual(load_providers(self.path), [])
+
+
+class CallProviderTests(unittest.TestCase):
+    def test_request_shape_and_auth_header(self):
+        seen = {}
+
+        def opener(req, timeout=None):
+            seen["req"] = req
+            seen["timeout"] = timeout
+            return _FakeResponse(_ok_body('{"a": 1}'))
+
+        res = call_provider(_cfg(timeout_s=12.5), "SYS", "USR", opener=opener)
+        req = seen["req"]
+        self.assertEqual(req.full_url, "https://example.invalid/v1/chat/completions")
+        self.assertEqual(req.get_method(), "POST")
+        self.assertEqual(req.get_header("Authorization"), f"Bearer {FAKE_KEY}")
+        self.assertEqual(req.get_header("Content-type"), "application/json")
+        self.assertEqual(seen["timeout"], 12.5)
+        body = json.loads(req.data)
+        self.assertEqual(
+            body,
+            {
+                "model": "model-x",
+                "messages": [
+                    {"role": "system", "content": "SYS"},
+                    {"role": "user", "content": "USR"},
+                ],
+                "temperature": 0.2,
+                "response_format": {"type": "json_object"},
+            },
+        )
+        self.assertEqual(res.outcome, "ok")
+        self.assertEqual(res.text, '{"a": 1}')
+        self.assertEqual((res.tokens_in, res.tokens_out), (11, 7))
+        self.assertIsInstance(res.duration_ms, int)
+
+    def test_trailing_slash_in_base_url_is_tolerated(self):
+        seen = {}
+
+        def opener(req, timeout=None):
+            seen["url"] = req.full_url
+            return _FakeResponse(_ok_body())
+
+        cfg = ProviderConfig("g", "https://example.invalid/v1/", "m", "k")
+        call_provider(cfg, "s", "u", opener=opener)
+        self.assertEqual(seen["url"], "https://example.invalid/v1/chat/completions")
+
+    def test_429_is_quota_and_timeout_is_timeout(self):
+        def raises(exc):
+            def opener(req, timeout=None):
+                raise exc
+
+            return opener
+
+        def run(exc):
+            with self.assertLogs("aion2_ag_izleyici", level="WARNING"):
+                return call_provider(_cfg(), "s", "u", opener=raises(exc))
+
+        quota = run(_http_error(429, {"x-ratelimit-remaining-requests": "0"}))
+        self.assertEqual(quota.outcome, "quota")
+        self.assertIsNone(quota.text)
+        self.assertEqual(quota.rate_info, {"x-ratelimit-remaining-requests": "0"})
+        self.assertEqual(run(_http_error(500)).outcome, "http_error")
+        self.assertEqual(run(_http_error(401)).outcome, "http_error")
+        self.assertEqual(run(socket.timeout("timed out")).outcome, "timeout")
+        self.assertEqual(
+            run(urllib.error.URLError(socket.timeout("timed out"))).outcome, "timeout"
+        )
+        self.assertEqual(
+            run(urllib.error.URLError(OSError("Name or service not known"))).outcome,
+            "network",
+        )
+        self.assertEqual(run(ConnectionResetError("reset")).outcome, "network")
+
+    def test_unusable_success_body_is_invalid(self):
+        for body in (b"<html>", {"choices": []}, {"choices": [{"message": {}}]}, [1]):
+            res = call_provider(
+                _cfg(), "s", "u", opener=lambda r, timeout=None, b=body: _FakeResponse(b)
+            )
+            self.assertEqual(res.outcome, "invalid", body)
+            self.assertIsNone(res.text)
+
+    def test_rate_headers_collected(self):
+        headers = {
+            "Content-Type": "application/json",
+            "X-RateLimit-Remaining-Requests": "14370",
+            "x-ratelimit-reset-tokens": "7.66s",
+            "Retry-After": "2",
+        }
+        res = call_provider(
+            _cfg(), "s", "u", opener=lambda r, timeout=None: _FakeResponse(_ok_body(), headers=headers)
+        )
+        self.assertEqual(
+            res.rate_info,
+            {"x-ratelimit-remaining-requests": "14370", "x-ratelimit-reset-tokens": "7.66s"},
+        )
+
+
+class ParseTests(unittest.TestCase):
+    def test_parse_report_response_variants(self):
+        good = _good_report()
+        raw = json.dumps(good, ensure_ascii=False)
+        ids = {"a1", "a2"}
+        self.assertEqual(parse_report_response(raw, ids), good)
+        # Çitli.
+        self.assertEqual(parse_report_response(f"```json\n{raw}\n```", ids), good)
+        # Ön ve son metinli.
+        self.assertEqual(parse_report_response(f"İşte rapor:\n{raw}\nUmarım yardımcı olur.", ids), good)
+        # valid_ids verilmezse an süzülmez.
+        self.assertEqual(parse_report_response(raw), good)
+        # Bilinmeyen ek alanlar atılır (üst düzey, an ve not içinde).
+        extra = _good_report(ekstra="x")
+        extra["anlar"][0]["not"] = "y"
+        extra["gelistirme_notlari"][0]["oncelik"] = 1
+        self.assertEqual(parse_report_response(json.dumps(extra), ids), good)
+        # Bilinmeyen an_id atılır.
+        two = _good_report()
+        two["anlar"].append(
+            {"an_id": "uydurma", "sebep": "warp", "guven": "yuksek", "kanit": "k"}
+        )
+        self.assertEqual(parse_report_response(json.dumps(two), ids), good)
+        self.assertEqual(
+            parse_report_response(json.dumps(two), ids | {"uydurma"})["anlar"],
+            two["anlar"],
+        )
+
+    def test_parse_report_response_rejects_bad_shapes(self):
+        ids = {"a1"}
+
+        def bad(data):
+            text = data if isinstance(data, str) else json.dumps(data)
+            with self.assertRaises(ValueError):
+                parse_report_response(text, ids)
+
+        bad("")
+        bad("JSON yok")
+        bad("{bozuk")
+        bad("[1, 2]")
+        for key in ("genel_durum", "ozet", "anlar", "gelistirme_notlari"):
+            data = _good_report()
+            del data[key]
+            bad(data)
+        bad(_good_report(genel_durum="harika"))
+        bad(_good_report(ozet=""))
+        bad(_good_report(ozet="   "))
+        bad(_good_report(ozet="a" * 601))
+        bad(_good_report(ozet=5))
+        bad(_good_report(anlar="yok"))
+        for field, value in (("sebep", "uzay"), ("guven", "kesin"), ("an_id", 3), ("kanit", None)):
+            data = _good_report()
+            data["anlar"][0][field] = value
+            bad(data)
+        data = _good_report()
+        del data["anlar"][0]["kanit"]
+        bad(data)
+        bad(_good_report(anlar=["metin"]))
+        data = _good_report()
+        data["gelistirme_notlari"][0]["tur"] = "baska"
+        bad(data)
+        bad(_good_report(gelistirme_notlari=[{"tur": "diger"}]))
+        # Sınırlar kabul edilir.
+        self.assertEqual(
+            len(parse_report_response(json.dumps(_good_report(ozet="a" * 600)), ids)["ozet"]),
+            600,
+        )
+
+
+class ChainTests(unittest.TestCase):
+    def _caller(self, results):
+        calls = []
+
+        def caller(cfg, system, user, opener=None):
+            calls.append(cfg.name)
+            return results[cfg.name]
+
+        return caller, calls
+
+    @staticmethod
+    def _ok(text):
+        return AttemptResult("ok", 5, text, 1, 2, {})
+
+    @staticmethod
+    def _fail(outcome):
+        return AttemptResult(outcome, 5, None, None, None, {})
+
+    def test_chain_falls_through_on_invalid(self):
+        good = json.dumps(_good_report())
+        caller, calls = self._caller(
+            {
+                "a": self._fail("quota"),
+                "b": self._ok("bu JSON degil"),
+                "c": self._ok(good),
+                "d": self._ok(good),
+            }
+        )
+        seen = []
+        out = run_chain(
+            [_cfg("a"), _cfg("b"), _cfg("c"), _cfg("d")],
+            "S",
+            "U",
+            {"a1"},
+            lambda cfg, res: seen.append((cfg.name, res.outcome)),
+            caller=caller,
+        )
+        self.assertEqual(calls, ["a", "b", "c"])
+        self.assertEqual(seen, [("a", "quota"), ("b", "invalid"), ("c", "ok")])
+        cfg, report = out
+        self.assertEqual(cfg.name, "c")
+        self.assertEqual(report, _good_report())
+
+    def test_invalid_attempt_keeps_text_and_tokens(self):
+        caller, _ = self._caller({"a": self._ok("saçma")})
+        seen = []
+        run_chain([_cfg("a")], "S", "U", set(), lambda c, r: seen.append(r), caller=caller)
+        self.assertEqual(seen[0].outcome, "invalid")
+        self.assertEqual(seen[0].text, "saçma")
+        self.assertEqual((seen[0].tokens_in, seen[0].tokens_out), (1, 2))
+
+    def test_chain_returns_none_when_all_fail(self):
+        caller, calls = self._caller(
+            {"a": self._fail("timeout"), "b": self._ok("{}")}
+        )
+        seen = []
+        out = run_chain(
+            [_cfg("a"), _cfg("b")], "S", "U", {"a1"},
+            lambda cfg, res: seen.append(res.outcome), caller=caller,
+        )
+        self.assertIsNone(out)
+        self.assertEqual(calls, ["a", "b"])
+        self.assertEqual(seen, ["timeout", "invalid"])
+        self.assertIsNone(run_chain([], "S", "U", set(), lambda c, r: None, caller=caller))
+
+
+class SecretTests(unittest.TestCase):
+    def test_key_never_in_repr_or_logs(self):
+        cfg = _cfg()
+        self.assertNotIn(FAKE_KEY, repr(cfg))
+        self.assertNotIn(FAKE_KEY, str(cfg))
+        res = AttemptResult("ok", 1, "t", 1, 1, {})
+        self.assertNotIn(FAKE_KEY, repr(res))
+
+        errors = [
+            _http_error(401),
+            urllib.error.URLError(f"tunnel failed Authorization: Bearer {FAKE_KEY}"),
+            socket.timeout(f"timed out {FAKE_KEY}"),
+            ConnectionResetError(f"reset by peer {FAKE_KEY}"),
+        ]
+        for exc in errors:
+            def opener(req, timeout=None, exc=exc):
+                raise exc
+
+            with self.assertLogs("aion2_ag_izleyici", level="DEBUG") as logs:
+                logging.getLogger("aion2_ag_izleyici").debug("sentinel")
+                res = call_provider(cfg, "s", "u", opener=opener)
+            self.assertNotEqual(res.outcome, "ok")
+            self.assertNotIn(FAKE_KEY, "\n".join(logs.output))
+            self.assertNotIn(FAKE_KEY, repr(res))
+
+    def test_system_prompt_mentions_required_rules(self):
+        p = ai_client.SYSTEM_PROMPT
+        for needle in ("belirsiz", "dusuk", "JSON", "eksik_olcum", "yanlis_alarm", "sinir_onerisi"):
+            self.assertIn(needle, p)
+        for enum in ("iyi", "dikkat", "kotu", "ev_agi", "internet_saglayici", "warp",
+                     "oyun_sunucusu_yolu", "bilgisayar", "orta", "yuksek"):
+            self.assertIn(enum, p)
+
+
+if __name__ == "__main__":
+    unittest.main()
