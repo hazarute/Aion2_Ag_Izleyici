@@ -8,8 +8,10 @@ from subprocess import CompletedProcess
 from aion2_ag_izleyici import system_readers
 from aion2_ag_izleyici.system_readers import (
     parse_default_gateway,
+    parse_default_route_iface,
     parse_warp_status,
     read_default_gateway,
+    read_default_route_iface,
     read_ss,
     read_warp_status,
 )
@@ -32,6 +34,24 @@ class DefaultGatewayTest(unittest.TestCase):
 
     def test_parse_default_gateway_none(self):
         self.assertIsNone(parse_default_gateway(ROUTE_HEADER + ROUTE_DOCKER))
+
+
+class DefaultRouteIfaceTest(unittest.TestCase):
+    def test_default_route_iface(self):
+        self.assertEqual(parse_default_route_iface(ROUTE_HEADER + ROUTE_DOCKER + ROUTE_ENO1), "eno1")
+        self.assertIsNone(parse_default_route_iface(ROUTE_HEADER + ROUTE_DOCKER))
+        self.assertIsNone(parse_default_route_iface(""))
+
+    def test_lowest_metric_default_route_wins(self):
+        wlan = "wlan0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n"
+        self.assertEqual(parse_default_route_iface(ROUTE_HEADER + wlan + ROUTE_ENO1), "eno1")
+
+    def test_read_default_route_iface_from_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "route"
+            path.write_text(ROUTE_HEADER + ROUTE_ENO1, encoding="utf-8")
+            self.assertEqual(read_default_route_iface(str(path)), "eno1")
+            self.assertIsNone(read_default_route_iface(str(Path(tmp) / "yok")))
 
 
 class WarpStatusTest(unittest.TestCase):

@@ -66,6 +66,32 @@ def read_default_gateway(path: str = ROUTE_PATH) -> str | None:
         return None
 
 
+def parse_default_route_iface(route_text: str) -> str | None:
+    """Varsayılan rotanın (en düşük metrikli) çıkış arayüzü adı; yoksa None."""
+    best: tuple[int, str] | None = None
+    for line in route_text.splitlines()[1:]:
+        fields = line.split()
+        if len(fields) < 7 or fields[1] != "00000000":
+            continue
+        try:
+            if not int(fields[3], 16) & 0x2:
+                continue
+            metric = int(fields[6])
+        except ValueError:
+            continue
+        if best is None or metric < best[0]:
+            best = (metric, fields[0])
+    return None if best is None else best[1]
+
+
+def read_default_route_iface(path: str = ROUTE_PATH) -> str | None:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return parse_default_route_iface(handle.read())
+    except OSError:
+        return None
+
+
 def parse_warp_status(text: str) -> str:
     match = _WARP_STATUS_RE.search(text)
     if match is None:
