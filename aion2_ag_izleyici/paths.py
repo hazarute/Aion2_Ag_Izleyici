@@ -31,3 +31,16 @@ def db_path() -> Path:
     if override:
         return Path(override)
     return data_dir() / "izleyici.db"
+
+
+def pcap_ring_dir() -> Path:
+    """Paket kaydı servisinin dönen arabellek klasörü. Uygulama oluşturmaz: klasörü kurulum
+    betiği (root) açar; yoksa paket kaydı kurulu sayılmaz."""
+    return state_dir() / "pcap" / "ring"
+
+
+def pcap_saved_dir() -> Path:
+    """Kırmızı anların saklanan anlık görüntüleri."""
+    path = state_dir() / "pcap" / "saved"
+    path.mkdir(parents=True, exist_ok=True)
+    return path

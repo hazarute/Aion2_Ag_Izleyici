@@ -165,6 +165,22 @@ class QuietAndSendTest(ReporterTestBase):
         self.assertEqual(ids, {f"a{i}" for i in range(1, len(payload["anlar"])
                                                       + len(payload["tek_satir_anlar"]) + 1)})
 
+    def test_payload_reports_packet_capture_from_the_availability_callback(self):
+        hour = BASE + 9 * H
+        self.add_game_hour(hour)
+        alert = self.db.open_alert("router", "latency_ms", "k", "red", hour + 60_000, 50.0, 20.0)
+        self.db.close_alert(alert, hour + 65_000)
+        self.reporter.step(NOW)
+        self.assertEqual(self.by_hour()[hour]["payload"]["paket_kaydi"], "yok")   # varsayılan
+        for status, available in (("kurulu", True), ("yok", False)):
+            with self.subTest(status=status):
+                with self.db._lock, self.db.conn:
+                    self.db.conn.execute("DELETE FROM ai_reports")
+                reporter = Reporter(self.db, lambda: self.providers, clock=lambda: NOW / 1000,
+                                    chain=self.chain, pcap_available=lambda: available)
+                reporter.step(NOW)
+                self.assertEqual(self.by_hour()[hour]["payload"]["paket_kaydi"], status)
+
     def test_all_fail_stays_pending_then_retried_with_backoff(self):
         hour = BASE + 9 * H
         self.add_game_hour(hour)

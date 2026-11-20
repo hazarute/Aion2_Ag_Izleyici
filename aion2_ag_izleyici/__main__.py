@@ -33,7 +33,8 @@ from . import APP_ID, autostart
 from .db import Database, DatabaseVersionError
 from .host_readers import HostSampler
 from .monitor import Monitor
-from .paths import config_dir, db_path, state_dir
+from .paths import config_dir, db_path, pcap_ring_dir, pcap_saved_dir, state_dir
+from .pcap_snapshot import PcapSnapshotter
 from .probes import Resolver
 from .reporter import Reporter, cached_providers_loader
 from .route_trace import RouteTracer
@@ -95,7 +96,8 @@ def _run_route_tracer(tracer: RouteTracer, monitor: Monitor, stop_event: threadi
 
 
 def start_background_threads(app: "_App", monitor: Monitor, db: Database) -> None:
-    """Yol takibi (`ag-izleyici-yol`) ve saatlik raporlayıcıyı (`ag-izleyici-rapor`) başlatır.
+    """Yol takibi (`ag-izleyici-yol`), paket kaydı anlık görüntüsü (`ag-izleyici-paket`) ve
+    saatlik raporlayıcıyı (`ag-izleyici-rapor`) başlatır.
     Faz 2 tabloları yoksa (eski/yarım şema) hiçbiri başlamaz."""
     if not db.faz2_enabled or monitor.alerts is None:
         return
@@ -104,7 +106,12 @@ def start_background_threads(app: "_App", monitor: Monitor, db: Database) -> Non
     monitor.add_red_listener(tracer.request_extra)
     app.start_background("ag-izleyici-yol",
                          lambda stop_event: _run_route_tracer(tracer, monitor, stop_event))
-    reporter = Reporter(db, cached_providers_loader(config_dir() / AI_CONFIG_NAME))
+    snapshotter = PcapSnapshotter(db, pcap_ring_dir(), pcap_saved_dir(),
+                                  monitor.game_peers_between)
+    monitor.add_red_listener(snapshotter.on_red)
+    app.start_background("ag-izleyici-paket", snapshotter.run_forever)
+    reporter = Reporter(db, cached_providers_loader(config_dir() / AI_CONFIG_NAME),
+                        pcap_available=snapshotter.available)
     app.ai_enabled = reporter.enabled   # arayüzdeki "son değerlendirme" kutusu "kapalı"yı buradan bilir
     app.start_background("ag-izleyici-rapor", reporter.run_forever)
 

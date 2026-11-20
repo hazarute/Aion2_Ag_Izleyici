@@ -69,8 +69,10 @@ def _moment_ids(payload: dict) -> set[str]:
 
 class Reporter:
     def __init__(self, db, providers_loader: Callable[[], list[ProviderConfig]],
-                 clock: Callable[[], float] = time.time, chain=run_chain):
+                 clock: Callable[[], float] = time.time, chain=run_chain,
+                 pcap_available: Callable[[], bool] = lambda: False):
         self._db = db
+        self._pcap_available = pcap_available
         self._load_providers = providers_loader
         self._clock = clock
         self._chain = chain
@@ -139,7 +141,8 @@ class Reporter:
             try:
                 if not self._has_measurements(hour_start, hour_end):
                     continue
-                payload = build_payload(self._db, hour_start, hour_end, pcap_installed=False)
+                payload = build_payload(self._db, hour_start, hour_end,
+                                       pcap_installed=self._pcap_available())
                 status = "quiet" if is_quiet(payload) else "pending"
                 self._db.create_report(
                     hour_start, status, fit_payload(payload) if status == "pending" else None)

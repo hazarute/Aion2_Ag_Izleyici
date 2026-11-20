@@ -65,6 +65,16 @@ class PathsTest(unittest.TestCase):
                 self.assertEqual(paths.db_path().name, "izleyici.db")
                 self.assertEqual(paths.db_path().parent, Path(tmp) / "aion2-ag-izleyici")
 
+    def test_pcap_dirs_live_under_state_dir_and_ring_is_not_created(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp}):
+                base = Path(tmp) / "aion2-ag-izleyici" / "pcap"
+                self.assertEqual(paths.pcap_ring_dir(), base / "ring")
+                self.assertFalse(paths.pcap_ring_dir().exists())     # kurulum betiği açar
+                self.assertEqual(paths.pcap_saved_dir(), base / "saved")
+                self.assertTrue(paths.pcap_saved_dir().is_dir())
+                self.assertFalse(paths.pcap_ring_dir().exists())
+
 
 if __name__ == "__main__":
     unittest.main()

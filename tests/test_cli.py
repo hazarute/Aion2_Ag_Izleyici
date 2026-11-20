@@ -331,9 +331,10 @@ class _FakeTracer:
 class _FakeReporter:
     instances: list = []
 
-    def __init__(self, db, providers_loader):
+    def __init__(self, db, providers_loader, pcap_available=None):
         self.db = db
         self.providers_loader = providers_loader
+        self.pcap_available = pcap_available
         self.started = threading.Event()
         self.stopped_by_event = False
         self.thread_name = None
@@ -395,15 +396,21 @@ class BackgroundThreadsTest(CliTestBase):
         code = cli._run(self.port, False, self.pid_file)
         helper.join(10)
         self.assertEqual(code, 0)
-        self.assertLessEqual({"ag-izleyici-yol", "ag-izleyici-rapor"}, seen["names"])
+        self.assertLessEqual({"ag-izleyici-yol", "ag-izleyici-paket", "ag-izleyici-rapor"},
+                             seen["names"])
         reporter, tracer = _FakeReporter.instances[0], _FakeTracer.instances[0]
         self.assertEqual(reporter.thread_name, "ag-izleyici-rapor")
         self.assertTrue(reporter.stopped_by_event)                 # app.close olayı kurdu
-        self.assertTrue({"ag-izleyici-yol", "ag-izleyici-rapor"}.isdisjoint(self.names()))
+        self.assertTrue({"ag-izleyici-yol", "ag-izleyici-paket", "ag-izleyici-rapor"}
+                        .isdisjoint(self.names()))
         self.assertGreaterEqual(tracer.steps, 1)
         self.assertIsNotNone(tracer.args[1])                       # monitor.alerts
-        self.assertEqual(len(add_listener.call_args.args), 2)
-        self.assertEqual(add_listener.call_args.args[1], tracer.request_extra)
+        listeners = [call.args[1] for call in add_listener.call_args_list]
+        self.assertEqual(len(listeners), 2)
+        self.assertEqual(listeners[0], tracer.request_extra)
+        self.assertEqual(listeners[1].__self__.__class__.__name__, "PcapSnapshotter")
+        self.assertFalse(reporter.pcap_available())            # halka klasörü yok: kurulu değil
+        self.assertIs(reporter.pcap_available.__self__, listeners[1].__self__)
         self.assertEqual(len(reporter.providers_loader()), 1)      # ai.json okundu
 
     def test_report_box_state_follows_the_reporter(self):
