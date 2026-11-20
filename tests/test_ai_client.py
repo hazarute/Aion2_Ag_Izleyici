@@ -9,6 +9,7 @@ import unittest
 import urllib.error
 from email.message import Message
 from pathlib import Path
+from unittest import mock
 
 from aion2_ag_izleyici import ai_client
 from aion2_ag_izleyici.ai_client import (
@@ -302,6 +303,30 @@ class CallProviderTests(unittest.TestCase):
         with self.assertLogs("aion2_ag_izleyici", level="WARNING") as logs:
             res = call_provider(cfg, "s", "u")
         self.assertEqual(res.outcome, "http_error")
+        self.assertNotIn(FAKE_KEY, "\n".join(logs.output))
+
+    def test_redirect_is_not_followed_and_key_is_not_resent(self):
+        import urllib.request
+        import urllib.response
+        seen = []
+
+        class Redirecting(urllib.request.HTTPHandler):
+            def http_open(self, req):
+                seen.append((req.full_url, req.get_header("Authorization")))
+                headers = Message()
+                headers["Location"] = "http://other.invalid/v1/chat/completions"
+                resp = urllib.response.addinfourl(io.BytesIO(b""), headers, req.full_url, 302)
+                resp.msg = "Found"
+                return resp
+
+        fake = urllib.request.build_opener(ai_client._NoRedirectHandler, Redirecting)
+        cfg = ProviderConfig("g", "http://example.invalid/v1", "m", FAKE_KEY)
+        with mock.patch.object(ai_client, "_NO_REDIRECT_OPENER", fake), \
+                self.assertLogs("aion2_ag_izleyici", level="WARNING") as logs:
+            res = call_provider(cfg, "s", "u")
+        self.assertEqual(res.outcome, "http_error")
+        self.assertEqual(seen, [("http://example.invalid/v1/chat/completions",
+                                 f"Bearer {FAKE_KEY}")])      # yalnız ilk istek; yönlendirme izlenmedi
         self.assertNotIn(FAKE_KEY, "\n".join(logs.output))
 
     def test_unusable_success_body_is_invalid(self):

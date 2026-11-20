@@ -184,11 +184,26 @@ def _usage_int(usage, key):
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Yönlendirmeyi izlemez: Python yönlendirmede Authorization başlığını yeniden gönderir,
+    anahtar başka bir adrese sızabilir. 3xx cevabı HTTPError (http_error) olarak görünür."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
+def _open_without_redirects(req, timeout=None):
+    return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
+
+
 def call_provider(
     cfg: ProviderConfig,
     system_prompt: str,
     user_content: str,
-    opener=urllib.request.urlopen,
+    opener=_open_without_redirects,
 ) -> AttemptResult:
     body = json.dumps(
         {
