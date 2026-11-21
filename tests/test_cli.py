@@ -1405,7 +1405,7 @@ class ReadmeTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.text = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+        cls.text = (PROJECT_ROOT / "README.tr.md").read_text(encoding="utf-8")
 
     def test_sections_in_order(self):
         headings = [line[3:] for line in self.text.splitlines() if line.startswith("## ")]

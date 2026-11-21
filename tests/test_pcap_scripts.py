@@ -172,7 +172,7 @@ class UninstallScriptTest(unittest.TestCase):
 
 class ReadmeSectionTest(unittest.TestCase):
     def test_readme_documents_install_remove_and_limits(self):
-        text = text_of(PROJECT_ROOT / "README.md")
+        text = text_of(PROJECT_ROOT / "README.tr.md")
         start = text.index("## Paket kaydı (isteğe bağlı)")
         section = text[start:text.index("\n## ", start + 1)]
         for phrase in ("sudo bash scripts/paket-kaydi-kur.sh", "sudo bash scripts/paket-kaydi-kaldir.sh",
@@ -184,7 +184,7 @@ class ReadmeSectionTest(unittest.TestCase):
             self.assertTrue((PROJECT_ROOT / path).is_file(), path)
 
     def test_readme_safety_section_mentions_trace_targets_and_listen_only(self):
-        text = text_of(PROJECT_ROOT / "README.md")
+        text = text_of(PROJECT_ROOT / "README.tr.md")
         start = text.index("## Uygulama neye dokunmaz")
         section = text[start:text.index("\n## ", start + 1)]
         for phrase in ("mirror.fra10.de.leaseweb.net", "www.ulakbim.gov.tr", "ICMP",
