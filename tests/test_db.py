@@ -33,9 +33,9 @@ class DatabaseTest(unittest.TestCase):
         return self.db.upsert_target("tcp", host, 443, "A", source)
 
     def test_schema_version(self):
-        self.assertEqual(SCHEMA_VERSION, 3)
-        self.assertEqual(self.db.conn.execute("PRAGMA user_version").fetchone()[0], 3)
-        self.assertEqual(self.db.get_schema_version(), 3)
+        self.assertEqual(SCHEMA_VERSION, 4)
+        self.assertEqual(self.db.conn.execute("PRAGMA user_version").fetchone()[0], 4)
+        self.assertEqual(self.db.get_schema_version(), 4)
 
     def test_wal_mode(self):
         self.assertEqual(self.db.conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
@@ -337,9 +337,9 @@ class SchemaMigrationTest(unittest.TestCase):
     def backups(self):
         return sorted(p.name for p in self.dir.iterdir() if ".v1-yedek" in p.name)
 
-    def test_new_database_opens_directly_as_v3_without_backup(self):
+    def test_new_database_opens_directly_as_v4_without_backup(self):
         db = self._open()
-        self.assertEqual(user_version(self.path), 3)
+        self.assertEqual(user_version(self.path), 4)
         self.assertTrue(db.diagnostics_enabled)
         self.assertLessEqual({"diagnostics", "idx_diag_start", "v_diagnostics"},
                              schema_names(db.conn))
@@ -361,13 +361,13 @@ class SchemaMigrationTest(unittest.TestCase):
             self.assertNotIn("diagnostics", schema_names(conn))
         finally:
             conn.close()
-        # Asıl veritabanında eski veri bozulmadan durur, sürüm 3'tür, tanı yapısı vardır.
-        self.assertEqual(user_version(self.path), 3)
+        # Asıl veritabanında eski veri bozulmadan durur, sürüm 4'tür, tanı yapısı vardır.
+        self.assertEqual(user_version(self.path), 4)
         self.assertEqual(table_dump(self.path), before)
         self.assertLessEqual({"diagnostics", "idx_diag_start", "v_diagnostics"},
                              schema_names(db.conn))
         self.assertTrue(db.diagnostics_enabled)
-        self.assertEqual(db.get_schema_version(), 3)
+        self.assertEqual(db.get_schema_version(), 4)
         self.assertEqual(db.get_setting_blob(), {"interval_s": 5})
 
     def test_backup_is_taken_from_a_non_wal_v1_database_too(self):
@@ -432,7 +432,7 @@ class SchemaMigrationTest(unittest.TestCase):
         db = self._open()                       # düzelince göç tamamlanır
         self.assertTrue(db.diagnostics_enabled)
         self.assertTrue(db.faz2_enabled)
-        self.assertEqual(user_version(self.path), 3)
+        self.assertEqual(user_version(self.path), 4)
 
     def test_failed_backup_leaves_no_partial_file_and_stays_v1(self):
         make_v1_database(self.path)
@@ -448,18 +448,18 @@ class SchemaMigrationTest(unittest.TestCase):
         tid = db.list_targets()[0]["id"]
         db.insert_measurements([_row(3000, tid)])
 
-    def test_v4_db_refused(self):
+    def test_v5_db_refused(self):
         conn = sqlite3.connect(str(self.path))
         conn.execute("CREATE TABLE gelecek (x)")
-        conn.execute("PRAGMA user_version=4")
+        conn.execute("PRAGMA user_version=5")
         conn.commit()
         conn.close()
         with self.assertRaises(DatabaseVersionError) as ctx:
             Database(self.path)
         message = str(ctx.exception)
         self.assertIn("daha yeni", message)
-        self.assertIn("4", message)
-        self.assertEqual(user_version(self.path), 4)
+        self.assertIn("5", message)
+        self.assertEqual(user_version(self.path), 5)
         self.assertEqual(self.backups(), [])
         conn = sqlite3.connect(str(self.path))
         try:
@@ -650,9 +650,9 @@ class V3MigrationTest(unittest.TestCase):
     def backups(self, version):
         return sorted(p.name for p in self.dir.iterdir() if f".v{version}-yedek" in p.name)
 
-    def test_fresh_db_is_v3_with_all_tables(self):
+    def test_fresh_db_is_v4_with_all_tables(self):
         db = self._open()
-        self.assertEqual(user_version(self.path), 3)
+        self.assertEqual(user_version(self.path), 4)
         self.assertTrue(db.faz2_enabled)
         self.assertTrue(db.diagnostics_enabled)
         self.assertLessEqual(FAZ2_NAMES, schema_names(db.conn))
@@ -664,7 +664,7 @@ class V3MigrationTest(unittest.TestCase):
         self.assertEqual(cols("host_samples"), [
             "id", "ts_ms", "iface", "cpu_psi", "mem_psi", "io_psi", "rx_bps", "tx_bps",
             "rx_err", "rx_drop", "tx_err", "tx_drop", "game_cpu_pct", "game_state",
-            "gpu_util_pct", "gpu_temp_c", "gpu_clock_mhz"])
+            "gpu_util_pct", "gpu_temp_c", "gpu_clock_mhz", "disk_busy_pct"])
         self.assertEqual(cols("alerts"), [
             "id", "layer", "metric", "key", "level", "start_ms", "end_ms", "start_local",
             "end_local", "worst_value", "threshold", "target_id", "detail"])
@@ -715,7 +715,7 @@ class V3MigrationTest(unittest.TestCase):
             self.assertTrue(FAZ2_NAMES.isdisjoint(schema_names(conn)))
         finally:
             conn.close()
-        self.assertEqual(user_version(self.path), 3)
+        self.assertEqual(user_version(self.path), 4)
         self.assertEqual(table_dump(self.path), before)
         self.assertEqual(db.conn.execute("SELECT * FROM diagnostics").fetchall(), diag_before)
         self.assertLessEqual(FAZ2_NAMES, schema_names(db.conn))
@@ -741,8 +741,9 @@ class V3MigrationTest(unittest.TestCase):
             self.assertTrue(FAZ2_NAMES.isdisjoint(schema_names(conn)))
         finally:
             conn.close()
-        self.assertEqual(user_version(self.path), 3)
+        self.assertEqual(user_version(self.path), 4)
         self.assertEqual(table_dump(self.path), before)
+        self.assertEqual(self.backups(3), ["izleyici.db.v3-yedek"])   # v3 → v4 için ayrı yedek
         self.assertTrue(db.diagnostics_enabled)
         self.assertTrue(db.faz2_enabled)
         self.assertLessEqual(FAZ2_NAMES, schema_names(db.conn))
@@ -791,7 +792,7 @@ class V3MigrationTest(unittest.TestCase):
             Database(self.path).close()
         db = self._open()
         self.assertTrue(db.faz2_enabled)
-        self.assertEqual(user_version(self.path), 3)
+        self.assertEqual(user_version(self.path), 4)
         self.assertEqual(self.backups(2), ["izleyici.db.v2-yedek", "izleyici.db.v2-yedek.2"])
 
     def test_failed_v2_backup_leaves_v2_without_partial_file(self):
@@ -806,17 +807,129 @@ class V3MigrationTest(unittest.TestCase):
         self.assertEqual(user_version(self.path), 2)
         self.assertEqual(table_dump(self.path), before)
 
-    def test_v4_db_refused(self):
+    def test_v5_db_refused(self):
         conn = sqlite3.connect(str(self.path))
         conn.execute("CREATE TABLE gelecek (x)")
-        conn.execute("PRAGMA user_version=4")
+        conn.execute("PRAGMA user_version=5")
         conn.commit()
         conn.close()
         with self.assertRaises(DatabaseVersionError) as ctx:
             Database(self.path)
         self.assertIn("daha yeni", str(ctx.exception))
-        self.assertEqual(user_version(self.path), 4)
+        self.assertEqual(user_version(self.path), 5)
         self.assertEqual((self.backups(1), self.backups(2)), ([], []))
+
+
+def make_v3_database(path: Path) -> None:
+    """v2 verisi + Faz 2 tabloları (sürüm 3 biçimi, disk_busy_pct sütunsuz) + bir bilgisayar örneği."""
+    make_v2_database(path)
+    conn = sqlite3.connect(str(path))
+    try:
+        for statement in db_mod._FAZ2_STATEMENTS:
+            conn.execute(statement)
+        conn.execute("INSERT INTO host_samples (ts_ms, iface, cpu_psi, io_psi) "
+                     "VALUES (1000, 'eno1', 2.5, 3.5)")
+        conn.execute("PRAGMA user_version=3")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class V4MigrationTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        self.path = self.dir / "izleyici.db"
+
+    def _open(self):
+        db = Database(self.path)
+        self.addCleanup(db.close)
+        return db
+
+    def backups(self, version):
+        return sorted(p.name for p in self.dir.iterdir() if f".v{version}-yedek" in p.name)
+
+    @staticmethod
+    def _host_columns(conn):
+        return [r[1] for r in conn.execute("PRAGMA table_info(host_samples)")]
+
+    def test_v3_db_is_backed_up_then_gets_the_column_and_keeps_data(self):
+        make_v3_database(self.path)
+        before = table_dump(self.path)
+        db = self._open()
+        self.assertEqual(self.backups(3), ["izleyici.db.v3-yedek"])
+        backup = self.dir / "izleyici.db.v3-yedek"
+        self.assertEqual(user_version(backup), 3)
+        conn = sqlite3.connect(f"file:{backup}?mode=ro", uri=True)
+        try:
+            self.assertNotIn("disk_busy_pct", self._host_columns(conn))
+            self.assertEqual(conn.execute("SELECT ts_ms, cpu_psi, io_psi FROM host_samples")
+                             .fetchall(), [(1000, 2.5, 3.5)])
+        finally:
+            conn.close()
+        self.assertEqual(user_version(self.path), 4)
+        self.assertTrue(db.disk_busy_enabled)
+        self.assertTrue(db.faz2_enabled)
+        self.assertEqual(self._host_columns(db.conn)[-1], "disk_busy_pct")
+        self.assertEqual(table_dump(self.path), before)
+        rows = db.host_samples_between(0, 10_000)
+        self.assertEqual([(r["ts_ms"], r["cpu_psi"], r["io_psi"], r["disk_busy_pct"])
+                          for r in rows], [(1000, 2.5, 3.5, None)])     # eski satırda NULL
+        # İkinci açılış yeniden yedeklemez.
+        db.close()
+        self._open()
+        self.assertEqual(self.backups(3), ["izleyici.db.v3-yedek"])
+
+    def test_fresh_db_is_v4_with_no_backups(self):
+        db = self._open()
+        self.assertEqual(user_version(self.path), 4)
+        self.assertTrue(db.disk_busy_enabled)
+        self.assertEqual(self._host_columns(db.conn)[-1], "disk_busy_pct")
+        self.assertEqual([p.name for p in self.dir.iterdir() if "-yedek" in p.name], [])
+
+    def test_failed_v4_migration_stays_v3_and_app_keeps_running(self):
+        make_v3_database(self.path)
+        before = table_dump(self.path)
+        broken = db_mod._V4_STATEMENTS + ("BU GECERLI BIR SQL DEGIL",)
+        with mock.patch.object(db_mod, "_V4_STATEMENTS", broken), \
+                self.assertLogs("aion2_ag_izleyici", level="ERROR"):
+            db = self._open()
+        self.assertFalse(db.disk_busy_enabled)
+        self.assertTrue(db.faz2_enabled)                      # diğer Faz 2 özellikleri çalışır
+        self.assertEqual(user_version(self.path), 3)
+        self.assertNotIn("disk_busy_pct", self._host_columns(db.conn))   # tek işlem geri alındı
+        self.assertEqual(table_dump(self.path), before)
+        self.assertEqual(self.backups(3), ["izleyici.db.v3-yedek"])
+        # Örnek yazılır (sütun olmadan), okuma disk_busy_pct anahtarını None ile verir.
+        from types import SimpleNamespace
+        db.insert_host_sample(SimpleNamespace(
+            ts_ms=2000, iface="eno1", cpu_psi=1.0, mem_psi=0.0, io_psi=0.0, rx_bps=1.0, tx_bps=1.0,
+            rx_err=0, rx_drop=0, tx_err=0, tx_drop=0, game_cpu_pct=None, game_state=None,
+            gpu_util_pct=None, gpu_temp_c=None, gpu_clock_mhz=None, disk_busy_pct=77.0))
+        rows = db.host_samples_between(0, 10_000)
+        self.assertEqual([(r["ts_ms"], r["disk_busy_pct"]) for r in rows],
+                         [(1000, None), (2000, None)])
+        # Düzelince bir sonraki açılışta göç tamamlanır.
+        db.close()
+        db2 = self._open()
+        self.assertTrue(db2.disk_busy_enabled)
+        self.assertEqual(user_version(self.path), 4)
+        self.assertEqual(self.backups(3), ["izleyici.db.v3-yedek", "izleyici.db.v3-yedek.2"])
+
+    def test_failed_v3_backup_leaves_v3_without_disk_busy(self):
+        make_v3_database(self.path)
+        with mock.patch.object(db_mod, "_verify_backup", side_effect=sqlite3.DatabaseError("bozuk")), \
+                self.assertLogs("aion2_ag_izleyici", level="ERROR"):
+            db = self._open()
+        self.assertEqual(self.backups(3), [])
+        self.assertFalse(db.disk_busy_enabled)
+        self.assertTrue(db.faz2_enabled)
+        self.assertEqual(user_version(self.path), 3)           # yedek yoksa şema değişmez
+
+    def test_backup_target_name_for_v3(self):
+        base = self.dir / "izleyici.db"
+        self.assertEqual(db_mod._backup_target(base, 3).name, "izleyici.db.v3-yedek")
 
 
 class Faz2ApiTest(unittest.TestCase):
@@ -859,14 +972,14 @@ class Faz2ApiTest(unittest.TestCase):
         sample = SimpleNamespace(
             ts_ms=1000, iface="enp5s0", cpu_psi=1.5, mem_psi=0.0, io_psi=0.2, rx_bps=1e6,
             tx_bps=2e5, rx_err=1, rx_drop=2, tx_err=3, tx_drop=4, game_cpu_pct=55.0,
-            game_state="R", gpu_util_pct=70.0, gpu_temp_c=61.0, gpu_clock_mhz=1800.0)
+            game_state="R", gpu_util_pct=70.0, gpu_temp_c=61.0, gpu_clock_mhz=1800.0, disk_busy_pct=42.5)
         self.db.insert_host_sample(sample)
         row = self.db.conn.execute(
             "SELECT ts_ms, iface, cpu_psi, mem_psi, io_psi, rx_bps, tx_bps, rx_err, rx_drop, "
-            "tx_err, tx_drop, game_cpu_pct, game_state, gpu_util_pct, gpu_temp_c, gpu_clock_mhz "
-            "FROM host_samples").fetchone()
+            "tx_err, tx_drop, game_cpu_pct, game_state, gpu_util_pct, gpu_temp_c, gpu_clock_mhz, "
+            "disk_busy_pct FROM host_samples").fetchone()
         self.assertEqual(row, (1000, "enp5s0", 1.5, 0.0, 0.2, 1e6, 2e5, 1, 2, 3, 4, 55.0, "R",
-                               70.0, 61.0, 1800.0))
+                               70.0, 61.0, 1800.0, 42.5))
 
     def test_host_samples_between_oldest_first_and_bounded(self):
         from types import SimpleNamespace
@@ -874,7 +987,8 @@ class Faz2ApiTest(unittest.TestCase):
             self.db.insert_host_sample(SimpleNamespace(
                 ts_ms=ts, iface="enp5s0", cpu_psi=ts / 1000, mem_psi=0.0, io_psi=0.0, rx_bps=1.0,
                 tx_bps=2.0, rx_err=0, rx_drop=0, tx_err=0, tx_drop=0, game_cpu_pct=None,
-                game_state=None, gpu_util_pct=None, gpu_temp_c=None, gpu_clock_mhz=None))
+                game_state=None, gpu_util_pct=None, gpu_temp_c=None, gpu_clock_mhz=None,
+                disk_busy_pct=None))
         rows = self.db.host_samples_between(1000, 3000)
         self.assertEqual([r["ts_ms"] for r in rows], [1000, 2000, 3000])
         self.assertEqual(rows[0]["cpu_psi"], 1.0)
@@ -1049,7 +1163,7 @@ class Faz2ApiTest(unittest.TestCase):
             self.db.insert_host_sample(H(
                 ts_ms=ts, iface="x", cpu_psi=0, mem_psi=0, io_psi=0, rx_bps=0, tx_bps=0, rx_err=0,
                 rx_drop=0, tx_err=0, tx_drop=0, game_cpu_pct=0, game_state="R", gpu_util_pct=0,
-                gpu_temp_c=0, gpu_clock_mhz=0))
+                gpu_temp_c=0, gpu_clock_mhz=0, disk_busy_pct=0))
         hop = [H(hop=1, addr="a", rtt_ms=1.0, loss_pct=0.0)]
         old_trace = self.db.insert_route_trace(old_m, "L", "h", "connected", "periodic", True, hop)
         new_trace = self.db.insert_route_trace(new_m, "L", "h", "connected", "periodic", True, hop)

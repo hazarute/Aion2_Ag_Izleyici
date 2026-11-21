@@ -311,7 +311,7 @@ _ROLE_OF_LAYER = {"main": "ana_sunucu", "yan": "yan_sunucu", "router": "router",
 
 # Eşiği olmayan, yalnız dağılımı raporlanan akış ve bilgisayar ölçümleri.
 _FLOW_METRICS = ("in_bps", "out_bps", "lastsnd_ms", "minrtt_ms", "delivery_bps")
-_HOST_METRICS = ("cpu_psi", "mem_psi", "io_psi", "gpu_temp_c",
+_HOST_METRICS = ("cpu_psi", "mem_psi", "disk_busy_pct", "gpu_temp_c",
                  "rx_bps", "tx_bps", "game_cpu_pct", "gpu_util_pct", "gpu_clock_mhz")
 
 

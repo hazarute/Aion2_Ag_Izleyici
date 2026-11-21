@@ -1106,7 +1106,7 @@ class RunCommandTest(unittest.TestCase):
     def test_run_refuses_newer_database_with_turkish_message(self):
         newer = self.tmp / "yeni.db"
         conn = sqlite3.connect(str(newer))
-        conn.execute("PRAGMA user_version=4")
+        conn.execute("PRAGMA user_version=5")
         conn.commit()
         conn.close()
         self.env["AG_IZLEYICI_DB"] = str(newer)
@@ -1117,7 +1117,7 @@ class RunCommandTest(unittest.TestCase):
         self.assertNotIn("Traceback", err)
         check = sqlite3.connect(str(newer))
         self.addCleanup(check.close)
-        self.assertEqual(check.execute("PRAGMA user_version").fetchone()[0], 4)
+        self.assertEqual(check.execute("PRAGMA user_version").fetchone()[0], 5)
 
     def test_run_sigint_cleanup(self):
         proc = self.start()

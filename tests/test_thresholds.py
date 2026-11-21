@@ -23,7 +23,7 @@ class ThresholdTableTest(unittest.TestCase):
             ("nic", "errors_per_min"): (1, 11),
             ("host", "cpu_psi"): (20, 50),
             ("host", "mem_psi"): (5, 20),
-            ("host", "io_psi"): (20, 50),
+            ("host", "disk_busy_pct"): (80, 95),
             ("host", "gpu_temp_c"): (80, 88),
             ("route", "hop_increase_ms"): (30, 80),
             ("route", "hop_loss_pct"): (5, 20),

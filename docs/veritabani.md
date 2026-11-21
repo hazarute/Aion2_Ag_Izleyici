@@ -6,8 +6,8 @@ Bu belge, Aion 2 Ağ İzleyici'nin ölçüm kayıtlarını tutan SQLite veritaba
 
 - Varsayılan yol: `~/.local/share/aion2-ag-izleyici/izleyici.db` (`XDG_DATA_HOME` ayarlıysa `$XDG_DATA_HOME/aion2-ag-izleyici/izleyici.db`).
 - `AG_IZLEYICI_DB` ortam değişkeni ayarlıysa veritabanı o yoldadır.
-- Şema sürümü `PRAGMA user_version` ile okunur; şu an `3`. (Sürüm 2, `diagnostics` tablosunu ve `v_diagnostics` görünümünü ekler; sürüm 3, Faz 2 tablolarını ekler: `game_flow`, `host_samples`, `alerts`, `route_traces`, `route_hops`, `ai_reports`, `ai_attempts`, `pcap_snapshots` ve `v_alerts`, `v_ai_reports`, `v_route_hops` görünümleri. Eski tablolar hiçbir sürümde değişmedi; şema değişiklikleri yalnızca ekleme yapar.)
-- Eski sürümden (1 ya da 2) geçişte uygulama önce veritabanının yedeğini alır; ayrıntı aşağıdaki "Yedek dosyası" bölümünde.
+- Şema sürümü `PRAGMA user_version` ile okunur; şu an `4`. (Sürüm 2, `diagnostics` tablosunu ve `v_diagnostics` görünümünü ekler; sürüm 3, Faz 2 tablolarını ekler: `game_flow`, `host_samples`, `alerts`, `route_traces`, `route_hops`, `ai_reports`, `ai_attempts`, `pcap_snapshots` ve `v_alerts`, `v_ai_reports`, `v_route_hops` görünümleri; sürüm 4, `host_samples` tablosuna `disk_busy_pct` sütununu ekler. Eski tablolar hiçbir sürümde değişmedi; şema değişiklikleri yalnızca ekleme yapar.)
+- Eski sürümden (1, 2 ya da 3) geçişte uygulama önce veritabanının yedeğini alır; ayrıntı aşağıdaki "Yedek dosyası" bölümünde.
 
 ## Uygulama açıkken okumak güvenlidir
 
@@ -25,12 +25,13 @@ Uygulama, eski şemalı bir veritabanını ilk kez açtığında **hiçbir şeyi
 
 - Sürüm 1 şemalı veritabanı: `izleyici.db.v1-yedek` alınır, sonra tek bir işlemde `diagnostics` tablosu, indeksi ve görünümü eklenir ve sürüm `2` yapılır.
 - Sürüm 2 şemalı veritabanı (sürüm 1'den yükseltilen dahil): `izleyici.db.v2-yedek` alınır, sonra tek bir işlemde Faz 2 tabloları, indeksleri ve görünümleri eklenir ve sürüm `3` yapılır. Sürüm 1'den gelen bir veritabanında ikisi de oluşur (`.v1-yedek` eski haliyle, `.v2-yedek` sürüm 2'ye geçmiş haliyle).
+- Sürüm 3 şemalı veritabanı (eski sürümlerden yükseltilen dahil): `izleyici.db.v3-yedek` alınır, sonra tek bir işlemde `host_samples` tablosuna `disk_busy_pct` sütunu eklenir ve sürüm `4` yapılır. Eski satırlarda bu sütun `NULL` kalır.
 
-- Aynı adlı bir dosya zaten varsa üzerine yazılmaz; yedek `izleyici.db.v1-yedek.2`, `.3`, ... (ya da `izleyici.db.v2-yedek.2`, ...) adıyla alınır.
+- Aynı adlı bir dosya zaten varsa üzerine yazılmaz; yedek `izleyici.db.v1-yedek.2`, `.3`, ... (ya da `izleyici.db.v2-yedek.2`, `izleyici.db.v3-yedek.2`, ...) adıyla alınır.
 - Yedek dosyası kendi içinde tamdır (yanında `-wal` dosyası olmaz) ve `sqlite3 -readonly` ile açılıp bakılabilir. Uygulama onu bir daha silmez ya da değiştirmez.
-- Yedek yalnızca yükseltmede alınır. Yepyeni (boş) bir veritabanı doğrudan sürüm 3 olarak açılır ve yedek alınmaz; sürüm 3'e geçmiş bir veritabanı sonraki açılışlarda yeniden yedeklenmez.
-- Yedek ya da geçiş başarısız olursa veritabanı o sürümde kalır (sürüm 1 ya da sürüm 2), hata günlüğe (`izleyici.log`) yazılır ve uygulama çökmez: ölçüm ve olay kaydı çalışmaya devam eder. Sürüm 1'de kalırsa tanı günlüğü ve Faz 2 özellikleri; sürüm 2'de kalırsa yalnızca Faz 2 özellikleri (genişletilmiş ölçüm, uyarılar, yol takibi, raporlar, paket kaydı) kapalı kalır. Bir sonraki açılışta geçiş yeniden denenir (bu durumda yeni bir yedek, bir sonraki boş adla alınır). Yedek yarım yazılırsa silinir, yarım dosya kalmaz.
-- Veritabanı uygulamanın bildiğinden **daha yeni** bir sürümdeyse (`user_version` 3'ten büyükse) uygulama onu açmaz, Türkçe bir hata verir ve dosyaya dokunmaz.
+- Yedek yalnızca yükseltmede alınır. Yepyeni (boş) bir veritabanı doğrudan sürüm 4 olarak açılır ve yedek alınmaz; sürüm 4'e geçmiş bir veritabanı sonraki açılışlarda yeniden yedeklenmez.
+- Yedek ya da geçiş başarısız olursa veritabanı o sürümde kalır (sürüm 1, 2 ya da 3), hata günlüğe (`izleyici.log`) yazılır ve uygulama çökmez: ölçüm ve olay kaydı çalışmaya devam eder. Sürüm 1'de kalırsa tanı günlüğü ve Faz 2 özellikleri; sürüm 2'de kalırsa yalnızca Faz 2 özellikleri (genişletilmiş ölçüm, uyarılar, yol takibi, raporlar, paket kaydı) kapalı kalır; sürüm 3'te kalırsa yalnızca disk meşguliyeti kaydedilmez (diğer her şey çalışır, disk uyarısı yine açılır). Bir sonraki açılışta geçiş yeniden denenir (bu durumda yeni bir yedek, bir sonraki boş adla alınır). Yedek yarım yazılırsa silinir, yarım dosya kalmaz.
+- Veritabanı uygulamanın bildiğinden **daha yeni** bir sürümdeyse (`user_version` 4'ten büyükse) uygulama onu açmaz, Türkçe bir hata verir ve dosyaya dokunmaz.
 
 ## Zaman bilgisi
 
@@ -161,7 +162,7 @@ Aynı `code` için aynı anda en çok **bir** açık satır (`end_ms IS NULL`) b
 
 Uygulama beklenmedik biçimde kapanırsa açık kalan tanılar sonraki açılışta en son ölçüm zamanıyla kapatılır; uygulama Durdur'a basılınca ya da kapanırken açık tanılar son ölçüm turunun zamanıyla kapatılır.
 
-### Faz 2 tabloları (sürüm 3)
+### Faz 2 tabloları (sürüm 3; `host_samples.disk_busy_pct` sürüm 4)
 
 Bu tablolar genişletilmiş ölçümü, uyarıları, yol takibini, yapay zekâ değerlendirmesini ve paket kaydı anlık görüntülerini tutar. Faz 1 tabloları ve davranışı değişmez. Sürüm 3'e geçilemediyse (bkz. "Yedek dosyası") bu tablolar hiç oluşmaz.
 
@@ -188,7 +189,8 @@ Yerel okuyuculardan (`/proc`, `/sys`, varsa `nvidia-smi`) gelen örnek; yaklaş�
 |---|---|
 | `id`, `ts_ms` | Satır kimliği ve örnek zamanı. |
 | `iface` | Ölçülen ağ arayüzünün adı. |
-| `cpu_psi`, `mem_psi`, `io_psi` | İşlemci, bellek ve disk baskısı (Linux PSI, "some avg10", yüzde). |
+| `cpu_psi`, `mem_psi`, `io_psi` | İşlemci, bellek ve disk baskısı (Linux PSI, "some avg10", yüzde). `io_psi` kaydedilir ama uyarı açmaz ve rapor içeriğine girmez: io_uring ile bekleyen programlar (Discord gibi) disk gerçekte boştayken bile onu yüksek gösterir. |
+| `disk_busy_pct` | Fiziksel disklerin (NVMe, SATA/SCSI, sanal ve SD kart diskleri; `loop`, `zram`, `dm-*`, `md*` hariç) en meşgul olanının, bir önceki örnekten beri meşgul kaldığı sürenin yüzdesi (0-100); ilk örnekte ve okunamazsa `NULL`. Disk uyarısı ve rapor bundan beslenir. Sürüm 4'te eklendi. |
 | `rx_bps`, `tx_bps` | Arayüzün alma ve gönderme hızı (bit/sn). |
 | `rx_err`, `rx_drop`, `tx_err`, `tx_drop` | O örnekteki **artış** (bir önceki örnekle fark), toplam sayaç değil. |
 | `game_cpu_pct` | Oyun sürecinin işlemci kullanımı (yüzde); süreç yoksa `NULL`. |
@@ -203,7 +205,7 @@ Faz 1 `events` tablosundan ayrı, her ağ katmanı için sarı ve kırmızı eş
 |---|---|
 | `id` | Uyarı kimliği. |
 | `layer` | Katman: `main` (oyun ana bağlantısı), `router`, `internet`, `nic` (ağ arayüzü), `host` (bilgisayar), `route` (yol takibi). |
-| `metric` | Katmandaki ölçü adı (örn. `latency_ms`, `silence_ms`, `jitter_ms`, `loss_pct`, `errors_per_min`, `cpu_psi`, `gpu_temp_c`, `hop_increase_ms`). |
+| `metric` | Katmandaki ölçü adı (örn. `latency_ms`, `silence_ms`, `jitter_ms`, `loss_pct`, `errors_per_min`, `cpu_psi`, `disk_busy_pct`, `gpu_temp_c`, `hop_increase_ms`). |
 | `key` | Aynı katmanda uyarıyı ayıran anahtar (örn. hedef ya da arayüz); uygulama aynı `(layer, metric, key)` için aynı anda en çok bir açık satır tutar. |
 | `level` | `yellow` ya da `red`; yalnızca bu iki değer yazılabilir. Uyarı sürerken seviye yükselebilir. |
 | `start_ms`, `end_ms` | Başlangıç ve bitiş; sürüyorsa `end_ms` `NULL`. |
@@ -329,8 +331,8 @@ SQL = {
     lambda i: (T0 + i * 2000, i % 4 + 1, 1, 11.37 + i % 7, 0.83 + i % 3, 0.0, "connected", "ok", 0)),
   "game_flow": ("INSERT INTO game_flow (ts_ms, target_id, bytes_in, bytes_out, in_bps, out_bps, lastsnd_ms, minrtt_ms, delivery_bps) VALUES (?,?,?,?,?,?,?,?,?)",
     lambda i: (T0 + i * 2000, i % 10 + 1, 824982 + i * 900, 8337 + i * 90, 3600.5 + i % 97, 360.5 + i % 31, 25 + i % 400, 8.213, 2171136.5 + i)),
-  "host_samples": ("INSERT INTO host_samples (ts_ms, iface, cpu_psi, mem_psi, io_psi, rx_bps, tx_bps, rx_err, rx_drop, tx_err, tx_drop, game_cpu_pct, game_state, gpu_util_pct, gpu_temp_c, gpu_clock_mhz) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-    lambda i: (T0 + i * 10000, "wlan0", 1.37 + i % 5, 0.13, 0.27 + i % 3, 41234.5 + i, 9123.5 + i, 0, 0, 0, 0, 38.5 + i % 9, "S", 41.5 + i % 20, 52.5, 1650.5)),
+  "host_samples": ("INSERT INTO host_samples (ts_ms, iface, cpu_psi, mem_psi, io_psi, rx_bps, tx_bps, rx_err, rx_drop, tx_err, tx_drop, game_cpu_pct, game_state, gpu_util_pct, gpu_temp_c, gpu_clock_mhz, disk_busy_pct) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+    lambda i: (T0 + i * 10000, "wlan0", 1.37 + i % 5, 0.13, 0.27 + i % 3, 41234.5 + i, 9123.5 + i, 0, 0, 0, 0, 38.5 + i % 9, "S", 41.5 + i % 20, 52.5, 1650.5, 3.5 + i % 11)),
   "route_traces": ("INSERT INTO route_traces (ts_ms, label, host, warp, trigger, reached) VALUES (?,?,?,?,?,?)",
     lambda i: (T0 + i * 300000, "frankfurt", "mirror.fra10.de.leaseweb.net", "connected", "periodic", 1)),
   "route_hops": ("INSERT INTO route_hops (trace_id, hop, addr, rtt_ms, loss_pct) VALUES (?,?,?,?,?)",
@@ -418,7 +420,7 @@ CREATE TABLE game_flow (id INTEGER PRIMARY KEY, ts_ms INTEGER, target_id INTEGER
 CREATE INDEX idx_game_flow_ts ON game_flow (ts_ms);
 CREATE TABLE host_samples (id INTEGER PRIMARY KEY, ts_ms INTEGER, iface TEXT, cpu_psi REAL, mem_psi REAL, io_psi REAL,
   rx_bps REAL, tx_bps REAL, rx_err INTEGER, rx_drop INTEGER, tx_err INTEGER, tx_drop INTEGER, game_cpu_pct REAL,
-  game_state TEXT, gpu_util_pct REAL, gpu_temp_c REAL, gpu_clock_mhz REAL);
+  game_state TEXT, gpu_util_pct REAL, gpu_temp_c REAL, gpu_clock_mhz REAL, disk_busy_pct REAL);
 CREATE INDEX idx_host_samples_ts ON host_samples (ts_ms);
 CREATE TABLE alerts (id INTEGER PRIMARY KEY, layer TEXT NOT NULL, metric TEXT NOT NULL, key TEXT NOT NULL,
   level TEXT NOT NULL CHECK (level IN ('yellow','red')), start_ms INTEGER, end_ms INTEGER, start_local TEXT, end_local TEXT,

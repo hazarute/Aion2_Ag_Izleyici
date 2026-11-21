@@ -57,7 +57,8 @@ _MAIN_ALERT_KEY = "ana"
 _HOST_ALERT_KEY = "bilgisayar"
 _GPU_ALERT_KEY = "ekran kartı"
 _NIC_ALERT_FALLBACK_KEY = "ağ kartı"
-_HOST_PSI_METRICS = ("cpu_psi", "mem_psi", "io_psi")
+# io_psi ölçülür/kaydedilir ama uyarı açmaz (io_uring bekleyenleri şişirir); disk için disk_busy_pct.
+_HOST_ALERT_METRICS = ("cpu_psi", "mem_psi", "disk_busy_pct")
 
 
 @dataclass
@@ -572,7 +573,7 @@ class Monitor:
         self._db.insert_host_sample(sample)
         if self.alerts is None:
             return
-        for metric in _HOST_PSI_METRICS:
+        for metric in _HOST_ALERT_METRICS:
             self.alerts.observe(now_ms, "host", metric, _HOST_ALERT_KEY, getattr(sample, metric))
         if sample.gpu_temp_c is None:    # ekran kartı okunamıyor: açık uyarı bayat kalmasın
             self.alerts.close_key(now_ms, "host", "gpu_temp_c", _GPU_ALERT_KEY)

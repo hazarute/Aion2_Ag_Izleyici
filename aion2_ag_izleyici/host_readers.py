@@ -23,6 +23,9 @@ GPU_COMMAND = [
 ]
 
 _PSI_SOME_RE = re.compile(r"^some\s+avg10=(\d+(?:\.\d+)?)(?:\s|$)", re.MULTILINE)
+# Yalnız fiziksel diskler: loop, zram, ram, dm-*, md* alınmaz (sanal/bellek aygıtları).
+_DISK_NAME_RE = re.compile(r"nvme\d+n\d+|sd[a-z]+|vd[a-z]+|mmcblk\d+")
+_DISK_IO_TICKS_FIELD = 9      # /sys/block/<ad>/stat 10. alan: io_ticks (ms)
 _NIC_FILES = ("rx_bytes", "tx_bytes", "rx_errors", "rx_dropped", "tx_errors", "tx_dropped")
 
 
@@ -75,6 +78,29 @@ def parse_proc_stat(text: str) -> Optional[tuple[str, int]]:
         return None
 
 
+def read_disk_io_ticks(root: Path = Path("/sys/block")) -> dict[str, int]:
+    """Fiziksel disklerin io_ticks sayacı (ms); okunamayan aygıt listede olmaz. Liste her çağrıda yeniden okunur."""
+    try:
+        names = [entry.name for entry in root.iterdir()]
+    except OSError:
+        return {}
+    ticks: dict[str, int] = {}
+    for name in names:
+        if _DISK_NAME_RE.fullmatch(name) is None:
+            continue
+        text = _read_text(root / name / "stat")
+        if text is None:
+            continue
+        fields = text.split()
+        if len(fields) <= _DISK_IO_TICKS_FIELD:
+            continue
+        try:
+            ticks[name] = int(fields[_DISK_IO_TICKS_FIELD])
+        except ValueError:
+            continue
+    return ticks
+
+
 @dataclass(frozen=True)
 class GpuSample:
     util_pct: Optional[float]
@@ -125,6 +151,8 @@ class HostSample:
     gpu_util_pct: Optional[float]
     gpu_temp_c: Optional[float]
     gpu_clock_mhz: Optional[float]
+    # En meşgul fiziksel diskin son örnekten beri meşgul kaldığı süre yüzdesi (0-100).
+    disk_busy_pct: Optional[float] = None
 
 
 def _delta(current: int, previous: int) -> int:
@@ -137,6 +165,7 @@ class HostSampler:
         self,
         psi_root: Path = Path("/proc/pressure"),
         net_root: Path = Path("/sys/class/net"),
+        block_root: Path = Path("/sys/block"),
         proc_root: Path = Path("/proc"),
         gpu: Callable[[], Optional[GpuSample]] = read_gpu,
         iface: Callable[[], Optional[str]] = read_default_route_iface,
@@ -146,6 +175,7 @@ class HostSampler:
     ):
         self._psi_root = psi_root
         self._net_root = net_root
+        self._block_root = block_root
         self._proc_root = proc_root
         self._gpu = gpu
         self._iface = iface
@@ -156,6 +186,7 @@ class HostSampler:
         self._last_iface: Optional[str] = None
         self._last_nic: Optional[NicCounters] = None
         self._last_ticks: dict[int, int] = {}
+        self._last_disk_ticks: dict[str, int] = {}
         self._gpu_mono: Optional[float] = None
         self._gpu_sample: Optional[GpuSample] = None
 
@@ -184,6 +215,7 @@ class HostSampler:
                 tx_bps = _delta(nic.tx_bytes, previous_nic.tx_bytes) * 8 / elapsed
 
         game_cpu_pct, game_state = self._game(list(game_pids), elapsed)
+        disk_busy_pct = self._disk_busy(elapsed)
 
         if self._gpu_mono is None or now - self._gpu_mono >= GPU_INTERVAL_S:
             self._gpu_sample = self._gpu()
@@ -210,11 +242,23 @@ class HostSampler:
             gpu_util_pct=None if gpu is None else gpu.util_pct,
             gpu_temp_c=None if gpu is None else gpu.temp_c,
             gpu_clock_mhz=None if gpu is None else gpu.clock_mhz,
+            disk_busy_pct=disk_busy_pct,
         )
 
     def _psi(self, name: str) -> Optional[float]:
         text = _read_text(self._psi_root / name)
         return None if text is None else parse_psi(text)
+
+    def _disk_busy(self, elapsed: Optional[float]) -> Optional[float]:
+        """En meşgul diskin yüzdesi; önceki örnekte de görülen aygıtların io_ticks farkından, 100'e kırpılır."""
+        ticks = read_disk_io_ticks(self._block_root)
+        previous = self._last_disk_ticks
+        self._last_disk_ticks = ticks
+        common = [name for name in ticks if name in previous]
+        if elapsed is None or not common:
+            return None
+        busiest = max(_delta(ticks[name], previous[name]) for name in common)
+        return min(100.0, busiest / (elapsed * 1000) * 100)
 
     def _game(self, pids: list[int], elapsed: Optional[float]):
         """(CPU yüzdesi, ilk okunabilen pid'in durum harfi). Yüzde, önceki örnekte de görülen pid'lerin tik farkından."""

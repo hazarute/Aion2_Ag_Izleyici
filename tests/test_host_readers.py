@@ -15,6 +15,7 @@ from aion2_ag_izleyici.host_readers import (
     parse_proc_stat,
     parse_psi,
     read_gpu,
+    read_disk_io_ticks,
     read_nic_counters,
 )
 
@@ -37,7 +38,8 @@ class FakeEnv:
         self.psi = root / "pressure"
         self.net = root / "net"
         self.proc = root / "proc"
-        for d in (self.psi, self.net, self.proc):
+        self.block = root / "block"
+        for d in (self.psi, self.net, self.proc, self.block):
             d.mkdir()
         self.now = 100.0
         self.iface = "eno1"
@@ -57,6 +59,13 @@ class FakeEnv:
                             ("rx_dropped", rx_drop), ("tx_errors", tx_err), ("tx_dropped", tx_drop)):
             (stats / name).write_text(f"{value}\n", encoding="utf-8")
 
+    def set_disk(self, name, io_ticks):
+        """/sys/block/<ad>/stat: 11 alan, 10. alan io_ticks."""
+        d = self.block / name
+        d.mkdir(exist_ok=True)
+        fields = ["100", "0", "800", "50", "200", "0", "1600", "70", "0", str(io_ticks), "120"]
+        (d / "stat").write_text("   ".join(fields) + "\n", encoding="utf-8")
+
     def set_proc(self, pid, state, utime, stime=0, comm="Aion2 (x)"):
         d = self.proc / str(pid)
         d.mkdir(exist_ok=True)
@@ -67,7 +76,8 @@ class FakeEnv:
         return self.gpu_value
 
     def sampler(self):
-        return HostSampler(psi_root=self.psi, net_root=self.net, proc_root=self.proc,
+        return HostSampler(psi_root=self.psi, net_root=self.net, block_root=self.block,
+                           proc_root=self.proc,
                            gpu=self.gpu, iface=lambda: self.iface, mono=lambda: self.now,
                            clk_tck=100, ncpu=4)
 
@@ -133,6 +143,32 @@ class NicCountersTest(unittest.TestCase):
             self.assertIsNone(read_nic_counters("eno1", env.net))
             (env.net / "eno1" / "statistics" / "tx_dropped").write_text("x\n", encoding="utf-8")
             self.assertIsNone(read_nic_counters("eno1", env.net))
+
+
+class DiskIoTicksTest(unittest.TestCase):
+    def test_only_physical_disks_are_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            physical = ("nvme0n1", "nvme12n3", "sda", "sdab", "vda", "mmcblk0")
+            for i, name in enumerate(physical):
+                env.set_disk(name, 100 + i)
+            for name in ("loop0", "zram0", "ram0", "dm-0", "md0", "md127", "sr0", "nbd0",
+                         "sda1", "nvme0n1p1", "mmcblk0p1", "SDA", "xvda"):
+                env.set_disk(name, 999_999)
+            self.assertEqual(read_disk_io_ticks(env.block),
+                             {name: 100 + i for i, name in enumerate(physical)})
+
+    def test_unreadable_devices_are_skipped_and_missing_root_is_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = FakeEnv(tmp)
+            env.set_disk("sda", 10)
+            env.set_disk("sdb", 20)
+            (env.block / "sdb" / "stat").write_text("1 2 3\n", encoding="utf-8")   # kısa satır
+            env.set_disk("sdc", 30)
+            (env.block / "sdc" / "stat").write_text("1 2 3 4 5 6 7 8 9 x 11\n", encoding="utf-8")
+            (env.block / "sdd").mkdir()                                             # stat yok
+            self.assertEqual(read_disk_io_ticks(env.block), {"sda": 10})
+            self.assertEqual(read_disk_io_ticks(Path(tmp) / "yok"), {})
 
 
 class HostSamplerTest(unittest.TestCase):
@@ -234,6 +270,72 @@ class HostSamplerTest(unittest.TestCase):
         self.assertEqual(after.rx_bps, 100_000 * 8 / 10.0)
         self.assertEqual(after.rx_err, 2)
 
+    def test_disk_busy_first_sample_is_none_then_percent_of_elapsed(self):
+        env = self.env
+        env.set_disk("nvme0n1", 1_000)
+        env.set_disk("sda", 5_000)
+        env.set_disk("loop0", 0)
+        sampler = env.sampler()
+        self.assertIsNone(sampler.sample(1_000, []).disk_busy_pct)        # ilk örnek
+        env.now += 10.0
+        env.set_disk("nvme0n1", 1_000 + 2_500)      # 10 sn'de 2500 ms: %25
+        env.set_disk("sda", 5_000 + 4_000)          # 10 sn'de 4000 ms: %40 (en meşgul)
+        env.set_disk("loop0", 1_000_000)            # sayılmaz
+        self.assertEqual(sampler.sample(11_000, []).disk_busy_pct, 40.0)
+
+    def test_disk_busy_is_clamped_to_100(self):
+        env = self.env
+        env.set_disk("sda", 0)
+        sampler = env.sampler()
+        sampler.sample(1_000, [])
+        env.now += 10.0
+        env.set_disk("sda", 12_345)                 # süreden büyük artış
+        self.assertEqual(sampler.sample(11_000, []).disk_busy_pct, 100.0)
+
+    def test_disk_busy_counter_going_backwards_counts_as_zero_for_that_device(self):
+        env = self.env
+        env.set_disk("sda", 9_000)
+        env.set_disk("sdb", 100)
+        sampler = env.sampler()
+        sampler.sample(1_000, [])
+        env.now += 10.0
+        env.set_disk("sda", 50)                     # sayaç sıfırlandı
+        env.set_disk("sdb", 100 + 1_000)            # %10
+        self.assertEqual(sampler.sample(11_000, []).disk_busy_pct, 10.0)
+        env.now += 10.0
+        env.set_disk("sdb", 100)                    # tek aygıt da geri gitti
+        env.set_disk("sda", 10)
+        self.assertEqual(sampler.sample(21_000, []).disk_busy_pct, 0.0)
+
+    def test_disk_busy_none_when_no_device_or_no_elapsed_time(self):
+        env = self.env                              # hiç aygıt yok
+        sampler = env.sampler()
+        sampler.sample(1_000, [])
+        env.now += 10.0
+        self.assertIsNone(sampler.sample(11_000, []).disk_busy_pct)
+        env.set_disk("sda", 100)
+        env.now += 10.0
+        self.assertIsNone(sampler.sample(21_000, []).disk_busy_pct)       # önceki örnekte aygıt yoktu
+        env.set_disk("sda", 200)
+        self.assertIsNone(sampler.sample(21_500, []).disk_busy_pct)       # süre 0: ölçülemez
+        env.now += 10.0
+        env.set_disk("sda", 1_200)
+        self.assertEqual(sampler.sample(31_500, []).disk_busy_pct, 10.0)
+
+    def test_disk_list_is_reread_each_sample(self):
+        env = self.env
+        env.set_disk("sda", 0)
+        sampler = env.sampler()
+        sampler.sample(1_000, [])
+        env.now += 10.0
+        env.set_disk("sdb", 9_000)                  # yeni takılan disk: önceki yok, sayılmaz
+        env.set_disk("sda", 1_000)
+        self.assertEqual(sampler.sample(11_000, []).disk_busy_pct, 10.0)
+        env.now += 10.0
+        env.set_disk("sdb", 9_000 + 5_000)          # artık görülüyor
+        (env.block / "sda" / "stat").unlink()       # sda çıkarıldı
+        self.assertEqual(sampler.sample(21_000, []).disk_busy_pct, 50.0)
+
     def test_missing_files_give_none_not_error(self):
         env = self.env  # hiçbir dosya kurulmadı
         env.iface = None
@@ -241,8 +343,8 @@ class HostSamplerTest(unittest.TestCase):
         sampler = env.sampler()
         sample = sampler.sample(1_000, [999])
         self.assertIsNone(sample.iface)
-        for name in ("cpu_psi", "mem_psi", "io_psi", "rx_bps", "tx_bps", "game_cpu_pct",
-                     "game_state", "gpu_util_pct", "gpu_temp_c", "gpu_clock_mhz"):
+        for name in ("cpu_psi", "mem_psi", "io_psi", "disk_busy_pct", "rx_bps", "tx_bps",
+                     "game_cpu_pct", "game_state", "gpu_util_pct", "gpu_temp_c", "gpu_clock_mhz"):
             self.assertIsNone(getattr(sample, name), name)
         self.assertEqual((sample.rx_err, sample.rx_drop, sample.tx_err, sample.tx_drop), (0, 0, 0, 0))
         env.iface = "eno1"  # kart adı var ama sysfs yok
@@ -273,9 +375,11 @@ class HostSamplerTest(unittest.TestCase):
         env.set_psi(1.0, 2.0, 3.0)
         env.set_nic(rx=1_000, tx=1_000)
         env.set_proc(5, "S", 100)
+        env.set_disk("sda", 0)
         sampler = env.sampler()
         sampler.sample(1_000, [5])
         env.now += 10.0
+        env.set_disk("sda", 3_000)
         env.set_nic(rx=101_000, tx=51_000, rx_err=2)
         env.set_proc(5, "S", 200)
         sample = sampler.sample(11_000, [5])
@@ -284,8 +388,9 @@ class HostSamplerTest(unittest.TestCase):
         db.insert_host_sample(sample)
         row = db.conn.execute(
             "SELECT ts_ms, iface, cpu_psi, mem_psi, io_psi, rx_bps, tx_bps, rx_err, game_state, "
-            "gpu_util_pct FROM host_samples").fetchone()
-        self.assertEqual(tuple(row), (11_000, "eno1", 1.0, 2.0, 3.0, 80_000.0, 40_000.0, 2, "S", 35.0))
+            "gpu_util_pct, disk_busy_pct FROM host_samples").fetchone()
+        self.assertEqual(tuple(row), (11_000, "eno1", 1.0, 2.0, 3.0, 80_000.0, 40_000.0, 2, "S", 35.0,
+                                      30.0))
 
 
 if __name__ == "__main__":

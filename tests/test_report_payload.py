@@ -33,7 +33,8 @@ def _all_strings(obj):
 def _host_sample(ts, **kw):
     base = dict(ts_ms=ts, iface="enp5s0", cpu_psi=1.0, mem_psi=0.0, io_psi=0.0, rx_bps=1.0,
                 tx_bps=1.0, rx_err=0, rx_drop=0, tx_err=0, tx_drop=0, game_cpu_pct=10.0,
-                game_state="S", gpu_util_pct=10.0, gpu_temp_c=60.0, gpu_clock_mhz=1000.0)
+                game_state="S", gpu_util_pct=10.0, gpu_temp_c=60.0, gpu_clock_mhz=1000.0,
+                disk_busy_pct=5.0)
     base.update(kw)
     return NS(**base)
 
@@ -80,6 +81,18 @@ class PayloadStatsTest(PayloadTestBase):
         self.assertEqual(payload["sinirlar"]["main"]["latency_ms"], [80, 150])
         self.assertEqual(payload["sinirlar"]["paket"]["sessizlik_ms"], [1500, 3000])
         self.assertTrue(payload["saat"].startswith("20"))
+
+    def test_summary_has_disk_busy_pct_but_not_io_psi(self):
+        # io_psi ölçülüp kaydedilir ama rapor içeriğine girmez; yerine disk meşguliyeti girer.
+        self.db.insert_host_sample(_host_sample(HOUR + 20_000, io_psi=90.0, disk_busy_pct=96.0))
+        self.db.insert_host_sample(_host_sample(HOUR + 30_000, io_psi=90.0, disk_busy_pct=10.0))
+        payload = build_payload(self.db, HOUR, END)
+        host = payload["ozet"]["host"]
+        self.assertNotIn("io_psi", host)
+        self.assertEqual(host["disk_busy_pct"]["en_kotu"], 96.0)
+        self.assertEqual(host["disk_busy_pct"]["kirmizi_yuzde"], 50.0)
+        self.assertEqual(payload["sinirlar"]["host"]["disk_busy_pct"], [80, 95])
+        self.assertNotIn("io_psi", json.dumps(payload))
 
     def test_main_socket_flow_reaches_summary_and_windows_but_side_socket_does_not(self):
         from aion2_ag_izleyici.db import GameFlowRow

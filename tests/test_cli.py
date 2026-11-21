@@ -1643,8 +1643,8 @@ class DatabaseDocTest(unittest.TestCase):
         import tempfile
         from pathlib import Path
         from aion2_ag_izleyici.db import SCHEMA_VERSION, Database
-        self.assertEqual(SCHEMA_VERSION, 3)
-        self.assertIn("şu an `3`", self.text)
+        self.assertEqual(SCHEMA_VERSION, 4)
+        self.assertIn("şu an `4`", self.text)
         doc = self._doc_schema_connection()
         with tempfile.TemporaryDirectory() as tmp:
             db = Database(Path(tmp) / "izleyici.db")

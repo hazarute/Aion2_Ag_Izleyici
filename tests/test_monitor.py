@@ -1383,7 +1383,7 @@ class FakeHostSampler:
         values = dict(ts_ms=ts_ms, iface="eth0", cpu_psi=1.0, mem_psi=0.0, io_psi=0.0,
                       rx_bps=1000.0, tx_bps=500.0, rx_err=0, rx_drop=0, tx_err=0, tx_drop=0,
                       game_cpu_pct=10.0, game_state="S", gpu_util_pct=5.0, gpu_temp_c=50.0,
-                      gpu_clock_mhz=300.0)
+                      gpu_clock_mhz=300.0, disk_busy_pct=5.0)
         values.update(self.overrides)
         return HostSample(**values)
 
@@ -1646,6 +1646,25 @@ class MonitorHostFeedTest(MonitorFaz2TestBase):
             ("host", "gpu_temp_c", "ekran kartı"): ("red", 90.0),
             ("nic", "errors_per_min", "eth0"): ("red", 30.0),
         })
+
+    def test_io_psi_opens_no_alert_but_disk_busy_pct_does(self):
+        sampler = FakeHostSampler(io_psi=99.0, disk_busy_pct=96.0)
+        self.mon = self.make_monitor(sampler)
+        self.tick(2.0)
+        host = {(a["metric"], a["key"]): (a["level"], a["worst_value"])
+                for a in self.alerts("host")}
+        self.assertEqual(host, {("disk_busy_pct", "bilgisayar"): ("red", 96.0)})
+        self.assertEqual(self.alerts("host", "io_psi"), [])
+        # io_psi yine de kaydedilir (geçmişle karşılaştırma için).
+        row = self.db.conn.execute("SELECT io_psi, disk_busy_pct FROM host_samples").fetchone()
+        self.assertEqual(tuple(row), (99.0, 96.0))
+
+    def test_disk_busy_pct_yellow_between_80_and_95(self):
+        sampler = FakeHostSampler(disk_busy_pct=85.0)
+        self.mon = self.make_monitor(sampler)
+        self.tick(2.0)
+        [alert] = self.alerts("host", "disk_busy_pct")
+        self.assertEqual((alert["level"], alert["worst_value"]), ("yellow", 85.0))
 
     def test_nic_alert_closes_when_iface_changes(self):
         sampler = FakeHostSampler(rx_err=20)

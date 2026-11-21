@@ -187,8 +187,8 @@ Uygulamanın günlük dosyası (uygulamanın tuttuğu not defteri) ve çalışı
 
 | Kullanım | Faz 1 kayıtları (ölçümler) | Faz 2 ile eklenenler | Veritabanı toplamı |
 |---|---|---|---|
-| Oyun günde 24 saat açık (en kötü durum) | yaklaşık 453 MB | yaklaşık 298 MB | yaklaşık 751 MB |
-| Oyun günde 4 saat açık | yaklaşık 172 MB | yaklaşık 96 MB | yaklaşık 268 MB |
+| Oyun günde 24 saat açık (en kötü durum) | yaklaşık 453 MB | yaklaşık 299 MB | yaklaşık 752 MB |
+| Oyun günde 4 saat açık | yaklaşık 172 MB | yaklaşık 96 MB | yaklaşık 269 MB |
 
 Faz 2 ile eklenenler: oyun bağlantılarının veri akışı kayıtları (en büyük kalem), bilgisayarın kendi durumu, yol takibi ve yapay zekâ raporları. Oyun kapalıyken yalnızca router, internet ve Discord ölçüldüğü için büyüme çok yavaştır.
 

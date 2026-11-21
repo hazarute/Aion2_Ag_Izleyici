@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterable, Iterator, Optional, Sequence
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 log = logging.getLogger("aion2_ag_izleyici")
 
@@ -103,6 +103,11 @@ _FAZ2_STATEMENTS = (
     "FROM route_hops h JOIN route_traces t ON t.id = h.trace_id",
 )
 
+# Sürüm 4'te eklenenler: bilgisayar örneğine gerçek disk meşguliyeti (yalnızca ekleme).
+_V4_STATEMENTS = (
+    "ALTER TABLE host_samples ADD COLUMN disk_busy_pct REAL",
+)
+
 _MEASUREMENT_COLUMNS = (
     "ts_ms, target_id, ok, rtt_ms, jitter_ms, loss_pct, warp, tier, idle, "
     "rttvar_ms, retrans_total, data_segs_out, lastrcv_ms"
@@ -143,7 +148,8 @@ _GAME_FLOW_FIELDS = ("ts_ms", "target_id", "bytes_in", "bytes_out", "in_bps", "o
                      "lastsnd_ms", "minrtt_ms", "delivery_bps")
 _HOST_SAMPLE_FIELDS = ("ts_ms", "iface", "cpu_psi", "mem_psi", "io_psi", "rx_bps", "tx_bps",
                        "rx_err", "rx_drop", "tx_err", "tx_drop", "game_cpu_pct", "game_state",
-                       "gpu_util_pct", "gpu_temp_c", "gpu_clock_mhz")
+                       "gpu_util_pct", "gpu_temp_c", "gpu_clock_mhz", "disk_busy_pct")
+_HOST_SAMPLE_FIELDS_V3 = _HOST_SAMPLE_FIELDS[:-1]      # disk_busy_pct sütunu yokken
 
 
 def _local_iso(ms: int) -> str:
@@ -252,6 +258,7 @@ class Database:
         self.last_purge_faz2 = 0
         self.diagnostics_enabled = True
         self.faz2_enabled = True
+        self.disk_busy_enabled = True     # False: şema sürüm 3'te kaldı, disk_busy_pct sütunu yok
         self.conn = sqlite3.connect(str(path), check_same_thread=False)
         try:
             with self._lock:
@@ -261,7 +268,7 @@ class Database:
             raise
 
     def _prepare(self) -> None:
-        """Sürümü okur; gerekirse (v1 / v2 ise) sürüm başına yedekleyip adım adım v3'e geçirir."""
+        """Sürümü okur; gerekirse (v1 / v2 / v3 ise) sürüm başına yedekleyip adım adım v4'e geçirir."""
         version = self.conn.execute("PRAGMA user_version").fetchone()[0]
         if version > SCHEMA_VERSION:
             raise DatabaseVersionError(
@@ -274,7 +281,7 @@ class Database:
         if version == 0 and has_data:
             version = 1          # sürüm yazılmamış ama eski tablolar var: v1 gibi ele alınır
         backed_up = True
-        if version in (1, 2):
+        if version in (1, 2, 3):
             # Hiçbir şeyi değiştirmeden önce tutarlı yedek; olmazsa şema değişmez.
             backed_up = self._backup_before_migration(version)
         self.conn.execute("PRAGMA journal_mode=WAL")
@@ -289,11 +296,17 @@ class Database:
                 self.diagnostics_enabled = False
                 self.faz2_enabled = False
         if version == 2:
-            if backed_up:
-                self._migrate_v2_to_v3()
+            if backed_up and self._migrate_v2_to_v3():
+                version = 3
+                backed_up = self._backup_before_migration(3)    # v3 → v4 için ayrı yedek
             else:
                 self.faz2_enabled = False
-        # version == 3: şema zaten güncel
+        if version == 3:
+            if backed_up:
+                self._migrate_v3_to_v4()
+            else:
+                self.disk_busy_enabled = False
+        # version == 4: şema zaten güncel
 
     def _backup_before_migration(self, from_version: int) -> bool:
         try:
@@ -320,7 +333,8 @@ class Database:
     def _create_fresh(self) -> None:
         statements = [part.strip() for part in _SCHEMA.split(";") if part.strip()]
         self._in_transaction(
-            statements + list(_DIAG_STATEMENTS) + list(_FAZ2_STATEMENTS), SCHEMA_VERSION)
+            statements + list(_DIAG_STATEMENTS) + list(_FAZ2_STATEMENTS) + list(_V4_STATEMENTS),
+            SCHEMA_VERSION)
 
     def _migrate_v1_to_v2(self) -> bool:
         try:
@@ -339,6 +353,16 @@ class Database:
             log.exception("Veritabanı sürüm 3'e geçirilemedi; sürüm 2'de kaldı, genişletilmiş "
                           "ölçüm, uyarı, yol takibi ve rapor özellikleri devre dışı (ölçüm, "
                           "olaylar ve tanılar çalışmaya devam eder)")
+            return False
+        return True
+
+    def _migrate_v3_to_v4(self) -> bool:
+        try:
+            self._in_transaction(_V4_STATEMENTS, 4)
+        except Exception:
+            self.disk_busy_enabled = False
+            log.exception("Veritabanı sürüm 4'e geçirilemedi; sürüm 3'te kaldı, disk meşguliyeti "
+                          "kaydedilmiyor (diğer ölçüm ve uyarılar çalışmaya devam eder)")
             return False
         return True
 
@@ -630,21 +654,27 @@ class Database:
     def insert_host_sample(self, s) -> None:
         """`s` bir HostSample'dır; yalnızca alan adları okunur (sütun adlarıyla aynı)."""
         self._require_faz2()
-        values = tuple(getattr(s, name) for name in _HOST_SAMPLE_FIELDS)
+        fields = _HOST_SAMPLE_FIELDS if self.disk_busy_enabled else _HOST_SAMPLE_FIELDS_V3
+        values = tuple(getattr(s, name) for name in fields)
         with self._lock, self.conn:
             self.conn.execute(
-                f"INSERT INTO host_samples ({', '.join(_HOST_SAMPLE_FIELDS)}) "
-                f"VALUES ({', '.join('?' * len(_HOST_SAMPLE_FIELDS))})", values)
+                f"INSERT INTO host_samples ({', '.join(fields)}) "
+                f"VALUES ({', '.join('?' * len(fields))})", values)
 
     def host_samples_between(self, from_ms: int, to_ms: int) -> list[dict]:
         """[from_ms, to_ms] içindeki bilgisayar örnekleri, eskiden yeniye (sütun adlarıyla)."""
         if not self.faz2_enabled:
             return []
+        fields = _HOST_SAMPLE_FIELDS if self.disk_busy_enabled else _HOST_SAMPLE_FIELDS_V3
         with self._lock:
             cur = self.conn.execute(
-                f"SELECT {', '.join(_HOST_SAMPLE_FIELDS)} FROM host_samples "
+                f"SELECT {', '.join(fields)} FROM host_samples "
                 "WHERE ts_ms BETWEEN ? AND ? ORDER BY ts_ms, id", (from_ms, to_ms))
-            return _dicts(cur)
+            rows = _dicts(cur)
+        if not self.disk_busy_enabled:
+            for row in rows:              # sütun yok: çağıranlar anahtarı hep bulsun
+                row["disk_busy_pct"] = None
+        return rows
 
     # uyarılar
 
