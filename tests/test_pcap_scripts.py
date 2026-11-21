@@ -14,16 +14,17 @@ EXECSTART = ('ExecStart=/usr/bin/tcpdump -i any -n -p -s 96 -U -Z ${KULLANICI} -
              'and not port 123 and not port 5353 and not port 2408)"')
 UNIT_LINES = (
     "[Unit]",
-    "Description=Aion 2 Ağ İzleyici paket başlığı kaydı (yalnız başlık, dönen 20x10 MB)",
+    "Description=Aion 2 Ağ İzleyici paket başlığı kaydı (yalnız başlık, bellekte dönen 20x10 MB)",
     "After=network-online.target",
-    "StartLimitIntervalSec=300",   # brief'e bilinçli ek: kaybolan ring klasörü sonsuz yeniden başlatma döngüsü yapmasın
+    "StartLimitIntervalSec=300",   # sürekli çöken servis sonsuz yeniden başlatma döngüsü yapmasın
     "StartLimitBurst=5",
     "[Service]",
+    "ExecStartPre=+/usr/bin/install -d -o ${KULLANICI} -g ${GRUP} -m 0700 ${RING_DIR}",
     EXECSTART,
     "Restart=on-failure",
     "RestartSec=10",
     "ProtectSystem=strict",
-    "ReadWritePaths=${RING_DIR}",
+    "ReadWritePaths=-${RING_DIR}",
     "PrivateTmp=yes",
     "[Install]",
     "WantedBy=multi-user.target",
@@ -85,33 +86,27 @@ class InstallScriptTest(unittest.TestCase):
         positions = [text.index("\n" + line + "\n") for line in UNIT_LINES]
         self.assertEqual(positions, sorted(positions))
 
-    def test_ring_dir_resolution_and_permissions(self):
+    def test_ring_lives_in_ram_and_matches_the_app_path(self):
+        from aion2_ag_izleyici import paths
         text = self.text
-        self.assertIn("getent passwd", text)
-        self.assertIn('${XDG_STATE_HOME:-', text)
-        self.assertIn(".local/state", text)
-        self.assertIn("aion2-ag-izleyici/pcap/ring", text)
-        self.assertIn("chmod 700", text)
-        # klasör kullanıcının kendisi tarafından açılır: üst klasörler de kullanıcının olur
-        self.assertIn("runuser -u", text)
+        self.assertIn(f'RING_DIR="{paths.PCAP_RING_DIR}"', text)
+        self.assertEqual(str(paths.PCAP_RING_DIR), "/run/aion2-paket-kaydi")
+        self.assertNotIn("XDG_STATE_HOME", text)
+        # systemd'nin RuntimeDirectory'si klasörü her başlatmada root'a geri verir: kullanılmaz
+        self.assertNotRegex(text, r"(?m)^RuntimeDirectory")
+        self.assertIn('GRUP="$(id -gn "$KULLANICI")"', text)
+        # başarı denetimi kullanıcının gözünden yapılır (okuyamıyorsa "çalışıyor" denmez)
+        self.assertIn('runuser -u "$KULLANICI" -- find "$RING_DIR"', text)
+        self.assertIn("SSD'ye yazılmaz", text)
 
-    def test_root_never_follows_user_controlled_symlinks(self):
+    def test_old_ssd_ring_is_removed_as_the_user_without_following_symlinks(self):
         text = self.text
-        # izin ve sahiplik denetimi kullanıcı olarak yapılır, root olarak değil
-        self.assertIn('runuser -u "$KULLANICI" -- chmod 700 "$RING_DIR"', text)
-        self.assertNotRegex(text, r"(?m)^\s*chmod 700")
-        # yoldaki her parça için sembolik bağ denetimi; bulunursa kurulum durur
-        self.assertIn('[ -L "$CURRENT" ]', text)
-        self.assertIn("sembolik bağ", text)
-        self.assertLess(text.index('[ -L "$CURRENT" ]'), text.index("mkdir -p"))
-        # klasör açıldıktan sonra sahibi kullanıcı değilse durur
-        self.assertIn('stat -c %U -- "$RING_DIR"', text)
-        self.assertLess(text.index('stat -c %U -- "$RING_DIR"'), text.index("chmod 700"))
-
-    def test_prints_ring_path_and_sudo_e_hint(self):
-        self.assertIn('echo "Kayıt klasörü: $RING_DIR"', self.text)
-        self.assertIn("sudo -E bash scripts/paket-kaydi-kur.sh", self.text)
-        self.assertIn("XDG_STATE_HOME", self.text)
+        self.assertIn('OLD_RING_DIR="$HOME_DIR/.local/state/aion2-ag-izleyici/pcap/ring"', text)
+        self.assertIn('[ ! -L "$OLD_RING_DIR" ]', text)
+        self.assertIn('runuser -u "$KULLANICI" -- rm -rf -- "$OLD_RING_DIR"', text)
+        self.assertNotRegex(text, r"(?m)^\s*rm -rf")
+        # eski klasör, servis yeni yere geçtikten SONRA silinir
+        self.assertLess(text.index("systemctl enable --now"), text.index('rm -rf -- "$OLD_RING_DIR"'))
 
     def test_enables_service_and_reports_success(self):
         text = self.text
@@ -159,8 +154,13 @@ class UninstallScriptTest(unittest.TestCase):
         self.assertIn('stat -c %U -- "$RING_DIR"', text)
         self.assertIn('[ "$OWNER" = "root" ]', text)
         self.assertIn('runuser -u "$OWNER" -- rm -rf -- "$RING_DIR"', text)
-        # root olarak doğrudan rm -rf yok
-        self.assertNotRegex(text, r"(?m)^\s*rm -rf")
+        # root olarak doğrudan rm -rf yalnız root'a ait /run altındaki kendi klasörü için
+        self.assertEqual(re.findall(r"(?m)^\s*rm -rf.*$", text),
+                         ["  rm -rf -- /run/aion2-paket-kaydi"])
+        self.assertIn("[ ! -L /run/aion2-paket-kaydi ]", text)
+        # bellekteki kayıt, servis durdurulduktan SONRA silinir
+        self.assertLess(text.index("systemctl disable --now"),
+                        text.index("rm -rf -- /run/aion2-paket-kaydi"))
         self.assertIn("sembolik bağ", text)
 
     def test_unit_is_removed_before_daemon_reload_and_ring_last(self):

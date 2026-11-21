@@ -33,11 +33,16 @@ def db_path() -> Path:
     return data_dir() / "izleyici.db"
 
 
+# Paket kaydı servisinin dönen arabelleği bellekte (/run tmpfs) durur; SSD'ye sürekli yazılmasın
+# diye. scripts/paket-kaydi-kur.sh'deki RING_DIR ile aynı olmalı.
+PCAP_RING_DIR = Path("/run/aion2-paket-kaydi")
+
+
 def pcap_ring_dir() -> Path:
-    """Paket kaydı servisinin dönen arabellek klasörü. Uygulama oluşturmaz: klasörü kurulum
-    betiği kullanıcı olarak (runuser ile, sahibi kullanıcı, izin 700) açar; yoksa paket kaydı
-    kurulu sayılmaz."""
-    return state_dir() / "pcap" / "ring"
+    """Paket kaydı servisinin dönen arabellek klasörü. Uygulama oluşturmaz: klasörü servis her
+    başlarken açar (sahibi kullanıcı, izin 700); yoksa paket kaydı kurulu sayılmaz. Servis
+    durduğunda klasör kalabilir; o zaman eski dosyalar yüzünden servis çalışmıyor sayılır."""
+    return PCAP_RING_DIR
 
 
 def pcap_saved_dir() -> Path:
