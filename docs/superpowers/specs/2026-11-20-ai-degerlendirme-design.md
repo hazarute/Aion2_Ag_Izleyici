@@ -91,7 +91,7 @@ Kullanıcı A'yı ("1 saat arayla sarı/kırmızı anların tüm ağ verileri") 
 
 ### İstenen cevap (yapılandırılmış, JSON)
 
-- Genel durum: iyi / dikkat / kötü ve 2-3 cümlelik sade Türkçe özet.
+- Genel durum: iyi / dikkat / kötü ve 2-3 cümlelik sade özet (2026-11-21'den beri talimat ve rapor metni İngilizce; ücretsiz modeller İngilizceyi daha güvenilir izliyor).
 - Her sorunlu an için: en olası sebep (ev ağı, internet sağlayıcı, WARP, oyun sunucusu/yolu, bilgisayar, belirsiz), güven (düşük/orta/yüksek), dayandığı kanıt.
 - Geliştirme notları: eksik görülen ölçüm, yanlış alarm şüphesi olan sınır, sınır önerisi (yalnız öneri).
 - Geçersiz JSON veya alan eksikse cevap "geçersiz" sayılır ve zincirdeki sonraki servis denenir.

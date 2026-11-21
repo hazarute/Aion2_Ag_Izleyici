@@ -613,7 +613,7 @@ class SecretTests(unittest.TestCase):
         for field_name in ("yan_sicramalar", "ana_baglanti", "genel_durum_kurali", "silence_ms",
                            "disk_busy_pct", "connected", "tcp_stall_udp_ok", "main_reconnect"):
             self.assertIn(field_name, p, field_name)
-        self.assertIn("Türkçe yaz", p)
+        self.assertIn("Write all text fields in English", p)
 
 
 if __name__ == "__main__":

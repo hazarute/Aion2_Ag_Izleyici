@@ -465,8 +465,8 @@ def _moments(db, hour_start: int, hour_end: int, targets: list[dict],
 
 # --- yan sıçramalar ve genel durum ---------------------------------------------------------
 
-SIDE_NOTE = ("Ana oyun bağlantısı aynı anda sağlıklıydı; yan bağlantılar az veri taşıdığı için "
-             "gecikme ölçüsü kendiliğinden sıçrayabilir.")
+SIDE_NOTE = ("The main game connection was healthy at the same time; secondary connections carry "
+             "little data, so their latency measurement can spike on its own.")
 
 
 def _main_state(series: _Series, start_ms: int, duration_s: int) -> str:
@@ -517,12 +517,12 @@ def _split_side_moments(moments: list[dict], series: _Series) -> tuple[list[dict
 
 
 _STATUS_RULE = (
-    f"Ana bağlantı, router, internet, ana bağlantıyı etkileyen yan sıçramalar ve tanılardaki "
-    f"kırmızı anlar, aralarında en çok {STATUS_MERGE_GAP_MS // 1000} sn boşluk olanlar tek "
-    f"bölüm sayılarak birleştirilir; kırmızı bölümlerin toplam süresi {STATUS_DURATION_S} sn ya "
-    f"da sayısı {STATUS_RED_COUNT} veya üstüyse kötü; bu katmanlarda en az bir kırmızı an, "
-    f"birleştirilmiş sarı sürenin toplamı {STATUS_DURATION_S} sn ya da bilgisayar, ağ kartı veya "
-    f"yol takibinde kırmızı an varsa dikkat; aksi halde iyi.")
+    f"Red moments on the main connection, router, internet, secondary spikes that affected the "
+    f"main connection, and diagnoses are merged into one episode when at most "
+    f"{STATUS_MERGE_GAP_MS // 1000} s apart; kotu (bad) if red episodes total {STATUS_DURATION_S} s "
+    f"or more, or number {STATUS_RED_COUNT} or more; dikkat (warning) if these layers have at "
+    f"least one red moment, merged yellow time totals {STATUS_DURATION_S} s or more, or the computer, "
+    f"network card or route trace has a red moment; otherwise iyi (good).")
 
 
 def _merged_episodes(moments: list[dict], hour_start_ms: int,
