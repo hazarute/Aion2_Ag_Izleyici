@@ -604,6 +604,17 @@ class SecretTests(unittest.TestCase):
                      "oyun_sunucusu_yolu", "bilgisayar", "orta", "yuksek"):
             self.assertIn(enum, p)
 
+    def test_system_prompt_explains_payload_fields_and_layers(self):
+        from aion2_ag_izleyici.thresholds import LAYER_THRESHOLDS
+        p = ai_client.SYSTEM_PROMPT
+        layers = {layer for layer, _metric in LAYER_THRESHOLDS} | {"yan", "akis", "tani"}
+        for name in sorted(layers):
+            self.assertIn(f'\"{name}\"', p, name)
+        for field_name in ("yan_sicramalar", "ana_baglanti", "genel_durum_kurali", "silence_ms",
+                           "disk_busy_pct", "connected", "tcp_stall_udp_ok", "main_reconnect"):
+            self.assertIn(field_name, p, field_name)
+        self.assertIn("Türkçe yaz", p)
+
 
 if __name__ == "__main__":
     unittest.main()
