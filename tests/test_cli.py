@@ -374,7 +374,10 @@ class BackgroundThreadsTest(CliTestBase):
         patches = [mock.patch.object(cli, "RouteTracer", _FakeTracer),
                    mock.patch.object(cli, "Reporter", _FakeReporter),
                    mock.patch.object(cli.Monitor, "is_running", return_value=True),
-                   mock.patch.object(cli.Monitor, "add_red_listener", autospec=True)]
+                   mock.patch.object(cli.Monitor, "add_red_listener", autospec=True),
+                   # gerçek /run/aion2-paket-kaydi bu makinede var olabilir: var olmayan bir yol
+                   mock.patch.object(cli, "pcap_ring_dir",
+                                     return_value=Path(self._tmp.name) / "halka-yok")]
         mocks = [p.start() for p in patches]
         for p in patches:
             self.addCleanup(p.stop)
