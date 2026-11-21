@@ -321,7 +321,14 @@ _HOST_METRICS = ("cpu_psi", "mem_psi", "disk_busy_pct", "gpu_temp_c",
 
 
 def _collect_series(measurements, host_rows, targets_by_id, flow_rows=()) -> tuple:
+    """Katman serileri, oyun dakikaları, WARP satırları ve internet hedefi başına seriler.
+
+    Yeni ana soketin geçiş süresindeki satırlar (kademe "unknown") ana bağlantı serilerine
+    girmez: karakter/sunucu geçişindeki sessizlik donma değildir ve `main_reconnect` tanısı
+    olarak zaten anlardadır."""
     series = _Series()
+    per_target = _Series()              # (hedef kimliği, ölçüm): internet tek hedef ayrımı için
+    grace = _Series()                   # ana soket geçiş satırlarının zamanları (yan anlar için)
     game_minutes: set[int] = set()
     warp_rows: list[tuple[int, str]] = []
     for row in measurements:
@@ -334,6 +341,9 @@ def _collect_series(measurements, host_rows, targets_by_id, flow_rows=()) -> tup
         if target["kind"] == "game":
             game_minutes.add(ts // 60_000)
         if layer == "main":
+            if row["tier"] == "unknown":
+                grace.add("main", "gecis", ts, 1)
+                continue
             series.add("main", "silence_ms", ts, row["lastrcv_ms"])
         elif layer not in ("router", "internet") or target["source"] != "default":
             continue
@@ -342,6 +352,9 @@ def _collect_series(measurements, host_rows, targets_by_id, flow_rows=()) -> tup
         series.add(layer, "latency_ms", ts, row["rtt_ms"])
         series.add(layer, "jitter_ms", ts, row["jitter_ms"])
         series.add(layer, "loss_pct", ts, row["loss_pct"])
+        if layer == "internet":
+            per_target.add(row["target_id"], "latency_ms", ts, row["rtt_ms"])
+            per_target.add(row["target_id"], "loss_pct", ts, row["loss_pct"])
     for row in flow_rows:          # yalnız ana soketin akışı; yan soketler özete girmez
         target = targets_by_id.get(row["target_id"])
         if target is None or _layer_of(target) != "main":
@@ -361,7 +374,9 @@ def _collect_series(measurements, host_rows, targets_by_id, flow_rows=()) -> tup
             series.add("nic", "errors_per_min", ts, errors * 60_000 / elapsed_ms)
         previous_ts = ts
     series.finish()
-    return series, game_minutes, warp_rows
+    per_target.finish()
+    grace.finish()
+    return series, game_minutes, warp_rows, per_target, grace
 
 
 def _warp_summary(warp_rows, hour_start: int, hour_end: int) -> dict:
@@ -405,10 +420,10 @@ def _moments(db, hour_start: int, hour_end: int, targets: list[dict],
     by_name = {t["name"]: t["id"] for t in targets}
     found = []
 
-    def target_label(layer: str, key, target_id):
+    def target_id_of(layer: str, key, target_id):
         if target_id is None and layer in ("router", "internet", "main"):
             target_id = by_name.get(key)
-        return labels.get(target_id)
+        return target_id
 
     def duration(start, end):
         return max(0, int(((hour_end if end is None else min(end, hour_end)) - start) / 1000))
@@ -417,9 +432,11 @@ def _moments(db, hour_start: int, hour_end: int, targets: list[dict],
         item = {"kaynak": "uyari", "katman": a["layer"], "metrik": a["metric"],
                 "seviye": _EVENT_LEVELS.get(a["level"], a["level"]), "start": a["start_ms"],
                 "end": a["end_ms"], "en_kotu": _num(a["worst_value"])}
+        resolved = target_id_of(a["layer"], a["key"], a["target_id"])
+        item["_target_id"] = resolved
         item["hedef"] = ("ana" if a["layer"] == "main" else
                          "ag_karti" if a["layer"] == "nic" else
-                         target_label(a["layer"], a["key"], a["target_id"]) or a["key"])
+                         labels.get(resolved) or a["key"])
         if a["detail"] and a["layer"] == "route":
             item["ayrinti"] = a["detail"]
         found.append(item)
@@ -428,7 +445,8 @@ def _moments(db, hour_start: int, hour_end: int, targets: list[dict],
         layer = _layer_of(target) if target is not None else None
         item = {"kaynak": "olay", "katman": layer or "bilinmeyen", "metrik": e["metric"],
                 "seviye": _EVENT_LEVELS.get(e["level"], e["level"]), "start": e["start_ms"],
-                "end": e["end_ms"], "en_kotu": _num(e["worst_value"])}
+                "end": e["end_ms"], "en_kotu": _num(e["worst_value"]),
+                "_target_id": e["target_id"]}
         if layer is not None:
             item["hedef"] = labels.get(e["target_id"])
         if e["detail"]:
@@ -455,7 +473,8 @@ def _moments(db, hour_start: int, hour_end: int, targets: list[dict],
         moment = {"kaynak": m["kaynak"], "katman": m["katman"], "metrik": m["metrik"],
                   "seviye": m["seviye"], "baslangic": _iso(m["start"]),
                   "sure_sn": duration(m["start"], m["end"]), "en_kotu": m["en_kotu"],
-                  "_anchor": min(max(m["start"], hour_start), hour_end), "_start": m["start"]}
+                  "_anchor": min(max(m["start"], hour_start), hour_end), "_start": m["start"],
+                  "_target_id": m.get("_target_id")}
         for optional in ("hedef", "ayrinti", "kanit"):
             if m.get(optional) is not None:
                 moment[optional] = _cut(masker.scrub(m[optional])) if optional == "ayrinti" else m[optional]
@@ -469,16 +488,21 @@ SIDE_NOTE = ("The main game connection was healthy at the same time; secondary c
              "little data, so their latency measurement can spike on its own.")
 
 
-def _main_state(series: _Series, start_ms: int, duration_s: int) -> str:
-    """Yan olayın ±5 sn penceresinde ana bağlantı: 'etkilenmedi' | 'etkilendi' | 'olcum_yok'."""
+def _main_state(series: _Series, start_ms: int, duration_s: int,
+                grace: Optional[_Series] = None) -> str:
+    """Yan olayın ±5 sn penceresinde ana bağlantı: 'etkilenmedi' | 'etkilendi' | 'gecis' |
+    'olcum_yok'. 'gecis': pencerede ana ölçüm yok ama ana soket geçiş süresindeydi
+    (karakter/sunucu değişimi)."""
     lo = start_ms - SIDE_CHECK_MARGIN_MS
     hi = start_ms + duration_s * 1000 + SIDE_CHECK_MARGIN_MS + 1      # bitiş dahil
 
-    def values(key):
-        return series.values_between(key, lo, hi) if key in series.keys() else []
+    def values(key, source=series):
+        return source.values_between(key, lo, hi) if key in source.keys() else []
 
     latency = values(("main", "latency_ms"))
     if not latency:
+        if grace is not None and values(("main", "gecis"), grace):
+            return "gecis"
         return "olcum_yok"
     silence = values(("main", "silence_ms"))
     if (max(latency) < LAYER_THRESHOLDS[("main", "latency_ms")][0]
@@ -487,17 +511,23 @@ def _main_state(series: _Series, start_ms: int, duration_s: int) -> str:
     return "etkilendi"
 
 
-def _split_side_moments(moments: list[dict], series: _Series) -> tuple[list[dict], dict]:
-    """Ana bağlantı etkilenmeden olan yan sıçramaları anlardan çıkarıp tek özette toplar.
+def _split_side_moments(moments: list[dict], series: _Series,
+                        grace: Optional[_Series] = None) -> tuple[list[dict], dict]:
+    """Ana bağlantı etkilenmeden ya da ana soket geçişi sırasında olan yan sıçramaları
+    anlardan çıkarıp tek özette toplar.
 
     Kalan yan anlar `ana_baglanti` alanı alır. İçsel `_start` anahtarı genel durum hesabı için
     kalır; `build_payload` içerikten önce atar."""
     kept: list[dict] = []
     dropped: list[dict] = []
+    during_switch = 0
     for moment in moments:
         start = moment["_start"]
         if moment["kaynak"] == "olay" and moment["katman"] == "yan":
-            state = _main_state(series, start, moment["sure_sn"])
+            state = _main_state(series, start, moment["sure_sn"], grace)
+            if state == "gecis":
+                during_switch += 1
+                continue
             if state == "etkilenmedi":
                 dropped.append(moment)
                 continue
@@ -509,6 +539,7 @@ def _split_side_moments(moments: list[dict], series: _Series) -> tuple[list[dict
     latencies = [m["en_kotu"] for m in dropped
                  if m["metrik"] == "latency_ms" and m["en_kotu"] is not None]
     summary = {"ana_etkilenmedi": len(dropped),
+               "gecis_sirasinda": during_switch,
                "hedef_sayisi": len({m["hedef"] for m in dropped if m.get("hedef")}),
                "metrikler": dict(sorted(metrics.items(), key=lambda kv: (-kv[1], kv[0]))),
                "en_kotu_gecikme_ms": max(latencies) if latencies else None,
@@ -516,8 +547,87 @@ def _split_side_moments(moments: list[dict], series: _Series) -> tuple[list[dict
     return kept, summary
 
 
+INTERNET_SINGLE_NOTE = (
+    "Only this target degraded while the other internet targets were normal; most likely a "
+    "problem of that target or the path to it, not a general connection problem.")
+
+
+OTHER_AFFECTED_SHARE = 0.2     # diğer hedefin penceredeki örneklerinin en az bu payı kötü olmalı
+
+
+def _other_internet_state(per_target: _Series, target_id, start_ms: int, duration_s: int) -> str:
+    """İnternet anının ±5 sn penceresinde DİĞER internet hedefleri: 'normal' | 'etkilendi' |
+    'olcum_yok'.
+
+    Bir örnek, sarı eşiğe ulaşır VE hedefin kendi normalini en az sarı eşik kadar aşarsa kötü
+    sayılır. Normal, pencereden önceki 24 saatten alınır (ölçüm yoksa 0): gecikmede ortanca,
+    kayıpta 95. yüzdelik (kayıp çoğu zaman 0'dır; aralıklı kayıplı bir hedefin ortancası 0 kalır
+    ve tek başarısız deneme ~40 sn %5 görünür), en çok kırmızı kayıp eşiği (yoksa kötü bir
+    günün ardından normal %100 olur ve hedefin tamamen kopması 24 saat görünmez). Hedef, penceredeki örneklerinin en az
+    OTHER_AFFECTED_SHARE payı (aşağı yuvarlanır, en az 1 örnek) kötüyse 'etkilendi' yapar; uzun bir pencerede tek
+    bir gürültü örneği yetmez. Böylece saatlerce kötü seyreden bir hedef başka bir hedefin tekil
+    sıçramasını "birlikte bozuldu" göstermez; normal 24 saatten alındığı için uzun süren ortak bir
+    arıza da kendini normalleştiremez."""
+    end_ms = start_ms + duration_s * 1000
+    lo = start_ms - SIDE_CHECK_MARGIN_MS
+    hi = end_ms + SIDE_CHECK_MARGIN_MS + 1      # bitiş dahil
+    limits = {"latency_ms": LAYER_THRESHOLDS[("internet", "latency_ms")][0],
+              "loss_pct": LAYER_THRESHOLDS[("internet", "loss_pct")][0]}
+    measured = False
+    for key in per_target.keys():
+        other, metric = key
+        if other == target_id:
+            continue
+        values = per_target.values_between(key, lo, hi)
+        if not values:
+            continue
+        measured = True
+        limit = limits[metric]
+        if max(values) < limit:
+            continue
+        history = sorted(per_target.values_between(key, start_ms - DAY_MS, lo))   # pencere hariç
+        if not history:
+            baseline = 0.0
+        elif metric == "loss_pct":     # tavan: kötü bir günden sonra %100'e oturup susmasın
+            baseline = min(_p95(history), LAYER_THRESHOLDS[("internet", "loss_pct")][1])
+        else:
+            baseline = statistics.median(history)
+        bad = sum(1 for v in values if v >= limit and v - baseline >= limit)
+        if bad >= max(1, math.floor(OTHER_AFFECTED_SHARE * len(values))):
+            return "etkilendi"
+    return "normal" if measured else "olcum_yok"
+
+
+def _split_internet_moments(moments: list[dict], per_target: _Series) -> tuple[list[dict], dict]:
+    """Yalnız tek internet hedefinde görülen (diğer hedefler aynı anda normalken) anları
+    anlardan çıkarıp tek özette toplar; kalan internet anları `diger_hedefler` alanı alır."""
+    kept: list[dict] = []
+    dropped: list[dict] = []
+    for moment in moments:
+        if moment["katman"] == "internet" and moment["kaynak"] in ("uyari", "olay"):
+            state = _other_internet_state(per_target, moment.get("_target_id"),
+                                          moment["_start"], moment["sure_sn"])
+            if state == "normal":
+                dropped.append(moment)
+                continue
+            moment["diger_hedefler"] = state
+        kept.append(moment)
+    metrics: dict[str, int] = {}
+    for moment in dropped:
+        metrics[moment["metrik"]] = metrics.get(moment["metrik"], 0) + 1
+    latencies = [m["en_kotu"] for m in dropped
+                 if m["metrik"] == "latency_ms" and m["en_kotu"] is not None]
+    summary = {"diger_hedefler_normal": len(dropped),
+               "hedefler": sorted({m["hedef"] for m in dropped if m.get("hedef")}),
+               "metrikler": dict(sorted(metrics.items(), key=lambda kv: (-kv[1], kv[0]))),
+               "en_kotu_gecikme_ms": max(latencies) if latencies else None,
+               "aciklama": INTERNET_SINGLE_NOTE}
+    return kept, summary
+
+
 _STATUS_RULE = (
-    f"Red moments on the main connection, router, internet, secondary spikes that affected the "
+    f"Red moments on the main connection, router, internet (except spikes on a single internet "
+    f"target, see internet_tek_hedef), secondary spikes that affected the "
     f"main connection, and diagnoses are merged into one episode when at most "
     f"{STATUS_MERGE_GAP_MS // 1000} s apart; kotu (bad) if red episodes total {STATUS_DURATION_S} s "
     f"or more, or number {STATUS_RED_COUNT} or more; dikkat (warning) if these layers have at "
@@ -664,8 +774,8 @@ def build_payload(db, hour_start_ms: int, hour_end_ms: int, pcap_installed: bool
             masker.label(t["host"], _ROLE_OF_LAYER[layer])
 
     margin = WINDOW_SPAN_S * 1000
-    from_ms = min(hour_start_ms - margin, hour_end_ms - DAY_MS)
-    series, game_minutes, warp_rows = _collect_series(
+    from_ms = hour_start_ms - DAY_MS - margin   # 24 saatlik normal saatin başındaki an için de tam
+    series, game_minutes, warp_rows, per_target, grace = _collect_series(
         db.measurements_between(from_ms, hour_end_ms + margin),
         db.host_samples_between(from_ms, hour_end_ms + margin), by_id,
         db.game_flow_between(from_ms, hour_end_ms + margin))
@@ -682,7 +792,8 @@ def build_payload(db, hour_start_ms: int, hour_end_ms: int, pcap_installed: bool
             day.setdefault(layer, {})[metric] = _num(statistics.median(values))
 
     moments, side_summary = _split_side_moments(
-        _moments(db, hour_start_ms, hour_end_ms, targets, labels, masker), series)
+        _moments(db, hour_start_ms, hour_end_ms, targets, labels, masker), series, grace)
+    moments, internet_single = _split_internet_moments(moments, per_target)
     # MAX_MOMENTS kesiminden önceki tam liste üzerinden
     overall = _overall_status(moments, hour_start_ms, hour_end_ms)
     total_moments = len(moments)
@@ -693,6 +804,7 @@ def build_payload(db, hour_start_ms: int, hour_end_ms: int, pcap_installed: bool
     for index, moment in enumerate(moments, 1):
         anchor = moment.pop("_anchor")
         moment.pop("_start", None)
+        moment.pop("_target_id", None)
         moment["an_id"] = f"a{index}"
         if index <= MAX_WINDOWED_MOMENTS:
             moment["pencere"] = _window(series, anchor)
@@ -715,6 +827,7 @@ def build_payload(db, hour_start_ms: int, hour_end_ms: int, pcap_installed: bool
         "tek_satir_anlar": lines,
         "toplam_an": total_moments,
         "yan_sicramalar": side_summary,
+        "internet_tek_hedef": internet_single,
         "genel_durum": overall,
         "genel_durum_kurali": _STATUS_RULE,
         "son_24_saat": {"katman_ortancalari": day,
@@ -746,8 +859,10 @@ def _line(moment: dict) -> str:
     target = f" {moment['hedef']}" if moment.get("hedef") else ""
     worst = "" if moment.get("en_kotu") is None else f" en_kotu={moment['en_kotu']}"
     main = f" ana={moment['ana_baglanti']}" if moment.get("ana_baglanti") else ""
+    others = f" diger_hedef={moment['diger_hedefler']}" if moment.get("diger_hedefler") else ""
     return (f"{moment['an_id']} {moment['kaynak']} {moment['katman']}{target} {moment['metrik']} "
-            f"{moment['seviye']} {moment['baslangic'][11:19]} {moment['sure_sn']}sn{worst}{main}")
+            f"{moment['seviye']} {moment['baslangic'][11:19]} {moment['sure_sn']}sn{worst}{main}"
+            f"{others}")
 
 
 # --- boyut -------------------------------------------------------------------------------
@@ -801,6 +916,9 @@ def fit_payload(payload: dict, limit: int = DEFAULT_TOKEN_LIMIT) -> dict:
     for key in ("yan_sicramalar", "genel_durum", "genel_durum_kurali"):
         if key in p:                                 # kurallı hüküm ve yan özet kısa biçimde kalır
             short[key] = p[key]
+    single = p.get("internet_tek_hedef")
+    if single and single.get("diger_hedefler_normal"):   # boşsa kısa biçimde yer kaplamaz
+        short["internet_tek_hedef"] = single
     return _trim_short(short, limit)
 
 

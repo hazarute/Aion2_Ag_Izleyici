@@ -68,7 +68,7 @@ class PayloadStatsTest(PayloadTestBase):
         payload = build_payload(self.db, HOUR, END)
         self.assertEqual(set(payload), {
             "saat", "oyun_acik_dk", "warp", "ozet", "anlar", "tek_satir_anlar", "toplam_an",
-            "yan_sicramalar", "genel_durum", "genel_durum_kurali",
+            "yan_sicramalar", "internet_tek_hedef", "genel_durum", "genel_durum_kurali",
             "son_24_saat", "sinirlar", "paket_kaydi"})
         latency = payload["ozet"]["main"]["latency_ms"]
         self.assertEqual(latency, {"ortanca": 50.5, "p95": 95.0, "en_kotu": 100.0,
@@ -133,6 +133,29 @@ class PayloadStatsTest(PayloadTestBase):
         self.assertEqual(ozet["latency_ms"]["ornek"], 1)
         self.assertEqual((ozet["silence_ms"]["ornek"], ozet["silence_ms"]["kirmizi_yuzde"]),
                          (2, 50.0))
+
+    def test_main_grace_rows_are_left_out_of_main_series(self):
+        # yeni ana soketin geçiş süresi (kademe "unknown"): sessizlik/gecikme özete girmez
+        self.db.insert_measurements([
+            self.meas(HOUR + 1000, self.main, rtt_ms=900.0, lastrcv_ms=2600, tier="unknown"),
+            self.meas(HOUR + 2000, self.main, rtt_ms=20.0, lastrcv_ms=100)])
+        ozet = build_payload(self.db, HOUR, END)["ozet"]["main"]
+        self.assertEqual((ozet["latency_ms"]["ornek"], ozet["latency_ms"]["en_kotu"]), (1, 20.0))
+        self.assertEqual((ozet["silence_ms"]["ornek"], ozet["silence_ms"]["en_kotu"]), (1, 100.0))
+
+    def test_main_grace_rows_stay_out_of_windows_and_day_medians(self):
+        self.db.insert_measurements(
+            [self.meas(HOUR + 600_000 + i * 1000, self.main, rtt_ms=900.0, lastrcv_ms=2600,
+                       tier="unknown") for i in range(10)]
+            + [self.meas(HOUR + 615_000, self.main, rtt_ms=20.0, lastrcv_ms=100)])
+        alert = self.db.open_alert("main", "latency_ms", "ana", "red", HOUR + 605_000, 200.0, 150.0)
+        self.db.close_alert(alert, HOUR + 606_000)
+        payload = build_payload(self.db, HOUR, END)
+        day = payload["son_24_saat"]["katman_ortancalari"]["main"]
+        self.assertEqual((day["latency_ms"], day["silence_ms"]), (20.0, 100.0))
+        mains = [s["main"] for s in payload["anlar"][0]["pencere"] if "main" in s]
+        self.assertEqual(mains, [{"silence_ms": 100.0, "latency_ms": 20.0, "jitter_ms": 1.0,
+                                  "loss_pct": 0.0}])
 
     def test_warp_changes_and_game_minutes(self):
         self.db.insert_measurements([
@@ -562,6 +585,186 @@ class FitPayloadTest(PayloadTestBase):
             self.assertEqual(tiny[key], payload[key])
 
 
+class InternetSingleTargetTest(PayloadTestBase):
+    """Yalnız tek internet hedefinde görülen sıçramalar (diğerleri normalken) anlardan çıkar."""
+
+    ALERT_S = 600
+
+    def setUp(self):
+        super().setUp()
+        self.google = self.db.upsert_target("dns", "8.8.8.8", None,
+                                            "İnternet referansı (Google DNS)", "default")
+        self.cloudflare = self.db.upsert_target("dns", "1.1.1.1", None,
+                                                "İnternet referansı (Cloudflare DNS)", "default")
+
+    def _alert(self, level="red", metric="latency_ms", worst=1175.0, dur_s=2,
+               name="İnternet referansı (Google DNS)"):
+        alert = self.db.open_alert("internet", metric, name, level, HOUR + self.ALERT_S * 1000,
+                                   worst, 150.0)
+        self.db.close_alert(alert, HOUR + (self.ALERT_S + dur_s) * 1000)
+
+    def _rows(self, target, from_s, to_s, **kw):
+        self.db.insert_measurements(
+            [self.meas(HOUR + t * 1000, target, **kw) for t in range(from_s, to_s, 2)])
+
+    def test_single_target_spike_is_summarised_and_does_not_change_status(self):
+        self._rows(self.cloudflare, 580, 620, rtt_ms=12.0)
+        self._rows(self.discord, 580, 620, rtt_ms=11.0)
+        self._alert()
+        self._alert(level="red", metric="jitter_ms", worst=266.0, dur_s=20)
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual(payload["anlar"], [])
+        self.assertEqual(payload["toplam_an"], 0)
+        self.assertEqual(payload["genel_durum"], "iyi")
+        single = payload["internet_tek_hedef"]
+        self.assertEqual(single["diger_hedefler_normal"], 2)
+        self.assertEqual(single["metrikler"], {"jitter_ms": 1, "latency_ms": 1})
+        self.assertEqual(single["en_kotu_gecikme_ms"], 1175.0)
+        self.assertEqual(len(single["hedefler"]), 1)
+        self.assertTrue(single["hedefler"][0].startswith("internet_"))
+        self.assertEqual(find_leaks(payload, ["8.8.8.8", "1.1.1.1", DISCORD_HOST]), [])
+        self.assertNotIn("_target_id", json.dumps(payload))
+
+    def test_spike_on_several_targets_stays_a_moment(self):
+        self._rows(self.cloudflare, 580, 620, rtt_ms=12.0)
+        self._rows(self.discord, 596, 604, rtt_ms=300.0)       # yellow eşiği aşıldı
+        self._alert()
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual(len(payload["anlar"]), 1)
+        self.assertEqual(payload["anlar"][0]["diger_hedefler"], "etkilendi")
+        self.assertEqual(payload["internet_tek_hedef"]["diger_hedefler_normal"], 0)
+        self.assertEqual(payload["genel_durum"], "dikkat")
+
+    def test_loss_on_another_target_counts_as_affected(self):
+        self._rows(self.cloudflare, 580, 596, rtt_ms=12.0)
+        self._rows(self.cloudflare, 596, 604, rtt_ms=12.0, loss_pct=50.0)
+        self._alert()
+        self.assertEqual(build_payload(self.db, HOUR, END)["anlar"][0]["diger_hedefler"],
+                         "etkilendi")
+
+    def test_other_targets_unmeasured_is_olcum_yok_and_kept(self):
+        self._rows(self.cloudflare, 100, 200, rtt_ms=12.0)       # pencere dışında
+        self._alert()
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual(payload["anlar"][0]["diger_hedefler"], "olcum_yok")
+
+    def test_window_margin_is_five_seconds(self):
+        # diğer hedefin kötü ölçümü bitişten 5 sn sonra: pencerede; 7 sn sonra: dışında
+        self._rows(self.cloudflare, 590, 600, rtt_ms=12.0)
+        self.db.insert_measurements([self.meas(HOUR + (self.ALERT_S + 2 + 5) * 1000,
+                                               self.cloudflare, rtt_ms=300.0)])
+        self._alert()
+        self.assertEqual(build_payload(self.db, HOUR, END)["anlar"][0]["diger_hedefler"],
+                         "etkilendi")
+
+    def test_window_margin_excludes_seven_seconds_after_end(self):
+        self._rows(self.cloudflare, 590, 600, rtt_ms=12.0)
+        self.db.insert_measurements([self.meas(HOUR + (self.ALERT_S + 2 + 7) * 1000,
+                                               self.cloudflare, rtt_ms=300.0)])
+        self._alert()
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual(payload["anlar"], [])
+        self.assertEqual(payload["internet_tek_hedef"]["diger_hedefler_normal"], 1)
+
+    def test_alert_with_target_id_is_resolved_by_id(self):
+        self._rows(self.cloudflare, 580, 620, rtt_ms=12.0)
+        alert = self.db.open_alert("internet", "latency_ms", "başka bir ad", "red",
+                                   HOUR + self.ALERT_S * 1000, 900.0, 150.0,
+                                   target_id=self.google)
+        self.db.close_alert(alert, HOUR + (self.ALERT_S + 2) * 1000)
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual(payload["anlar"], [])
+        self.assertEqual(payload["internet_tek_hedef"]["diger_hedefler_normal"], 1)
+
+    def test_event_sourced_internet_moment_is_split_too(self):
+        self._rows(self.cloudflare, 580, 620, rtt_ms=12.0)
+        event = self.db.open_event(self.google, "latency_ms", "red", HOUR + self.ALERT_S * 1000,
+                                   900.0, 150.0, "sıçrama")
+        self.db.close_event(event, HOUR + (self.ALERT_S + 2) * 1000)
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual(payload["anlar"], [])
+        self.assertEqual(payload["internet_tek_hedef"]["diger_hedefler_normal"], 1)
+
+    def test_persistently_high_other_target_does_not_count_as_affected(self):
+        # Google saatlerdir ~180 ms: kendi normali yüksek; Discord'un tekil sıçraması tek hedeftir
+        self._rows(self.google, -3 * 3600, 900, rtt_ms=180.0)
+        self._rows(self.cloudflare, 580, 620, rtt_ms=12.0)
+        self._alert(name="Discord", worst=1010.0)
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual([a for a in payload["anlar"] if a["katman"] == "internet"], [])
+        self.assertEqual(payload["internet_tek_hedef"]["diger_hedefler_normal"], 1)
+
+    def test_intermittently_lossy_other_target_does_not_count_as_affected(self):
+        # Google son saatlerde aralıklı %10 kayıplı (çoğu örnek 0): Discord'un tekil sıçraması tek
+        # hedeftir; eski mutlak kural ve 24 saat ortancası bunu "etkilendi" sayardı
+        rows = [self.meas(HOUR + t * 1000, self.google, rtt_ms=20.0,
+                          loss_pct=10.0 if (t // 2) % 5 == 0 else 0.0)
+                for t in range(-3 * 3600, 900, 2)]
+        self.db.insert_measurements(rows)
+        self._rows(self.cloudflare, 580, 620, rtt_ms=12.0)
+        self._alert(name="Discord", worst=1021.0)
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual([a for a in payload["anlar"] if a["katman"] == "internet"], [])
+        self.assertEqual(payload["internet_tek_hedef"]["diger_hedefler_normal"], 1)
+
+    def test_loss_baseline_is_capped_after_a_bad_day(self):
+        # Discord dün saatlerce %100 kayıplıydı (95. yüzdelik 100); şimdi yine tamamen kopuk:
+        # tavan olmadan 100 - 100 < 1 olur ve ortak kesinti "tek hedef" sanılırdı
+        self.db.insert_measurements(
+            [self.meas(HOUR + t * 1000, self.discord, ok=False, rtt_ms=None, loss_pct=100.0)
+             for t in range(-6 * 3600, 900, 2)])
+        self._rows(self.cloudflare, 580, 620, rtt_ms=12.0)
+        self._alert(name="İnternet referansı (Cloudflare DNS)", worst=900.0)
+        self.assertEqual(build_payload(self.db, HOUR, END)["anlar"][0]["diger_hedefler"],
+                         "etkilendi")
+
+    def test_single_noise_sample_in_a_long_window_is_not_enough(self):
+        self._rows(self.cloudflare, -3 * 3600, 0, rtt_ms=12.0)
+        self._rows(self.cloudflare, 580, 900, rtt_ms=12.0)
+        self.db.insert_measurements([self.meas(HOUR + 701_000, self.cloudflare, rtt_ms=300.0)])
+        self._alert(dur_s=259)
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual(payload["anlar"], [])
+        self.assertEqual(payload["internet_tek_hedef"]["diger_hedefler_normal"], 1)
+
+    def test_single_bad_sample_in_a_short_window_still_counts(self):
+        # kısa anda (2 sn ± 5 sn, ~6 örnek) tek kötü örnek ortak bir anlık kopmayı gösterir
+        self._rows(self.cloudflare, 580, 620, rtt_ms=12.0)
+        self.db.insert_measurements([self.meas(HOUR + 601_000, self.cloudflare, rtt_ms=300.0)])
+        self._alert()
+        self.assertEqual(build_payload(self.db, HOUR, END)["anlar"][0]["diger_hedefler"],
+                         "etkilendi")
+
+    def test_long_shared_outage_is_not_normalised_away(self):
+        # 24 saatlik normal düşük; iki hedef de 20 dk birlikte kötü: an kalır
+        self._rows(self.cloudflare, -3 * 3600, 0, rtt_ms=12.0)
+        self._rows(self.cloudflare, 0, 1800, rtt_ms=300.0)
+        self._alert(dur_s=1200)
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual(payload["anlar"][0]["diger_hedefler"], "etkilendi")
+
+    def test_manual_internet_target_is_not_a_reference(self):
+        manual = self.db.upsert_target("dns", "9.9.9.9", None, "Quad9", "manual")
+        self.db.insert_measurements([self.meas(HOUR + t * 1000, manual, rtt_ms=500.0)
+                                     for t in range(590, 610, 2)])
+        self._rows(self.cloudflare, 580, 620, rtt_ms=12.0)
+        self._alert()
+        self.assertEqual(build_payload(self.db, HOUR, END)["anlar"], [])
+
+    def test_single_line_form_carries_other_targets_state(self):
+        self._rows(self.discord, 596, 604, rtt_ms=300.0)
+        self._alert()
+        moment = dict(build_payload(self.db, HOUR, END)["anlar"][0])
+        self.assertTrue(rp._line(moment).endswith(" diger_hedef=etkilendi"))
+
+    def test_short_form_keeps_non_empty_single_target_summary(self):
+        self._rows(self.cloudflare, 580, 620, rtt_ms=12.0)
+        self._alert()
+        payload = build_payload(self.db, HOUR, END)
+        tiny = fit_payload(payload, limit=400)
+        self.assertEqual(tiny["internet_tek_hedef"], payload["internet_tek_hedef"])
+
+
 class SideBurstTest(PayloadTestBase):
     """Ana bağlantı etkilenmeden olan yan sunucu sıçramaları tek özette toplanır (2a)."""
 
@@ -590,14 +793,14 @@ class SideBurstTest(PayloadTestBase):
         self.assertEqual(payload["tek_satir_anlar"], [])
         self.assertEqual(payload["toplam_an"], 0)
         self.assertEqual(payload["yan_sicramalar"], {
-            "ana_etkilenmedi": 2, "hedef_sayisi": 1,
+            "ana_etkilenmedi": 2, "gecis_sirasinda": 0, "hedef_sayisi": 1,
             "metrikler": {"jitter_ms": 1, "latency_ms": 1}, "en_kotu_gecikme_ms": 250.0,
             "aciklama": rp.SIDE_NOTE})
 
     def test_empty_side_summary_is_still_written(self):
         payload = self._payload()
         self.assertEqual(payload["yan_sicramalar"], {
-            "ana_etkilenmedi": 0, "hedef_sayisi": 0, "metrikler": {},
+            "ana_etkilenmedi": 0, "gecis_sirasinda": 0, "hedef_sayisi": 0, "metrikler": {},
             "en_kotu_gecikme_ms": None, "aciklama": rp.SIDE_NOTE})
 
     def test_two_side_targets_are_counted_separately(self):
@@ -659,6 +862,24 @@ class SideBurstTest(PayloadTestBase):
                     self.assertEqual(payload["anlar"], [])
                 else:
                     self.assertEqual(payload["anlar"][0]["ana_baglanti"], "etkilendi")
+
+    def test_side_spike_during_main_switch_is_counted_not_kept(self):
+        # ana soket geçiş süresinde (kademe "unknown"): ana ölçüm sayılmaz ama an da kalmaz
+        self._main_rows(595, 615, rtt_ms=20.0, lastrcv_ms=2600, tier="unknown")
+        self._side_event()
+        payload = self._payload()
+        self.assertEqual(payload["anlar"], [])
+        self.assertEqual(payload["toplam_an"], 0)
+        self.assertEqual(payload["yan_sicramalar"]["gecis_sirasinda"], 1)
+        self.assertEqual(payload["yan_sicramalar"]["ana_etkilenmedi"], 0)
+
+    def test_switch_with_real_main_degradation_stays_affected(self):
+        self._main_rows(595, 600, rtt_ms=20.0, lastrcv_ms=100, tier="unknown")
+        self._main_rows(600, 615, rtt_ms=300.0, lastrcv_ms=100)
+        self._side_event()
+        payload = self._payload()
+        self.assertEqual(payload["anlar"][0]["ana_baglanti"], "etkilendi")
+        self.assertEqual(payload["yan_sicramalar"]["gecis_sirasinda"], 0)
 
     def test_missing_main_measurement_is_olcum_yok_and_kept(self):
         self._side_event()

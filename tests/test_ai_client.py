@@ -611,7 +611,9 @@ class SecretTests(unittest.TestCase):
         for name in sorted(layers):
             self.assertIn(f'\"{name}\"', p, name)
         for field_name in ("yan_sicramalar", "ana_baglanti", "genel_durum_kurali", "silence_ms",
-                           "disk_busy_pct", "connected", "tcp_stall_udp_ok", "main_reconnect"):
+                           "disk_busy_pct", "connected", "tcp_stall_udp_ok", "main_reconnect",
+                           "internet_tek_hedef", "diger_hedefler", "diger_hedef=",
+                           "gecis_sirasinda", "frankfurt", "turkiye"):
             self.assertIn(field_name, p, field_name)
         self.assertIn("Write all text fields in English", p)
 
