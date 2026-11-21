@@ -190,7 +190,7 @@ Yerel okuyuculardan (`/proc`, `/sys`, varsa `nvidia-smi`) gelen örnek; yaklaş�
 | `id`, `ts_ms` | Satır kimliği ve örnek zamanı. |
 | `iface` | Ölçülen ağ arayüzünün adı. |
 | `cpu_psi`, `mem_psi`, `io_psi` | İşlemci, bellek ve disk baskısı (Linux PSI, "some avg10", yüzde). `io_psi` kaydedilir ama uyarı açmaz ve rapor içeriğine girmez: io_uring ile bekleyen programlar (Discord gibi) disk gerçekte boştayken bile onu yüksek gösterir. |
-| `disk_busy_pct` | Fiziksel disklerin (NVMe, SATA/SCSI, sanal ve SD kart diskleri; `loop`, `zram`, `dm-*`, `md*` hariç) en meşgul olanının, bir önceki örnekten beri meşgul kaldığı sürenin yüzdesi (0-100); ilk örnekte ve okunamazsa `NULL`. Disk uyarısı ve rapor bundan beslenir. Sürüm 4'te eklendi. |
+| `disk_busy_pct` | Fiziksel disklerin (NVMe, SATA/SCSI, sanal ve SD kart diskleri; `loop`, `zram`, `ram`, `dm-*`, `md*` hariç) en meşgul olanının, bir önceki örnekten beri meşgul kaldığı sürenin yüzdesi (0-100); ilk örnekte ve okunamazsa `NULL`. Disk uyarısı ve rapor bundan beslenir. Sürüm 4'te eklendi. |
 | `rx_bps`, `tx_bps` | Arayüzün alma ve gönderme hızı (bit/sn). |
 | `rx_err`, `rx_drop`, `tx_err`, `tx_drop` | O örnekteki **artış** (bir önceki örnekle fark), toplam sayaç değil. |
 | `game_cpu_pct` | Oyun sürecinin işlemci kullanımı (yüzde); süreç yoksa `NULL`. |
