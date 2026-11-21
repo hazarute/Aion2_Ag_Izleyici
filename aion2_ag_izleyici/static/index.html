@@ -91,6 +91,13 @@
 </section>
 
 <main>
+  <div id="chart-legend" class="chart-legend" aria-label="Grafik açıklaması">
+    <span class="legend-item"><span class="legend-swatch latency" aria-hidden="true"></span><b>Gecikme</b> — paketin gidip dönme süresi (ms). Düşük olması iyidir.</span>
+    <span class="legend-item"><span class="legend-swatch jitter" aria-hidden="true"></span><b>Titreme</b> — gecikmenin ölçümden ölçüme ne kadar oynadığı (ms). Yüksekse oyunda takılma hissedilir.</span>
+    <span class="legend-item"><span class="legend-swatch red" aria-hidden="true"></span><b>Kırmızı dik çizgi</b> — gecikme, titreme veya kaybın ayarlardaki kırmızı eşiği aştığı an.</span>
+    <span class="legend-item"><span class="legend-swatch gap" aria-hidden="true"></span><b>Çizgide boşluk</b> — o ölçümde yanıt alınamadı.</span>
+    <span class="legend-item"><span class="legend-swatch flat" aria-hidden="true"></span><b>Uzun düz çizgi</b> — arada hiç ölçüm kaydı yok; iki uç düz çizgiyle birleşir.</span>
+  </div>
   <section id="strips" aria-label="Bağlantı şeritleri"></section>
   <p id="strips-empty" class="empty" hidden>Henüz izlenecek bir hedef yok. Ölçüm başlayınca şeritler burada görünür.</p>
 </main>

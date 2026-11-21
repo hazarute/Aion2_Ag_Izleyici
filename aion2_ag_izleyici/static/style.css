@@ -194,6 +194,22 @@ input[type="text"] { width: 190px; }
 .muted { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
 .empty { margin: 16px; color: var(--muted); text-align: center; }
 
+.chart-legend {
+  display: flex; flex-wrap: wrap; gap: 6px 18px;
+  padding: 12px 16px 0; color: var(--muted); font-size: 12px;
+}
+.chart-legend b { color: var(--chart-text); font-weight: 600; }
+.legend-item { display: inline-flex; align-items: center; gap: 6px; }
+.legend-swatch { display: inline-block; flex: none; width: 22px; height: 0; }
+.legend-swatch.latency { border-top: 2px solid var(--chart-latency); }
+.legend-swatch.jitter { border-top: 2px dashed var(--chart-jitter); }
+.legend-swatch.red { width: 0; height: 14px; border-left: 2px solid var(--chart-red); margin: 0 10px; }
+.legend-swatch.flat { border-top: 1px solid var(--chart-latency); transform: rotate(-12deg); opacity: 0.8; }
+.legend-swatch.gap {
+  height: 2px;
+  background: linear-gradient(to right, var(--chart-latency) 0 35%, transparent 35% 65%, var(--chart-latency) 65%);
+}
+
 #strips { padding: 12px 16px 0; display: flex; flex-direction: column; gap: 8px; }
 
 .strip {
