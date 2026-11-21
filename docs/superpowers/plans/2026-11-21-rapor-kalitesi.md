@@ -56,3 +56,9 @@ Eşik sayıları (60, 5) adlandırılmış sabit olur. `fit_payload` kısa biçi
 - 2a: ana sağlıklıyken yan an çıkarılır ve sayılır; ana gecikmeliyken (≥ 80) ya da sessizken (≥ 1500) kalır ve `ana_baglanti: etkilendi`; main ölçümü yokken `olcum_yok`; süzme sonrası `toplam_an` ve an kimlikleri ardışık; kısa biçim alanı korur; gizlilik taraması temiz.
 - 2b: üç seviye için sınır değerleri (59/60 sn, 4/5 an), yalnız host kırmızısı → dikkat, yalnız "etkilenmedi" yan sıçramaları → iyi, `main_reconnect` sayılmaz; reporter içerikteki değerle değiştirir, içerikte yoksa değiştirmez.
 - 2c: cevapta model varsa kaydedilir, yoksa/boşsa cfg.model; invalid sonuçta da korunur.
+
+## Düzeltme turu 1 (Görev 2 denetimi sonrası, denetleyici kararı)
+Gerçek veride (2026-11-21 01:00, 02:00) birkaç saniyelik yan sıçramalar saati "kotu" yaptı: (i) ana bağlantının 1,5-2,8 sn'lik sessizliği yan anı "etkilendi" sayıyordu; (ii) tek bir sıçrama `latency_ms` ve `jitter_ms` olarak iki an üretip "kırmızı sayı ≥ 5" sınırına erken ulaşıyordu.
+- 2a değişikliği: "etkilenmedi" koşulundaki sessizlik sınırı main silence **kırmızı** eşiği olur (`LAYER_THRESHOLDS[("main","silence_ms")][1]`, şu an 3000). Gecikme sınırı sarı eşik olarak kalır.
+- 2b değişikliği: kırmızı ölçüler an sayısı ve süre toplamı yerine **zaman aralıklarının birleşimi** üzerinden hesaplanır. Önemli katmanlardaki her kırmızı an için aralık `[başlangıç, başlangıç + max(sure_sn, 1) sn]` (saate kırpılmış); aralarındaki boşluk ≤ 5 sn olan aralıklar (katman, hedef, metrik fark etmeksizin) tek "kırmızı bölüm" olur. **kotu**: bölümlerin toplam süresi ≥ 60 sn ya da bölüm sayısı ≥ 5. Sarı süre toplamı da aynı birleşimle (sarı anlar kendi aralarında) hesaplanır. Birleştirme boşluğu (5 sn) adlandırılmış sabit olur. `genel_durum_kurali` metni bu anlamı yansıtır.
+- Küçük: `report_payload.py` fazladan boş satır; reporter düzeyinde "invalid'e çevrilen denemede ai_attempts.model gerçek model adını taşır" testi.
