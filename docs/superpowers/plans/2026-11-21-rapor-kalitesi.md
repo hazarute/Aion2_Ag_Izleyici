@@ -53,7 +53,7 @@ Eşik sayıları (60, 5) adlandırılmış sabit olur. `fit_payload` kısa biçi
 `ai_client.call_provider` başarılı cevaptaki üst düzey `"model"` alanını (boş olmayan metinse) okur. `AttemptResult`'a varsayılanı `None` olan `served_model: str | None = None` eklenir (var olan konumsal kurulumlar bozulmaz). `reporter`: deneme kaydında (`ai_attempts.model`) ve tamamlanan raporda (`ai_reports.model`) `served_model or cfg.model` yazılır. Şema değişmez. `run_chain`'in "invalid"e çevirdiği sonuç da `served_model`'i korur.
 
 ### Testler
-- 2a: ana sağlıklıyken yan an çıkarılır ve sayılır; ana gecikmeliyken (≥ 80) ya da sessizken (≥ 1500) kalır ve `ana_baglanti: etkilendi`; main ölçümü yokken `olcum_yok`; süzme sonrası `toplam_an` ve an kimlikleri ardışık; kısa biçim alanı korur; gizlilik taraması temiz.
+- 2a: ana sağlıklıyken yan an çıkarılır ve sayılır; ana gecikmeliyken (≥ 80) ya da sessizken (≥ 3000, Düzeltme turu 1) kalır ve `ana_baglanti: etkilendi`; main ölçümü yokken `olcum_yok`; süzme sonrası `toplam_an` ve an kimlikleri ardışık; kısa biçim alanı korur; gizlilik taraması temiz.
 - 2b: üç seviye için sınır değerleri (59/60 sn, 4/5 an), yalnız host kırmızısı → dikkat, yalnız "etkilenmedi" yan sıçramaları → iyi, `main_reconnect` sayılmaz; reporter içerikteki değerle değiştirir, içerikte yoksa değiştirmez.
 - 2c: cevapta model varsa kaydedilir, yoksa/boşsa cfg.model; invalid sonuçta da korunur.
 
@@ -62,3 +62,6 @@ Gerçek veride (2026-11-21 01:00, 02:00) birkaç saniyelik yan sıçramalar saat
 - 2a değişikliği: "etkilenmedi" koşulundaki sessizlik sınırı main silence **kırmızı** eşiği olur (`LAYER_THRESHOLDS[("main","silence_ms")][1]`, şu an 3000). Gecikme sınırı sarı eşik olarak kalır.
 - 2b değişikliği: kırmızı ölçüler an sayısı ve süre toplamı yerine **zaman aralıklarının birleşimi** üzerinden hesaplanır. Önemli katmanlardaki her kırmızı an için aralık `[başlangıç, başlangıç + max(sure_sn, 1) sn]` (saate kırpılmış); aralarındaki boşluk ≤ 5 sn olan aralıklar (katman, hedef, metrik fark etmeksizin) tek "kırmızı bölüm" olur. **kotu**: bölümlerin toplam süresi ≥ 60 sn ya da bölüm sayısı ≥ 5. Sarı süre toplamı da aynı birleşimle (sarı anlar kendi aralarında) hesaplanır. Birleştirme boşluğu (5 sn) adlandırılmış sabit olur. `genel_durum_kurali` metni bu anlamı yansıtır.
 - Küçük: `report_payload.py` fazladan boş satır; reporter düzeyinde "invalid'e çevrilen denemede ai_attempts.model gerçek model adını taşır" testi.
+
+## Düzeltme turu 2 (denetleyici kararı)
+Saat başından önce başlamış bir anın aralığı `[saate kırpılmış başlangıç, saate kırpılmış başlangıç + sure_sn]` kurulunca, `sure_sn` saat öncesini de içerdiği için bu saatteki süre şişiyor (ör. 50 dk önce başlayıp saate 10 sn giren kırmızı an `kotu` veriyor; doğrusu 10 sn → `dikkat`). Aralık **gerçek başlangıç** ile **gerçek başlangıç + max(sure_sn, 1) sn** arasında kurulur, sonra iki ucu da saate (`[hour_start, hour_end]`) kırpılır. Kırpılınca boş kalan aralık sayılmaz. Bu durumu sınayan test eklenir. İç alanlar içeriğe sızmaz.
