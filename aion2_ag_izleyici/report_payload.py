@@ -36,6 +36,10 @@ DETAIL_MAX_CHARS = 160
 EVIDENCE_MAX_CHARS = 600
 MAX_BAD_HOPS_SHOWN = 6
 MAX_WARP_CHANGES = 10
+SIDE_CHECK_MARGIN_MS = 5000   # yan sıçramada ana bağlantıya bakılan pencerenin ±payı
+# Genel durum kuralının eşikleri (süre = önemli katmanlardaki toplam süre).
+STATUS_DURATION_S = 60
+STATUS_RED_COUNT = 5
 
 # --- adres kalıpları ---------------------------------------------------------------------
 
@@ -450,12 +454,92 @@ def _moments(db, hour_start: int, hour_end: int, targets: list[dict],
         moment = {"kaynak": m["kaynak"], "katman": m["katman"], "metrik": m["metrik"],
                   "seviye": m["seviye"], "baslangic": _iso(m["start"]),
                   "sure_sn": duration(m["start"], m["end"]), "en_kotu": m["en_kotu"],
-                  "_anchor": min(max(m["start"], hour_start), hour_end)}
+                  "_anchor": min(max(m["start"], hour_start), hour_end), "_start": m["start"]}
         for optional in ("hedef", "ayrinti", "kanit"):
             if m.get(optional) is not None:
                 moment[optional] = _cut(masker.scrub(m[optional])) if optional == "ayrinti" else m[optional]
         moments.append(moment)
     return moments
+
+
+# --- yan sıçramalar ve genel durum ---------------------------------------------------------
+
+SIDE_NOTE = ("Ana oyun bağlantısı aynı anda sağlıklıydı; yan bağlantılar az veri taşıdığı için "
+             "gecikme ölçüsü kendiliğinden sıçrayabilir.")
+
+
+def _main_state(series: _Series, start_ms: int, duration_s: int) -> str:
+    """Yan olayın ±5 sn penceresinde ana bağlantı: 'etkilenmedi' | 'etkilendi' | 'olcum_yok'."""
+    lo = start_ms - SIDE_CHECK_MARGIN_MS
+    hi = start_ms + duration_s * 1000 + SIDE_CHECK_MARGIN_MS + 1      # bitiş dahil
+
+    def values(key):
+        return series.values_between(key, lo, hi) if key in series.keys() else []
+
+    latency = values(("main", "latency_ms"))
+    if not latency:
+        return "olcum_yok"
+    silence = values(("main", "silence_ms"))
+    if (max(latency) < LAYER_THRESHOLDS[("main", "latency_ms")][0]
+            and max(silence, default=0.0) < LAYER_THRESHOLDS[("main", "silence_ms")][0]):
+        return "etkilenmedi"
+    return "etkilendi"
+
+
+def _split_side_moments(moments: list[dict], series: _Series) -> tuple[list[dict], dict]:
+    """Ana bağlantı etkilenmeden olan yan sıçramaları anlardan çıkarıp tek özette toplar.
+
+    Kalan yan anlar `ana_baglanti` alanı alır. Her anın içsel `_start` anahtarı burada atılır."""
+    kept: list[dict] = []
+    dropped: list[dict] = []
+    for moment in moments:
+        start = moment.pop("_start")
+        if moment["kaynak"] == "olay" and moment["katman"] == "yan":
+            state = _main_state(series, start, moment["sure_sn"])
+            if state == "etkilenmedi":
+                dropped.append(moment)
+                continue
+            moment["ana_baglanti"] = state
+        kept.append(moment)
+    metrics: dict[str, int] = {}
+    for moment in dropped:
+        metrics[moment["metrik"]] = metrics.get(moment["metrik"], 0) + 1
+    latencies = [m["en_kotu"] for m in dropped
+                 if m["metrik"] == "latency_ms" and m["en_kotu"] is not None]
+    summary = {"ana_etkilenmedi": len(dropped),
+               "hedef_sayisi": len({m["hedef"] for m in dropped if m.get("hedef")}),
+               "metrikler": dict(sorted(metrics.items(), key=lambda kv: (-kv[1], kv[0]))),
+               "en_kotu_gecikme_ms": max(latencies) if latencies else None,
+               "aciklama": SIDE_NOTE}
+    return kept, summary
+
+
+_STATUS_RULE = (
+    f"Ana bağlantı, router, internet, ana bağlantıyı etkileyen yan sıçramalar ve tanılarda "
+    f"kırmızı anların toplam süresi {STATUS_DURATION_S} sn ya da sayısı {STATUS_RED_COUNT} veya "
+    f"üstüyse kötü; bu katmanlarda en az bir kırmızı an, toplam {STATUS_DURATION_S} sn sarı süre "
+    f"ya da bilgisayar, ağ kartı veya yol takibinde kırmızı an varsa dikkat; aksi halde iyi.")
+
+
+def _overall_status(moments: list[dict]) -> str:
+    """Uygulamanın kuralıyla genel durum ('iyi' | 'dikkat' | 'kotu')."""
+    important, minor_red = [], False
+    for m in moments:
+        layer = m["katman"]
+        if layer in ("main", "router", "internet") or (
+                layer == "yan" and m.get("ana_baglanti") == "etkilendi") or (
+                layer == "tani" and m["metrik"] != "main_reconnect"):
+            important.append(m)
+        elif layer in ("host", "nic", "route") and m["seviye"] == "kirmizi":
+            minor_red = True
+    red = [m["sure_sn"] for m in important if m["seviye"] == "kirmizi"]
+    yellow_s = sum(m["sure_sn"] for m in important if m["seviye"] == "sari")
+    if sum(red) >= STATUS_DURATION_S or len(red) >= STATUS_RED_COUNT:
+        return "kotu"
+    if red or yellow_s >= STATUS_DURATION_S or minor_red:
+        return "dikkat"
+    return "iyi"
+
 
 
 def _trace_summaries(db, hour_start: int, hour_end: int, masker: Masker) -> list[dict]:
@@ -569,7 +653,9 @@ def build_payload(db, hour_start_ms: int, hour_end_ms: int, pcap_installed: bool
         if values:
             day.setdefault(layer, {})[metric] = _num(statistics.median(values))
 
-    moments = _moments(db, hour_start_ms, hour_end_ms, targets, labels, masker)
+    moments, side_summary = _split_side_moments(
+        _moments(db, hour_start_ms, hour_end_ms, targets, labels, masker), series)
+    overall = _overall_status(moments)          # MAX_MOMENTS kesiminden önceki tam liste
     total_moments = len(moments)
     moments = moments[:MAX_MOMENTS]
     traces = _trace_summaries(db, hour_start_ms, hour_end_ms, masker)
@@ -598,6 +684,9 @@ def build_payload(db, hour_start_ms: int, hour_end_ms: int, pcap_installed: bool
         "anlar": windowed,
         "tek_satir_anlar": lines,
         "toplam_an": total_moments,
+        "yan_sicramalar": side_summary,
+        "genel_durum": overall,
+        "genel_durum_kurali": _STATUS_RULE,
         "son_24_saat": {"katman_ortancalari": day,
                         "onceki_raporlar": _previous_reports(db, hour_start_ms, hour_end_ms, masker)},
         "sinirlar": _limits_table(),
@@ -626,8 +715,9 @@ def _line(moment: dict) -> str:
     """Pencere ve ek ayrıntı olmadan tek satırlık özet."""
     target = f" {moment['hedef']}" if moment.get("hedef") else ""
     worst = "" if moment.get("en_kotu") is None else f" en_kotu={moment['en_kotu']}"
+    main = f" ana={moment['ana_baglanti']}" if moment.get("ana_baglanti") else ""
     return (f"{moment['an_id']} {moment['kaynak']} {moment['katman']}{target} {moment['metrik']} "
-            f"{moment['seviye']} {moment['baslangic'][11:19]} {moment['sure_sn']}sn{worst}")
+            f"{moment['seviye']} {moment['baslangic'][11:19]} {moment['sure_sn']}sn{worst}{main}")
 
 
 # --- boyut -------------------------------------------------------------------------------
@@ -678,6 +768,9 @@ def fit_payload(payload: dict, limit: int = DEFAULT_TOKEN_LIMIT) -> dict:
     lines = [_line(m) for m in p["anlar"]] + p["tek_satir_anlar"]
     short = {"saat": p["saat"], "oyun_acik_dk": p["oyun_acik_dk"], "kisaltildi": True,
              "ozet": p["ozet"], "tek_satir_anlar": lines}
+    for key in ("yan_sicramalar", "genel_durum", "genel_durum_kurali"):
+        if key in p:                                 # kurallı hüküm ve yan özet kısa biçimde kalır
+            short[key] = p[key]
     return _trim_short(short, limit)
 
 

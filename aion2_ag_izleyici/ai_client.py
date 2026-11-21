@@ -12,7 +12,7 @@ import socket
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
@@ -110,6 +110,9 @@ class AttemptResult:
     tokens_in: int | None
     tokens_out: int | None
     rate_info: dict
+    # Cevabın gerçekte hangi model tarafından yazıldığı (cevaptaki üst düzey "model"; ör.
+    # "openrouter/free" arka planda başka bir modele yönlenir). Bildirilmediyse None.
+    served_model: str | None = None
 
 
 def _str(value) -> str:
@@ -281,6 +284,8 @@ def call_provider(
         log.warning("Yapay zekâ servisi %s: cevap gövdesi okunamadı.", cfg.name)
         return fail("invalid", rate)
     usage = data.get("usage")
+    served = data.get("model")
+    served = served.strip() if isinstance(served, str) and served.strip() else None
     return AttemptResult(
         "ok",
         _elapsed_ms(start),
@@ -288,6 +293,7 @@ def call_provider(
         _usage_int(usage, "prompt_tokens"),
         _usage_int(usage, "completion_tokens"),
         rate,
+        served,
     )
 
 
@@ -385,14 +391,7 @@ def run_chain(
                 report = parse_report_response(result.text, ids)
             except ValueError as exc:
                 log.warning("Yapay zekâ servisi %s: cevap şemaya uymuyor (%s).", cfg.name, exc)
-                result = AttemptResult(
-                    "invalid",
-                    result.duration_ms,
-                    result.text,
-                    result.tokens_in,
-                    result.tokens_out,
-                    result.rate_info,
-                )
+                result = replace(result, outcome="invalid")
                 on_attempt(cfg, result)
                 continue
             on_attempt(cfg, result)

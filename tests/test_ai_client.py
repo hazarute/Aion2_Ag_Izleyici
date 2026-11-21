@@ -344,6 +344,18 @@ class CallProviderTests(unittest.TestCase):
                                  f"Bearer {FAKE_KEY}")])      # yalnız ilk istek; yönlendirme izlenmedi
         self.assertNotIn(FAKE_KEY, "\n".join(logs.output))
 
+    def test_served_model_is_read_from_the_response(self):
+        def call(extra):
+            body = dict(_ok_body(), **extra)
+            return call_provider(_cfg(), "s", "u", opener=lambda r, timeout=None: _FakeResponse(body))
+
+        self.assertEqual(call({"model": " gercek/model-y "}).served_model, "gercek/model-y")
+        for extra in ({}, {"model": ""}, {"model": "  "}, {"model": None}, {"model": 5},
+                      {"model": ["x"]}):
+            self.assertIsNone(call(extra).served_model, extra)
+        # konumsal kurulum bozulmaz: varsayılan None
+        self.assertIsNone(AttemptResult("ok", 1, "t", 1, 1, {}).served_model)
+
     def test_unusable_success_body_is_invalid(self):
         for body in (b"<html>", {"choices": []}, {"choices": [{"message": {}}]}, [1]):
             res = call_provider(
@@ -487,6 +499,14 @@ class ChainTests(unittest.TestCase):
         self.assertEqual(seen[0].outcome, "invalid")
         self.assertEqual(seen[0].text, "saçma")
         self.assertEqual((seen[0].tokens_in, seen[0].tokens_out), (1, 2))
+
+    def test_invalid_attempt_keeps_served_model(self):
+        caller, _ = self._caller(
+            {"a": AttemptResult("ok", 5, "saçma", 1, 2, {}, "gercek/model-y")})
+        seen = []
+        run_chain([_cfg("a")], "S", "U", set(), lambda c, r: seen.append(r), caller=caller)
+        self.assertEqual(seen[0].outcome, "invalid")
+        self.assertEqual(seen[0].served_model, "gercek/model-y")
 
     def test_chain_returns_none_when_all_fail(self):
         caller, calls = self._caller(

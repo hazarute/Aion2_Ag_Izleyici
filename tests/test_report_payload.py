@@ -67,6 +67,7 @@ class PayloadStatsTest(PayloadTestBase):
         payload = build_payload(self.db, HOUR, END)
         self.assertEqual(set(payload), {
             "saat", "oyun_acik_dk", "warp", "ozet", "anlar", "tek_satir_anlar", "toplam_an",
+            "yan_sicramalar", "genel_durum", "genel_durum_kurali",
             "son_24_saat", "sinirlar", "paket_kaydi"})
         latency = payload["ozet"]["main"]["latency_ms"]
         self.assertEqual(latency, {"ortanca": 50.5, "p95": 95.0, "en_kotu": 100.0,
@@ -554,7 +555,287 @@ class FitPayloadTest(PayloadTestBase):
         tiny = fit_payload(payload, limit=700)
         self.assertTrue(tiny["kisaltildi"])
         self.assertEqual(set(tiny), {"saat", "oyun_acik_dk", "kisaltildi", "ozet",
-                                     "tek_satir_anlar"})
+                                     "tek_satir_anlar", "yan_sicramalar", "genel_durum",
+                                     "genel_durum_kurali"})
+        for key in ("yan_sicramalar", "genel_durum", "genel_durum_kurali"):
+            self.assertEqual(tiny[key], payload[key])
+
+
+class SideBurstTest(PayloadTestBase):
+    """Ana bağlantı etkilenmeden olan yan sunucu sıçramaları tek özette toplanır (2a)."""
+
+    EVENT_S = 600           # olayın saat içindeki başlangıcı (sn)
+
+    def _side_event(self, start_s=EVENT_S, dur_s=3, metric="latency_ms", worst=200.0,
+                    target=None, level="red"):
+        event = self.db.open_event(target or self.side, metric, level, HOUR + start_s * 1000,
+                                   worst, 80.0, "sıçrama")
+        self.db.close_event(event, HOUR + (start_s + dur_s) * 1000)
+
+    def _main_rows(self, from_s, to_s, **kw):
+        self.db.insert_measurements(
+            [self.meas(HOUR + t * 1000, self.main, **kw) for t in range(from_s, to_s)])
+
+    def _payload(self):
+        return build_payload(self.db, HOUR, END)
+
+    def test_healthy_main_removes_side_moment_and_counts_it(self):
+        self._main_rows(540, 660, rtt_ms=20.0, lastrcv_ms=100)
+        self._side_event(worst=250.0)
+        self._side_event(start_s=900, metric="jitter_ms", worst=90.0)     # ana ölçüm yok: kalır
+        self._main_rows(890, 920, rtt_ms=20.0, lastrcv_ms=100)
+        payload = self._payload()
+        self.assertEqual(payload["anlar"], [])
+        self.assertEqual(payload["tek_satir_anlar"], [])
+        self.assertEqual(payload["toplam_an"], 0)
+        self.assertEqual(payload["yan_sicramalar"], {
+            "ana_etkilenmedi": 2, "hedef_sayisi": 1,
+            "metrikler": {"jitter_ms": 1, "latency_ms": 1}, "en_kotu_gecikme_ms": 250.0,
+            "aciklama": rp.SIDE_NOTE})
+
+    def test_empty_side_summary_is_still_written(self):
+        payload = self._payload()
+        self.assertEqual(payload["yan_sicramalar"], {
+            "ana_etkilenmedi": 0, "hedef_sayisi": 0, "metrikler": {},
+            "en_kotu_gecikme_ms": None, "aciklama": rp.SIDE_NOTE})
+
+    def test_two_side_targets_are_counted_separately(self):
+        other = self.db.upsert_target("game", "45.10.20.31", 7778, "Oyun bağlantısı 2", "auto")
+        self._main_rows(540, 960, rtt_ms=20.0, lastrcv_ms=100)
+        self._side_event()
+        self._side_event(start_s=800, target=other)
+        summary = self._payload()["yan_sicramalar"]
+        self.assertEqual((summary["ana_etkilenmedi"], summary["hedef_sayisi"]), (2, 2))
+
+    def test_main_latency_at_yellow_threshold_keeps_moment_as_affected(self):
+        self._main_rows(540, 660, rtt_ms=20.0, lastrcv_ms=100)
+        self._main_rows(601, 602, rtt_ms=80.0, lastrcv_ms=100)      # tam eşik: etkilendi
+        self._side_event()
+        payload = self._payload()
+        [moment] = payload["anlar"]
+        self.assertEqual((moment["katman"], moment["ana_baglanti"]), ("yan", "etkilendi"))
+        self.assertEqual(payload["yan_sicramalar"]["ana_etkilenmedi"], 0)
+
+    def test_main_latency_just_below_threshold_still_counts_as_healthy(self):
+        self._main_rows(540, 660, rtt_ms=79.9, lastrcv_ms=100)
+        self._side_event()
+        payload = self._payload()
+        self.assertEqual(payload["anlar"], [])
+        self.assertEqual(payload["yan_sicramalar"]["ana_etkilenmedi"], 1)
+
+    def test_main_silence_at_yellow_threshold_keeps_moment_as_affected(self):
+        self._main_rows(540, 660, rtt_ms=20.0, lastrcv_ms=100)
+        self._main_rows(603, 604, rtt_ms=20.0, lastrcv_ms=1500)
+        self._side_event()
+        [moment] = self._payload()["anlar"]
+        self.assertEqual(moment["ana_baglanti"], "etkilendi")
+
+    def test_window_is_five_seconds_before_start_and_after_end(self):
+        # olay 600-603 sn: pencere 595..608 sn (uçlar dahil)
+        for spike_s, expected in ((594, "etkilenmedi"), (595, "etkilendi"),
+                                  (608, "etkilendi"), (609, "etkilenmedi")):
+            with self.subTest(spike_s=spike_s):
+                self.db.conn.execute("DELETE FROM measurements")
+                self.db.conn.execute("DELETE FROM events")
+                self.db.conn.commit()
+                self._main_rows(540, 660, rtt_ms=20.0, lastrcv_ms=100)
+                self._main_rows(spike_s, spike_s + 1, rtt_ms=300.0, lastrcv_ms=100)
+                self._side_event()
+                payload = self._payload()
+                if expected == "etkilenmedi":
+                    self.assertEqual(payload["anlar"], [])
+                else:
+                    self.assertEqual(payload["anlar"][0]["ana_baglanti"], "etkilendi")
+
+    def test_missing_main_measurement_is_olcum_yok_and_kept(self):
+        self._side_event()
+        [moment] = self._payload()["anlar"]
+        self.assertEqual(moment["ana_baglanti"], "olcum_yok")
+
+    def test_idle_main_samples_do_not_count_as_a_measurement(self):
+        self._main_rows(540, 660, rtt_ms=20.0, lastrcv_ms=100, idle=True)
+        self._side_event()
+        [moment] = self._payload()["anlar"]
+        self.assertEqual(moment["ana_baglanti"], "olcum_yok")
+
+    def test_single_line_form_carries_main_state(self):
+        for i in range(7):
+            self._side_event(start_s=100 + i * 100)
+        payload = self._payload()
+        self.assertEqual(len(payload["anlar"]), 5)
+        self.assertEqual(len(payload["tek_satir_anlar"]), 2)
+        self.assertTrue(all(line.endswith(" ana=olcum_yok") for line in payload["tek_satir_anlar"]))
+        self.assertEqual(rp._line({"an_id": "a9", "kaynak": "uyari", "katman": "main",
+                                   "metrik": "latency_ms", "seviye": "kirmizi",
+                                   "baslangic": "2026-01-01T10:00:00+03:00", "sure_sn": 3,
+                                   "en_kotu": None}),
+                         "a9 uyari main latency_ms kirmizi 10:00:00 3sn")
+
+    def test_filtering_precedes_the_cut_and_ids_stay_consecutive(self):
+        self._main_rows(0, 3600, rtt_ms=20.0, lastrcv_ms=100)
+        for i in range(40):                                    # hepsi süzülür
+            self._side_event(start_s=100 + i * 60, dur_s=2)
+        self._main_rows(3000, 3001, rtt_ms=300.0, lastrcv_ms=100)
+        self._side_event(start_s=3000, dur_s=2)                # etkilendi, kalır
+        alert = self.db.open_alert("router", "latency_ms", "Ev router'ı", "red",
+                                   HOUR + 200_000, 50.0, 20.0)
+        self.db.close_alert(alert, HOUR + 210_000)
+        payload = self._payload()
+        self.assertEqual(payload["toplam_an"], 2)
+        self.assertEqual(payload["yan_sicramalar"]["ana_etkilenmedi"], 40)
+        self.assertEqual([m["an_id"] for m in payload["anlar"]], ["a1", "a2"])
+        self.assertEqual(payload["tek_satir_anlar"], [])
+
+    def test_more_than_max_moments_after_filtering_is_still_cut(self):
+        for i in range(rp.MAX_MOMENTS + 5):
+            self._side_event(start_s=10 + i * 20, dur_s=2)
+        payload = self._payload()
+        self.assertEqual(payload["toplam_an"], rp.MAX_MOMENTS + 5)
+        ids = [m["an_id"] for m in payload["anlar"]] + [
+            line.split()[0] for line in payload["tek_satir_anlar"]]
+        self.assertEqual(ids, [f"a{i}" for i in range(1, rp.MAX_MOMENTS + 1)])
+
+    def test_no_private_keys_leak_and_payload_is_clean(self):
+        self._main_rows(540, 960, rtt_ms=20.0, lastrcv_ms=100)
+        self._side_event()
+        self._side_event(start_s=800)
+        self._main_rows(800, 801, rtt_ms=300.0, lastrcv_ms=100)
+        payload = self._payload()
+
+        def keys(obj):
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    yield k
+                    yield from keys(v)
+            elif isinstance(obj, list):
+                for v in obj:
+                    yield from keys(v)
+
+        self.assertEqual([k for k in keys(payload) if str(k).startswith("_")], [])
+        self.assertEqual(find_leaks(payload, [MAIN_IP, SIDE_IP, GATEWAY_IP, DISCORD_HOST]), [])
+
+    def test_fit_payload_short_form_keeps_side_summary_and_status(self):
+        self._main_rows(540, 660, rtt_ms=20.0, lastrcv_ms=100)
+        self._side_event()
+        for i in range(25):
+            alert = self.db.open_alert("host", "cpu_psi", "bilgisayar", "red",
+                                       HOUR + 1000_000 + i * 60_000, 60.0, 50.0, detail="x" * 150)
+            self.db.close_alert(alert, HOUR + 1030_000 + i * 60_000)
+        payload = self._payload()
+        short = fit_payload(payload, limit=1500)
+        self.assertTrue(short["kisaltildi"])
+        for key in ("yan_sicramalar", "genel_durum", "genel_durum_kurali"):
+            self.assertEqual(short[key], payload[key])
+        again = fit_payload(short, limit=1200)         # saklanmış kısa içerik daha da kısalır
+        for key in ("yan_sicramalar", "genel_durum", "genel_durum_kurali"):
+            self.assertEqual(again[key], payload[key])
+
+
+class OverallStatusTest(PayloadTestBase):
+    """Genel durum uygulamanın kuralıyla belirlenir (2b)."""
+
+    def _alert(self, layer, level, dur_s, metric="latency_ms", key="Ev router'ı", start_s=100):
+        alert = self.db.open_alert(layer, metric, key, level, HOUR + start_s * 1000, 50.0, 20.0)
+        self.db.close_alert(alert, HOUR + (start_s + dur_s) * 1000)
+
+    def _status(self):
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual(payload["genel_durum_kurali"], rp._STATUS_RULE)
+        return payload["genel_durum"]
+
+    def test_constants_are_named(self):
+        self.assertEqual((rp.STATUS_DURATION_S, rp.STATUS_RED_COUNT), (60, 5))
+
+    def test_quiet_hour_is_good(self):
+        self.assertEqual(self._status(), "iyi")
+
+    def test_red_duration_boundary(self):
+        self._alert("router", "red", 59)
+        self.assertEqual(self._status(), "dikkat")
+        self._alert("main", "red", 1, metric="loss_pct", key="ana", start_s=500)   # toplam 60 sn
+        self.assertEqual(self._status(), "kotu")
+
+    def test_single_red_of_exactly_sixty_seconds_is_bad(self):
+        self._alert("router", "red", 60)
+        self.assertEqual(self._status(), "kotu")
+
+    def test_red_count_boundary(self):
+        for i in range(4):
+            self._alert("internet", "red", 1, key="Discord", start_s=100 + i * 100)
+        self.assertEqual(self._status(), "dikkat")
+        self._alert("internet", "red", 1, key="Discord", start_s=900)
+        self.assertEqual(self._status(), "kotu")
+
+    def test_yellow_duration_boundary(self):
+        self._alert("main", "yellow", 59, key="ana")
+        self.assertEqual(self._status(), "iyi")
+        self._alert("router", "yellow", 1, start_s=500)
+        self.assertEqual(self._status(), "dikkat")
+
+    def test_single_yellow_below_a_minute_is_good(self):
+        self._alert("router", "yellow", 30)
+        self.assertEqual(self._status(), "iyi")
+
+    def test_host_only_red_is_attention_not_bad(self):
+        for i in range(6):
+            self._alert("host", "red", 300, metric="cpu_psi", key="bilgisayar", start_s=100 + i * 400)
+        self.assertEqual(self._status(), "dikkat")
+
+    def test_nic_and_route_red_are_attention(self):
+        self._alert("nic", "red", 5, metric="errors_per_min", key="enp5s0")
+        self.assertEqual(self._status(), "dikkat")
+        self.db.conn.execute("DELETE FROM alerts")
+        self.db.conn.commit()
+        self._alert("route", "red", 5, metric="hop_loss_pct", key="frankfurt")
+        self.assertEqual(self._status(), "dikkat")
+
+    def test_host_yellow_alone_is_good(self):
+        self._alert("host", "yellow", 600, metric="cpu_psi", key="bilgisayar")
+        self.assertEqual(self._status(), "iyi")
+
+    def test_unaffected_side_bursts_alone_are_good(self):
+        rows = [self.meas(HOUR + t * 1000, self.main, rtt_ms=20.0, lastrcv_ms=100)
+                for t in range(0, 1200)]
+        self.db.insert_measurements(rows)
+        for i in range(8):
+            event = self.db.open_event(self.side, "latency_ms", "red", HOUR + 100_000 + i * 100_000,
+                                       300.0, 80.0, "sıçrama")
+            self.db.close_event(event, HOUR + 110_000 + i * 100_000)
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual(payload["yan_sicramalar"]["ana_etkilenmedi"], 8)
+        self.assertEqual(payload["genel_durum"], "iyi")
+
+    def test_affected_side_burst_counts_as_important(self):
+        self.db.insert_measurements([self.meas(HOUR + 101_000, self.main, rtt_ms=400.0)])
+        event = self.db.open_event(self.side, "latency_ms", "red", HOUR + 100_000, 300.0, 80.0, "x")
+        self.db.close_event(event, HOUR + 102_000)
+        self.assertEqual(self._status(), "dikkat")
+
+    def test_side_burst_without_main_measurement_is_not_important(self):
+        event = self.db.open_event(self.side, "latency_ms", "red", HOUR + 100_000, 300.0, 80.0, "x")
+        self.db.close_event(event, HOUR + 102_000)
+        self.assertEqual(self._status(), "iyi")
+
+    def test_main_reconnect_diagnostic_does_not_count(self):
+        diag = self.db.open_diagnostic("main_reconnect", HOUR + 60_000, "connected",
+                                       "Yeniden bağlandı", {}, None)
+        self.db.close_diagnostic(diag, HOUR + 400_000)
+        self.assertEqual(self._status(), "iyi")
+        diag = self.db.open_diagnostic("lan_down", HOUR + 500_000, "connected", "Ev ağı kesildi",
+                                       {}, None)
+        self.db.close_diagnostic(diag, HOUR + 505_000)
+        self.assertEqual(self._status(), "dikkat")
+
+    def test_rule_uses_full_list_before_the_moment_cut(self):
+        for i in range(rp.MAX_MOMENTS + 5):
+            self._alert("router", "red", 1, start_s=10 + i * 20)
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual(payload["toplam_an"], rp.MAX_MOMENTS + 5)
+        self.assertEqual(payload["genel_durum"], "kotu")
+
+    def test_overall_status_ignores_main_reconnect_even_when_red(self):
+        moment = {"katman": "tani", "metrik": "main_reconnect", "seviye": "kirmizi", "sure_sn": 500}
+        self.assertEqual(rp._overall_status([moment]), "iyi")
 
 
 class QuietTest(PayloadTestBase):

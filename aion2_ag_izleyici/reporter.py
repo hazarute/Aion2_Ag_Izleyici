@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
-from .ai_client import SYSTEM_PROMPT, ProviderConfig, load_providers, run_chain
+from .ai_client import GENEL_DURUM, SYSTEM_PROMPT, ProviderConfig, load_providers, run_chain
 from .report_payload import build_payload, estimate_tokens, find_leaks, fit_payload, is_quiet
 
 log = logging.getLogger("aion2_ag_izleyici")
@@ -189,12 +189,17 @@ class Reporter:
             log.warning("Gizlilik taraması %d bulgu buldu; rapor gönderilmedi.", len(leaks))
             return None
 
+        served_models: dict[str, str] = {}      # servis adı -> başarılı cevabı yazan gerçek model
+
         def on_attempt(cfg: ProviderConfig, result) -> None:
             if result.outcome == "quota":
                 self._cooldown[cfg.name] = now_ms + QUOTA_COOLDOWN_MS
+            served = getattr(result, "served_model", None) or cfg.model
+            if result.outcome == "ok":
+                served_models[cfg.name] = served
             try:
                 self._db.insert_ai_attempt(
-                    report_id, int(self._clock() * 1000), cfg.name, cfg.model, result.outcome,
+                    report_id, int(self._clock() * 1000), cfg.name, served, result.outcome,
                     result.duration_ms, result.tokens_in, result.tokens_out, result.rate_info)
             except Exception:
                 log.warning("Yapay zekâ denemesi kaydedilemedi", exc_info=True)
@@ -222,8 +227,11 @@ class Reporter:
             return False
         self._failures.pop(report_id, None)
         cfg, response = outcome
-        self._db.complete_report(report_id, cfg.name, cfg.model, response,
-                                 response["genel_durum"], response["ozet"])
+        rule_status = payload.get("genel_durum")
+        if rule_status in GENEL_DURUM:      # genel durumu uygulamanın kuralı belirler, model değil
+            response = {**response, "genel_durum": rule_status}
+        self._db.complete_report(report_id, cfg.name, served_models.get(cfg.name) or cfg.model,
+                                 response, response["genel_durum"], response["ozet"])
         return True
 
     def _known_hosts(self) -> list[str]:

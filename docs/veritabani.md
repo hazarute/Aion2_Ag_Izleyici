@@ -257,11 +257,11 @@ Saat başına en çok bir rapor satırı vardır (`hour_start_ms` benzersizdir).
 | `ai_reports.created_ms`, `updated_ms` | Satırın açıldığı ve son güncellendiği an. |
 | `ai_reports.payload` | Servise gönderilen içerik (JSON metni; adres ve kullanıcı bilgisi içermez). |
 | `ai_reports.response` | Servisin doğrulanmış cevabı (JSON metni); cevap yoksa `NULL`. |
-| `ai_reports.provider`, `model` | Cevabı veren servis ve model. |
-| `ai_reports.overall`, `summary` | Cevaptan alınan genel durum ve Türkçe özet. |
+| `ai_reports.provider`, `model` | Cevabı veren servis ve modeli. Servis cevapta gerçek model adını bildirdiyse o yazılır (ör. `openrouter/free` arka planda başka bir modele yönlenebilir); bildirmediyse ayar dosyasındaki ad. |
+| `ai_reports.overall`, `summary` | Genel durum ve Türkçe özet. Özet cevaptan alınır; genel durum, rapor içeriğinde `genel_durum` varsa uygulamanın kuralıyla belirlenen değerdir (cevaptakinin yerine geçer), yoksa (eski bekleyen raporlar) cevaptaki değerdir. |
 | `ai_reports.fail_reason` | `failed` durumunda neden. |
 | `ai_attempts.report_id` | Hangi rapor (`ai_reports.id`). |
-| `ai_attempts.ts_ms`, `provider`, `model` | Denemenin zamanı, servisi ve modeli. |
+| `ai_attempts.ts_ms`, `provider`, `model` | Denemenin zamanı, servisi ve modeli (cevapta bildirilen gerçek model; yoksa ayar dosyasındaki ad). |
 | `ai_attempts.outcome` | `ok`, `quota`, `http_error`, `timeout`, `network` ya da `invalid`. |
 | `ai_attempts.duration_ms` | Çağrının süresi. |
 | `ai_attempts.tokens_in`, `tokens_out` | Servisin bildirdiği belirteç sayıları; bildirilmediyse `NULL`. |

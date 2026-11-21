@@ -131,7 +131,7 @@ class QuietAndSendTest(ReporterTestBase):
         self.add_game_hour(hour)
         alert = self.db.open_alert("router", "latency_ms", "Ev router'ı", "red", hour + 60_000,
                                    50.0, 20.0)
-        self.db.close_alert(alert, hour + 120_000)
+        self.db.close_alert(alert, hour + 100_000)         # 40 sn kırmızı: kural "dikkat" verir
         self.chain.outcomes = [(["quota", "ok"], RESPONSE)]
         self.reporter.step(NOW)
         row = self.by_hour()[hour]
@@ -369,6 +369,62 @@ class QuietAndSendTest(ReporterTestBase):
         with self.assertRaises(RuntimeError):
             self.reporter.step(NOW)
         self.assertEqual(self.by_hour()[hour]["status"], "pending")   # satır kaldı, sonra denenir
+
+
+class RuleStatusAndServedModelTest(ReporterTestBase):
+    def _red_router_hour(self, seconds):
+        hour = BASE + 9 * H
+        self.add_game_hour(hour)
+        alert = self.db.open_alert("router", "latency_ms", "Ev router'ı", "red", hour + 60_000,
+                                   50.0, 20.0)
+        self.db.close_alert(alert, hour + 60_000 + seconds * 1000)
+        return hour
+
+    def test_rule_status_in_payload_replaces_the_ai_status(self):
+        hour = self._red_router_hour(60)              # kural: kotu; model "dikkat" diyor
+        self.reporter.step(NOW)
+        row = self.by_hour()[hour]
+        self.assertEqual(row["payload"]["genel_durum"], "kotu")
+        self.assertEqual(row["overall"], "kotu")
+        self.assertEqual(row["response"]["genel_durum"], "kotu")
+        self.assertEqual(row["response"]["ozet"], RESPONSE["ozet"])
+        self.assertEqual(RESPONSE["genel_durum"], "dikkat")      # girdi sözlüğü değişmedi
+
+    def test_ai_status_stays_when_payload_has_no_rule_status(self):
+        hour = BASE + 9 * H
+        self.db.create_report(hour, "pending", {"saat": "eski", "anlar": [], "tek_satir_anlar": []})
+        self.reporter.step(NOW)
+        row = self.by_hour()[hour]
+        self.assertEqual((row["overall"], row["response"]["genel_durum"]), ("dikkat", "dikkat"))
+
+    def test_served_model_is_recorded_for_attempts_and_report(self):
+        hour = self._red_router_hour(40)
+
+        def chain(providers, system_prompt, user_content, valid_ids, on_attempt, prepare=None):
+            on_attempt(PROVIDER, AttemptResult("quota", 5, None, None, None, {}))
+            on_attempt(PROVIDER, AttemptResult("ok", 7, "{}", 1, 2, {}, "gercek/model-y"))
+            return PROVIDER, RESPONSE
+
+        self.reporter._chain = chain
+        self.reporter.step(NOW)
+        row = self.by_hour()[hour]
+        self.assertEqual(row["model"], "gercek/model-y")
+        self.assertEqual([a[2] for a in self.attempts()], ["model-x", "gercek/model-y"])
+
+    def test_missing_or_blank_served_model_falls_back_to_configured_model(self):
+        for served in (None, ""):
+            with self.subTest(served=served):
+                self.db.conn.execute("DELETE FROM ai_attempts")
+                self.db.conn.execute("DELETE FROM ai_reports")
+                self.db.conn.commit()
+                hour = self._red_router_hour(40)
+                self.reporter._chain = (
+                    lambda providers, sp, uc, ids, on_attempt, prepare=None, s=served:
+                    (on_attempt(PROVIDER, AttemptResult("ok", 7, "{}", 1, 2, {}, s)),
+                     (PROVIDER, RESPONSE))[1])
+                self.reporter.step(NOW)
+                self.assertEqual(self.by_hour()[hour]["model"], "model-x")
+                self.assertEqual(self.attempts()[0][2], "model-x")
 
 
 class CatchUpTest(ReporterTestBase):
