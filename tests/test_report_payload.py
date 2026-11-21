@@ -848,8 +848,8 @@ class OverallStatusTest(PayloadTestBase):
 
     def test_overall_status_ignores_main_reconnect_even_when_red(self):
         moment = {"katman": "tani", "metrik": "main_reconnect", "seviye": "kirmizi", "sure_sn": 500,
-                  "_anchor": HOUR + 1000}
-        self.assertEqual(rp._overall_status([moment], END), "iyi")
+                  "_start": HOUR + 1000}
+        self.assertEqual(rp._overall_status([moment], HOUR, END), "iyi")
 
     def test_merge_gap_constant_is_five_seconds(self):
         self.assertEqual(rp.STATUS_MERGE_GAP_MS, 5000)
@@ -896,10 +896,38 @@ class OverallStatusTest(PayloadTestBase):
 
     def test_zero_duration_moment_counts_as_one_second_and_hour_clip(self):
         zero = {"katman": "router", "metrik": "latency_ms", "seviye": "kirmizi", "sure_sn": 0}
-        episodes = rp._merged_episodes([dict(zero, _anchor=END - 500)], END)
+        episodes = rp._merged_episodes([dict(zero, _start=END - 500)], HOUR, END)
         self.assertEqual(episodes, [(END - 500, END)])           # saat sonuna kırpılır
-        moments = [dict(zero, _anchor=HOUR + i * 10_000) for i in range(5)]
-        self.assertEqual(rp._overall_status(moments, END), "kotu")
+        moments = [dict(zero, _start=HOUR + i * 10_000) for i in range(5)]
+        self.assertEqual(rp._overall_status(moments, HOUR, END), "kotu")
+
+    def test_moment_started_before_the_hour_counts_only_its_part_inside(self):
+        # saatten 50 dk önce başlayıp saate 10 sn giren kırmızı an: bu saatte 10 sn -> dikkat
+        alert = self.db.open_alert("router", "latency_ms", "Ev router'ı", "red",
+                                   HOUR - 50 * 60_000, 50.0, 20.0)
+        self.db.close_alert(alert, HOUR + 10_000)
+        self.assertEqual(self._status(), "dikkat")
+        # sonraki ayrı bölümü yutmaz: 10 sn + 5 sn = 15 sn, iki bölüm
+        self._alert("internet", "red", 5, key="Discord", start_s=1000)
+        self.assertEqual(self._status(), "dikkat")
+        self._alert("main", "red", 46, key="ana", metric="loss_pct", start_s=2000)   # 10+5+46 >= 60
+        self.assertEqual(self._status(), "kotu")
+
+    def test_moment_ending_before_the_hour_or_starting_after_it_is_dropped(self):
+        before = {"_start": HOUR - 120_000, "sure_sn": 60}
+        after = {"_start": END + 1000, "sure_sn": 60}
+        self.assertEqual(rp._merged_episodes([before, after], HOUR, END), [])
+        straddle = {"_start": HOUR - 30_000, "sure_sn": 40}
+        self.assertEqual(rp._merged_episodes([straddle], HOUR, END), [(HOUR, HOUR + 10_000)])
+
+    def test_internal_keys_never_reach_the_payload(self):
+        alert = self.db.open_alert("router", "latency_ms", "Ev router'ı", "red",
+                                   HOUR - 60_000, 50.0, 20.0)
+        self.db.close_alert(alert, HOUR + 10_000)
+        for i in range(6):
+            self._alert("router", "red", 3, start_s=100 + i * 100, metric="jitter_ms")
+        text = json.dumps(build_payload(self.db, HOUR, END))
+        self.assertNotIn('"_', text)
 
 
 class QuietTest(PayloadTestBase):

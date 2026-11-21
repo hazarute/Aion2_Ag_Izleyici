@@ -490,11 +490,12 @@ def _main_state(series: _Series, start_ms: int, duration_s: int) -> str:
 def _split_side_moments(moments: list[dict], series: _Series) -> tuple[list[dict], dict]:
     """Ana bağlantı etkilenmeden olan yan sıçramaları anlardan çıkarıp tek özette toplar.
 
-    Kalan yan anlar `ana_baglanti` alanı alır. Her anın içsel `_start` anahtarı burada atılır."""
+    Kalan yan anlar `ana_baglanti` alanı alır. İçsel `_start` anahtarı genel durum hesabı için
+    kalır; `build_payload` içerikten önce atar."""
     kept: list[dict] = []
     dropped: list[dict] = []
     for moment in moments:
-        start = moment.pop("_start")
+        start = moment["_start"]
         if moment["kaynak"] == "olay" and moment["katman"] == "yan":
             state = _main_state(series, start, moment["sure_sn"])
             if state == "etkilenmedi":
@@ -524,14 +525,21 @@ _STATUS_RULE = (
     f"yol takibinde kırmızı an varsa dikkat; aksi halde iyi.")
 
 
-def _merged_episodes(moments: list[dict], hour_end_ms: int) -> list[tuple[int, int]]:
-    """Anların zaman aralıklarının birleşimi: [başlangıç, başlangıç + max(sure_sn, 1) sn], saate
-    kırpılmış; aralarında en çok STATUS_MERGE_GAP_MS boşluk olanlar (katman, hedef ve ölçüm
-    fark etmeksizin) tek bölüm olur."""
-    spans = sorted((m["_anchor"], min(m["_anchor"] + max(m["sure_sn"], 1) * 1000, hour_end_ms))
-                   for m in moments)
+def _merged_episodes(moments: list[dict], hour_start_ms: int,
+                     hour_end_ms: int) -> list[tuple[int, int]]:
+    """Anların zaman aralıklarının birleşimi: [gerçek başlangıç, gerçek başlangıç + max(sure_sn, 1)
+    sn], iki ucu da saate kırpılmış (saat dışında kalan ya da kırpılınca boşalan aralık sayılmaz);
+    aralarında en çok STATUS_MERGE_GAP_MS boşluk olanlar (katman, hedef ve ölçüm fark etmeksizin)
+    tek bölüm olur."""
+    spans = []
+    for m in moments:
+        start = m["_start"]
+        lo = max(start, hour_start_ms)
+        hi = min(start + max(m["sure_sn"], 1) * 1000, hour_end_ms)
+        if hi > lo:
+            spans.append((lo, hi))
     merged: list[list[int]] = []
-    for start, end in spans:
+    for start, end in sorted(spans):
         if merged and start - merged[-1][1] <= STATUS_MERGE_GAP_MS:
             merged[-1][1] = max(merged[-1][1], end)
         else:
@@ -539,8 +547,8 @@ def _merged_episodes(moments: list[dict], hour_end_ms: int) -> list[tuple[int, i
     return [(a, b) for a, b in merged]
 
 
-def _overall_status(moments: list[dict], hour_end_ms: int) -> str:
-    """Uygulamanın kuralıyla genel durum ('iyi' | 'dikkat' | 'kotu'). Anlar `_anchor` taşır."""
+def _overall_status(moments: list[dict], hour_start_ms: int, hour_end_ms: int) -> str:
+    """Uygulamanın kuralıyla genel durum ('iyi' | 'dikkat' | 'kotu'). Anlar `_start` taşır."""
     important, minor_red = [], False
     for m in moments:
         layer = m["katman"]
@@ -550,8 +558,10 @@ def _overall_status(moments: list[dict], hour_end_ms: int) -> str:
             important.append(m)
         elif layer in ("host", "nic", "route") and m["seviye"] == "kirmizi":
             minor_red = True
-    red = _merged_episodes([m for m in important if m["seviye"] == "kirmizi"], hour_end_ms)
-    yellow = _merged_episodes([m for m in important if m["seviye"] == "sari"], hour_end_ms)
+    red = _merged_episodes([m for m in important if m["seviye"] == "kirmizi"],
+                           hour_start_ms, hour_end_ms)
+    yellow = _merged_episodes([m for m in important if m["seviye"] == "sari"],
+                              hour_start_ms, hour_end_ms)
     red_s = sum(b - a for a, b in red) / 1000
     if red_s >= STATUS_DURATION_S or len(red) >= STATUS_RED_COUNT:
         return "kotu"
@@ -673,7 +683,8 @@ def build_payload(db, hour_start_ms: int, hour_end_ms: int, pcap_installed: bool
 
     moments, side_summary = _split_side_moments(
         _moments(db, hour_start_ms, hour_end_ms, targets, labels, masker), series)
-    overall = _overall_status(moments, hour_end_ms)          # MAX_MOMENTS kesiminden önceki tam liste
+    # MAX_MOMENTS kesiminden önceki tam liste üzerinden
+    overall = _overall_status(moments, hour_start_ms, hour_end_ms)
     total_moments = len(moments)
     moments = moments[:MAX_MOMENTS]
     traces = _trace_summaries(db, hour_start_ms, hour_end_ms, masker)
@@ -681,6 +692,7 @@ def build_payload(db, hour_start_ms: int, hour_end_ms: int, pcap_installed: bool
     windowed, lines = [], []
     for index, moment in enumerate(moments, 1):
         anchor = moment.pop("_anchor")
+        moment.pop("_start", None)
         moment["an_id"] = f"a{index}"
         if index <= MAX_WINDOWED_MOMENTS:
             moment["pencere"] = _window(series, anchor)
