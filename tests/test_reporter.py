@@ -411,6 +411,22 @@ class RuleStatusAndServedModelTest(ReporterTestBase):
         self.assertEqual(row["model"], "gercek/model-y")
         self.assertEqual([a[2] for a in self.attempts()], ["model-x", "gercek/model-y"])
 
+    def test_attempt_turned_invalid_by_the_chain_still_records_served_model(self):
+        from aion2_ag_izleyici.ai_client import run_chain
+        hour = self._red_router_hour(40)
+        replies = [AttemptResult("ok", 7, "bu JSON değil", 1, 2, {}, "gercek/model-y"),
+                   AttemptResult("ok", 9, json.dumps(RESPONSE), 1, 2, {}, "gercek/model-z")]
+        self.reporter._chain = lambda *a, **kw: run_chain(
+            *a, caller=lambda cfg, system, user: replies.pop(0), **kw)
+        self.providers = [PROVIDER, ProviderConfig("ikinci", "https://b.example.invalid/v1",
+                                                   "model-q", "baska-anahtar")]
+        self.reporter.step(NOW)
+        attempts = self.attempts()
+        self.assertEqual([(a[2], a[3]) for a in attempts],
+                         [("gercek/model-y", "invalid"), ("gercek/model-z", "ok")])
+        self.assertEqual((self.by_hour()[hour]["provider"], self.by_hour()[hour]["model"]),
+                         ("ikinci", "gercek/model-z"))
+
     def test_missing_or_blank_served_model_falls_back_to_configured_model(self):
         for served in (None, ""):
             with self.subTest(served=served):

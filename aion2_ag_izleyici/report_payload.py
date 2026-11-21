@@ -39,7 +39,8 @@ MAX_WARP_CHANGES = 10
 SIDE_CHECK_MARGIN_MS = 5000   # yan sıçramada ana bağlantıya bakılan pencerenin ±payı
 # Genel durum kuralının eşikleri (süre = önemli katmanlardaki toplam süre).
 STATUS_DURATION_S = 60
-STATUS_RED_COUNT = 5
+STATUS_RED_COUNT = 5            # kırmızı bölüm sayısı (birleştirilmiş aralıklar)
+STATUS_MERGE_GAP_MS = 5000      # bu kadar ya da daha az boşluklu anlar tek bölüm sayılır
 
 # --- adres kalıpları ---------------------------------------------------------------------
 
@@ -481,7 +482,7 @@ def _main_state(series: _Series, start_ms: int, duration_s: int) -> str:
         return "olcum_yok"
     silence = values(("main", "silence_ms"))
     if (max(latency) < LAYER_THRESHOLDS[("main", "latency_ms")][0]
-            and max(silence, default=0.0) < LAYER_THRESHOLDS[("main", "silence_ms")][0]):
+            and max(silence, default=0.0) < LAYER_THRESHOLDS[("main", "silence_ms")][1]):
         return "etkilenmedi"
     return "etkilendi"
 
@@ -515,14 +516,31 @@ def _split_side_moments(moments: list[dict], series: _Series) -> tuple[list[dict
 
 
 _STATUS_RULE = (
-    f"Ana bağlantı, router, internet, ana bağlantıyı etkileyen yan sıçramalar ve tanılarda "
-    f"kırmızı anların toplam süresi {STATUS_DURATION_S} sn ya da sayısı {STATUS_RED_COUNT} veya "
-    f"üstüyse kötü; bu katmanlarda en az bir kırmızı an, toplam {STATUS_DURATION_S} sn sarı süre "
-    f"ya da bilgisayar, ağ kartı veya yol takibinde kırmızı an varsa dikkat; aksi halde iyi.")
+    f"Ana bağlantı, router, internet, ana bağlantıyı etkileyen yan sıçramalar ve tanılardaki "
+    f"kırmızı anlar, aralarında en çok {STATUS_MERGE_GAP_MS // 1000} sn boşluk olanlar tek "
+    f"bölüm sayılarak birleştirilir; kırmızı bölümlerin toplam süresi {STATUS_DURATION_S} sn ya "
+    f"da sayısı {STATUS_RED_COUNT} veya üstüyse kötü; bu katmanlarda en az bir kırmızı an, "
+    f"birleştirilmiş sarı sürenin toplamı {STATUS_DURATION_S} sn ya da bilgisayar, ağ kartı veya "
+    f"yol takibinde kırmızı an varsa dikkat; aksi halde iyi.")
 
 
-def _overall_status(moments: list[dict]) -> str:
-    """Uygulamanın kuralıyla genel durum ('iyi' | 'dikkat' | 'kotu')."""
+def _merged_episodes(moments: list[dict], hour_end_ms: int) -> list[tuple[int, int]]:
+    """Anların zaman aralıklarının birleşimi: [başlangıç, başlangıç + max(sure_sn, 1) sn], saate
+    kırpılmış; aralarında en çok STATUS_MERGE_GAP_MS boşluk olanlar (katman, hedef ve ölçüm
+    fark etmeksizin) tek bölüm olur."""
+    spans = sorted((m["_anchor"], min(m["_anchor"] + max(m["sure_sn"], 1) * 1000, hour_end_ms))
+                   for m in moments)
+    merged: list[list[int]] = []
+    for start, end in spans:
+        if merged and start - merged[-1][1] <= STATUS_MERGE_GAP_MS:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return [(a, b) for a, b in merged]
+
+
+def _overall_status(moments: list[dict], hour_end_ms: int) -> str:
+    """Uygulamanın kuralıyla genel durum ('iyi' | 'dikkat' | 'kotu'). Anlar `_anchor` taşır."""
     important, minor_red = [], False
     for m in moments:
         layer = m["katman"]
@@ -532,14 +550,14 @@ def _overall_status(moments: list[dict]) -> str:
             important.append(m)
         elif layer in ("host", "nic", "route") and m["seviye"] == "kirmizi":
             minor_red = True
-    red = [m["sure_sn"] for m in important if m["seviye"] == "kirmizi"]
-    yellow_s = sum(m["sure_sn"] for m in important if m["seviye"] == "sari")
-    if sum(red) >= STATUS_DURATION_S or len(red) >= STATUS_RED_COUNT:
+    red = _merged_episodes([m for m in important if m["seviye"] == "kirmizi"], hour_end_ms)
+    yellow = _merged_episodes([m for m in important if m["seviye"] == "sari"], hour_end_ms)
+    red_s = sum(b - a for a, b in red) / 1000
+    if red_s >= STATUS_DURATION_S or len(red) >= STATUS_RED_COUNT:
         return "kotu"
-    if red or yellow_s >= STATUS_DURATION_S or minor_red:
+    if red or sum(b - a for a, b in yellow) / 1000 >= STATUS_DURATION_S or minor_red:
         return "dikkat"
     return "iyi"
-
 
 
 def _trace_summaries(db, hour_start: int, hour_end: int, masker: Masker) -> list[dict]:
@@ -655,7 +673,7 @@ def build_payload(db, hour_start_ms: int, hour_end_ms: int, pcap_installed: bool
 
     moments, side_summary = _split_side_moments(
         _moments(db, hour_start_ms, hour_end_ms, targets, labels, masker), series)
-    overall = _overall_status(moments)          # MAX_MOMENTS kesiminden önceki tam liste
+    overall = _overall_status(moments, hour_end_ms)          # MAX_MOMENTS kesiminden önceki tam liste
     total_moments = len(moments)
     moments = moments[:MAX_MOMENTS]
     traces = _trace_summaries(db, hour_start_ms, hour_end_ms, masker)

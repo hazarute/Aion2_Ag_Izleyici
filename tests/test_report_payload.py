@@ -7,6 +7,7 @@ from types import SimpleNamespace as NS
 
 from aion2_ag_izleyici import report_payload as rp
 from aion2_ag_izleyici.db import Database, MeasurementRow
+from aion2_ag_izleyici.thresholds import LAYER_THRESHOLDS
 from aion2_ag_izleyici.report_payload import (
     DEFAULT_TOKEN_LIMIT, IPV4_RE, IPV6_RE, Masker, build_payload, estimate_tokens, find_leaks, fit_payload, is_quiet)
 
@@ -623,12 +624,24 @@ class SideBurstTest(PayloadTestBase):
         self.assertEqual(payload["anlar"], [])
         self.assertEqual(payload["yan_sicramalar"]["ana_etkilenmedi"], 1)
 
-    def test_main_silence_at_yellow_threshold_keeps_moment_as_affected(self):
-        self._main_rows(540, 660, rtt_ms=20.0, lastrcv_ms=100)
-        self._main_rows(603, 604, rtt_ms=20.0, lastrcv_ms=1500)
-        self._side_event()
-        [moment] = self._payload()["anlar"]
-        self.assertEqual(moment["ana_baglanti"], "etkilendi")
+    def test_main_silence_limit_is_the_red_threshold(self):
+        # sarı eşik (1500) ve altı etkilemez; 2999 etkilemez, kırmızı eşik 3000 etkiler
+        self.assertEqual(LAYER_THRESHOLDS[("main", "silence_ms")], (1500, 3000))
+        for silence, expected in ((1500, "etkilenmedi"), (2999, "etkilenmedi"),
+                                  (3000, "etkilendi")):
+            with self.subTest(silence=silence):
+                self.db.conn.execute("DELETE FROM measurements")
+                self.db.conn.execute("DELETE FROM events")
+                self.db.conn.commit()
+                self._main_rows(540, 660, rtt_ms=20.0, lastrcv_ms=100)
+                self._main_rows(603, 604, rtt_ms=20.0, lastrcv_ms=silence)
+                self._side_event()
+                payload = self._payload()
+                if expected == "etkilenmedi":
+                    self.assertEqual(payload["anlar"], [])
+                    self.assertEqual(payload["yan_sicramalar"]["ana_etkilenmedi"], 1)
+                else:
+                    self.assertEqual(payload["anlar"][0]["ana_baglanti"], "etkilendi")
 
     def test_window_is_five_seconds_before_start_and_after_end(self):
         # olay 600-603 sn: pencere 595..608 sn (uçlar dahil)
@@ -834,8 +847,59 @@ class OverallStatusTest(PayloadTestBase):
         self.assertEqual(payload["genel_durum"], "kotu")
 
     def test_overall_status_ignores_main_reconnect_even_when_red(self):
-        moment = {"katman": "tani", "metrik": "main_reconnect", "seviye": "kirmizi", "sure_sn": 500}
-        self.assertEqual(rp._overall_status([moment]), "iyi")
+        moment = {"katman": "tani", "metrik": "main_reconnect", "seviye": "kirmizi", "sure_sn": 500,
+                  "_anchor": HOUR + 1000}
+        self.assertEqual(rp._overall_status([moment], END), "iyi")
+
+    def test_merge_gap_constant_is_five_seconds(self):
+        self.assertEqual(rp.STATUS_MERGE_GAP_MS, 5000)
+
+    def test_overlapping_red_moments_are_one_episode(self):
+        # her sıçrama iki ölçüden iki an üretir (gecikme + titreşim); 4 sıçrama = 4 bölüm
+        for i in range(4):
+            self._alert("router", "red", 3, start_s=100 + i * 100)
+            self._alert("router", "red", 3, metric="jitter_ms", start_s=100 + i * 100)
+        self.assertEqual(self._status(), "dikkat")
+        self._alert("router", "red", 3, start_s=900)
+        self._alert("router", "red", 3, metric="jitter_ms", start_s=900)      # 5. bölüm
+        self.assertEqual(self._status(), "kotu")
+
+    def test_overlapping_red_durations_are_not_added_up(self):
+        self._alert("router", "red", 40, start_s=100)
+        self._alert("internet", "red", 40, key="Discord", start_s=110)     # birleşim 50 sn
+        self.assertEqual(self._status(), "dikkat")
+        self._alert("main", "red", 40, metric="loss_pct", key="ana", start_s=140)   # birleşim 80 sn
+        self.assertEqual(self._status(), "kotu")
+
+    def test_gap_of_five_seconds_merges_but_six_does_not(self):
+        for step, expected in ((6, "dikkat"), (7, "kotu")):
+            with self.subTest(step=step):
+                self.db.conn.execute("DELETE FROM alerts")
+                self.db.conn.commit()
+                for i in range(5):          # 1 sn'lik beş kırmızı; boşluk 5 sn / 6 sn
+                    self._alert("router", "red", 1, start_s=100 + i * step)
+                self.assertEqual(self._status(), expected)
+
+    def test_four_and_five_separate_short_episodes(self):
+        for i in range(4):
+            self._alert("main", "red", 2, metric="loss_pct", key="ana", start_s=100 + i * 60)
+        self.assertEqual(self._status(), "dikkat")
+        self._alert("main", "red", 2, metric="loss_pct", key="ana", start_s=400)
+        self.assertEqual(self._status(), "kotu")
+
+    def test_yellow_total_uses_merged_intervals(self):
+        self._alert("router", "yellow", 40, start_s=100)
+        self._alert("router", "yellow", 40, metric="jitter_ms", start_s=110)   # birleşim 50 sn
+        self.assertEqual(self._status(), "iyi")
+        self._alert("main", "yellow", 20, key="ana", start_s=500)               # toplam 70 sn
+        self.assertEqual(self._status(), "dikkat")
+
+    def test_zero_duration_moment_counts_as_one_second_and_hour_clip(self):
+        zero = {"katman": "router", "metrik": "latency_ms", "seviye": "kirmizi", "sure_sn": 0}
+        episodes = rp._merged_episodes([dict(zero, _anchor=END - 500)], END)
+        self.assertEqual(episodes, [(END - 500, END)])           # saat sonuna kırpılır
+        moments = [dict(zero, _anchor=HOUR + i * 10_000) for i in range(5)]
+        self.assertEqual(rp._overall_status(moments, END), "kotu")
 
 
 class QuietTest(PayloadTestBase):
