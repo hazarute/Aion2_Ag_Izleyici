@@ -18,6 +18,7 @@ from datetime import datetime
 from types import SimpleNamespace
 from typing import Iterable, Optional
 
+from .diagnosis import CODE_HOST_SLEEP
 from .host_readers import HOST_INTERVAL_S
 from .route_trace import ROUTE_TARGETS, analyze_trace
 from .stats import JITTER_WINDOW
@@ -407,6 +408,23 @@ def _warp_summary(warp_rows, hour_start: int, hour_end: int) -> dict:
     return {"baslangic": rows[0][1], "durum": current, "degisimler": changes[:MAX_WARP_CHANGES]}
 
 
+SLEEP_NOTE = "The computer was asleep; no measurements were taken and this is not a network fault."
+
+
+def _sleep_summary(db, hour_start: int, hour_end: int) -> dict:
+    """Saate düşen bilgisayar uykusu dönemleri (`host_sleep` tanıları), saate kırpılmış."""
+    periods, total_ms = [], 0
+    rows = [d for d in db.diagnostics_between(hour_start, hour_end) if d["code"] == CODE_HOST_SLEEP]
+    for d in sorted(rows, key=lambda r: (r["start_ms"], r["id"])):
+        lo = max(d["start_ms"], hour_start)
+        hi = min(hour_end if d["end_ms"] is None else d["end_ms"], hour_end)
+        if hi <= lo:
+            continue
+        total_ms += hi - lo
+        periods.append({"baslangic": _iso(lo), "bitis": _iso(hi), "sure_sn": int((hi - lo) / 1000)})
+    return {"sure_dk": round(total_ms / 60_000, 1), "donemler": periods, "aciklama": SLEEP_NOTE}
+
+
 def _window(series: _Series, anchor_ms: int, span_s: int = WINDOW_SPAN_S) -> list[dict]:
     slices = []
     for offset in range(-span_s, span_s, WINDOW_SLICE_S):
@@ -469,6 +487,8 @@ def _moments(db, hour_start: int, hour_end: int, targets: list[dict],
             item["ayrinti"] = e["detail"]
         found.append(item)
     for d in db.diagnostics_between(hour_start, hour_end):
+        if d["code"] == CODE_HOST_SLEEP:      # uyku an değildir; "uyku" alanında özetlenir
+            continue
         item = {"kaynak": "tani", "katman": "tani", "metrik": d["code"],
                 "seviye": "bilgi" if d["code"] == "main_reconnect" else "kirmizi",
                 "start": d["start_ms"], "end": d["end_ms"], "en_kotu": _num(d["worst_value"]),
@@ -869,6 +889,7 @@ def build_payload(db, hour_start_ms: int, hour_end_ms: int, pcap_installed: bool
         "oyun_acik_dk": sum(1 for m in game_minutes
                             if hour_start_ms <= m * 60_000 < hour_end_ms),
         "warp": _warp_summary(warp_rows, hour_start_ms, hour_end_ms),
+        "uyku": _sleep_summary(db, hour_start_ms, hour_end_ms),
         "ozet": summary,
         "anlar": windowed,
         "tek_satir_anlar": lines,
@@ -960,8 +981,8 @@ def fit_payload(payload: dict, limit: int = DEFAULT_TOKEN_LIMIT) -> dict:
     lines = [_line(m) for m in p["anlar"]] + p["tek_satir_anlar"]
     short = {"saat": p["saat"], "oyun_acik_dk": p["oyun_acik_dk"], "kisaltildi": True,
              "ozet": p["ozet"], "tek_satir_anlar": lines}
-    for key in ("yan_sicramalar", "genel_durum", "genel_durum_kurali"):
-        if key in p:                                 # kurallı hüküm ve yan özet kısa biçimde kalır
+    for key in ("yan_sicramalar", "genel_durum", "genel_durum_kurali", "uyku"):
+        if key in p:                                 # kurallı hüküm, yan özet ve uyku kısa biçimde kalır
             short[key] = p[key]
     single = p.get("internet_tek_hedef")
     if single and single.get("diger_hedefler_normal"):   # boşsa kısa biçimde yer kaplamaz
@@ -988,4 +1009,10 @@ def _trim_short(short: dict, limit: int) -> dict:
             short["ozet"][layer].pop(metric, None)
             if not short["ozet"][layer]:
                 del short["ozet"][layer]
+    sleep = short.get("uyku")
+    if isinstance(sleep, dict) and estimate_tokens(short) > limit:
+        # En son uyku sıkışır ama alan kalır: açıklama talimatta da var, sonra dönem listesi gider.
+        short["uyku"] = {k: v for k, v in sleep.items() if k != "aciklama"}
+        if estimate_tokens(short) > limit:
+            short["uyku"] = {"sure_dk": sleep.get("sure_dk", 0), "donemler": []}
     return short

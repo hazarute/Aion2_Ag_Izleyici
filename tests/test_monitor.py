@@ -12,7 +12,8 @@ from aion2_ag_izleyici import monitor as monitor_mod
 from aion2_ag_izleyici.db import Database
 from aion2_ag_izleyici.host_readers import HostSample
 from aion2_ag_izleyici.monitor import (ACTIVE_MIN_INTERVAL_S, MAIN_GRACE_S, MIN_EVAL_SEGS,
-                                       MIN_LOSS_SAMPLES, WARP_REFRESH_S, Monitor, Readers)
+                                       MIN_LOSS_SAMPLES, RESUME_GRACE_S, SLEEP_MIN_S,
+                                       WARP_REFRESH_S, Monitor, Readers)
 from aion2_ag_izleyici.probes import ProbeResult, Resolver
 from aion2_ag_izleyici.settings import merge_settings
 
@@ -63,8 +64,9 @@ class MonitorTestBase(unittest.TestCase):
         self.resolve_map = {"gateway.discord.gg": DISCORD_IP}
         self.now = 1_000_000.0      # duvar saati: yalnızca ts_ms ve olay zamanları
         self.mono = 50_000.0        # tekdüze saat: aralık/hız sınırı/yenileme/temizlik
+        self.suspended = 0.0        # toplam uyku süresi (boot saati − tekdüze saat), sn
         self.mon = Monitor(self.db, self._readers(), clock=lambda: self.now,
-                           mono=lambda: self.mono)
+                           mono=lambda: self.mono, suspended=lambda: self.suspended)
         self.mon.ensure_default_targets()
 
     def _readers(self) -> Readers:
@@ -1395,7 +1397,8 @@ class MonitorFaz2TestBase(MonitorTestBase):
         if sampler is not None:
             sampler._mono = lambda: self.mono
         mon = Monitor(db or self.db, self._readers(), clock=lambda: self.now,
-                      mono=lambda: self.mono, host_sampler=sampler)
+                      mono=lambda: self.mono, host_sampler=sampler,
+                      suspended=lambda: self.suspended)
         mon.ensure_default_targets()
         return mon
 
@@ -1834,6 +1837,154 @@ class MonitorFaz1EventsUnchangedTest(MonitorFaz2TestBase):
             extended = self.run_scenario(self.db, faz2=True)
         self.assertTrue(plain[0])                          # senaryo gerçekten olay üretiyor
         self.assertEqual(extended, plain)
+
+
+class MonitorSleepTest(MonitorFaz2TestBase):
+    """Bilgisayar uykusu: sahte `suspended` saatiyle; uyku ağ arızası sayılmaz."""
+
+    def setUp(self):
+        super().setUp()
+        self.router_ok = True
+
+        def icmp(ip):
+            self.calls["icmp"].append(ip)
+            return ProbeResult(True, 1.0, None) if self.router_ok else \
+                ProbeResult(False, None, "zaman aşımı")
+
+        self.mon._readers.icmp = icmp
+
+    def diag(self, code=None):
+        return [d for d in self.db.diagnostics_between(0, 10**13)
+                if code is None or d["code"] == code]
+
+    def sleep(self, seconds: float, awake_s: float = ACTIVE_MIN_INTERVAL_S):
+        """Uyku: duvar saati ve boot saati ilerler, tekdüze saat yalnızca uyanık kısımda."""
+        self.suspended += seconds
+        self.now += seconds + awake_s
+        self.mono += awake_s
+        return self.mon.tick()
+
+    def router_rows(self, rows):
+        router = self.tid("192.168.1.1")
+        return [r for r in rows if r.target_id == router]
+
+    def break_router(self) -> int:
+        """Router 5 tur yanıtsız: lan_down tanısı, kayıp uyarısı ve olayı açık; son tur ms döner."""
+        self.router_ok = False
+        for _ in range(MIN_LOSS_SAMPLES):
+            self.tick()
+        self.assertIsNone(self.diag("lan_down")[0]["end_ms"])
+        self.assertIsNone(self.alerts("router", "loss_pct")[0]["end_ms"])
+        self.assertIsNone(self.events("loss_pct")[0]["end_ms"])
+        return int(self.now * 1000)
+
+    def test_first_tick_does_not_compare(self):
+        self.suspended = 5000.0                 # açılıştan önceki uykular sayılmaz
+        rows = self.tick()
+        self.assertEqual(self.diag("host_sleep"), [])
+        self.assertTrue(self.router_rows(rows))
+
+    def test_increase_below_threshold_changes_nothing(self):
+        last_ms = self.break_router()
+        self.router_ok = True
+        rows = self.sleep(SLEEP_MIN_S - 0.1)
+        self.assertEqual(self.diag("host_sleep"), [])
+        self.assertTrue(self.router_rows(rows))                    # aktif ölçüm sürüyor
+        self.assertIsNone(self.diag("lan_down")[0]["end_ms"])      # tek iyi tur kapatmaz
+        self.assertIsNone(self.alerts("router", "loss_pct")[0]["end_ms"])
+        self.assertGreater(self.router_rows(rows)[0].loss_pct, 50)  # pencere taşınıyor
+        for event in self.events("loss_pct"):
+            self.assertNotEqual(event["end_ms"], last_ms)
+
+    def test_sleep_closes_everything_at_last_tick_and_writes_host_sleep(self):
+        last_ms = self.break_router()
+        self.router_ok = True
+        self.sleep(2400.0)
+        wake_ms = int(self.now * 1000)
+        self.assertEqual(self.diag("lan_down")[0]["end_ms"], last_ms)
+        for alert in self.alerts("router"):
+            self.assertEqual(alert["end_ms"], last_ms)
+        [event] = self.events("loss_pct")
+        self.assertEqual(event["end_ms"], last_ms)
+        [row] = self.diag("host_sleep")
+        self.assertEqual((row["start_ms"], row["end_ms"]), (last_ms, wake_ms))
+        self.assertEqual(row["worst_value"], 2400.0)
+        self.assertEqual(row["summary"],
+                         "Bilgisayar uykudaydı (yaklaşık 40 dk); bu sürede ölçüm yapılmadı.")
+        self.assertEqual(json.loads(row["evidence"]), {"uyku_sn": 2400.0})
+        self.assertEqual([d for d in self.diag() if d["end_ms"] is None], [])
+
+    def test_short_sleep_summary_uses_seconds(self):
+        self.tick()
+        self.sleep(SLEEP_MIN_S)
+        [row] = self.diag("host_sleep")
+        self.assertIn("yaklaşık 5 sn", row["summary"])
+
+    def test_no_active_probes_for_30_seconds_after_wake_then_resume(self):
+        self.tick()
+        self.router_ok = False                   # ağ arayüzü uyanışta henüz hazır değil
+        probes = len(self.calls["icmp"])
+        rows = self.sleep(2400.0)
+        game_ids = {t["id"] for t in self.db.list_targets() if t["kind"] == "game"}
+        self.assertTrue(rows)
+        self.assertTrue({r.target_id for r in rows} <= game_ids)   # oyun soketleri sürer
+        for _ in range(int(RESUME_GRACE_S // ACTIVE_MIN_INTERVAL_S) - 2):
+            rows = self.tick()
+            self.assertEqual(self.router_rows(rows), [])
+        self.assertEqual(len(self.calls["icmp"]), probes)          # yoklama da yapılmadı
+        self.assertEqual(self.diag("lan_down"), [])                # tanıya girdi verilmedi
+        self.assertEqual(self.alerts("router"), [])
+        self.router_ok = True
+        rows = self.tick(RESUME_GRACE_S)                           # süre doldu
+        self.assertTrue(self.router_rows(rows))
+        self.assertEqual(len(self.calls["icmp"]), probes + 1)
+
+    def test_grace_uses_monotonic_clock(self):
+        self.tick()
+        self.sleep(600.0)
+        self.now += 3600                         # duvar saati ileri atladı: süre dolmuş sayılmaz
+        rows = self.tick()
+        self.assertEqual(self.router_rows(rows), [])
+
+    def test_loss_window_starts_empty_after_sleep(self):
+        self.break_router()
+        self.router_ok = True
+        self.sleep(600.0)
+        rows = self.tick(RESUME_GRACE_S)
+        [router] = self.router_rows(rows)
+        self.assertEqual((router.ok, router.loss_pct), (True, 0.0))  # uyku öncesi başarısızlar yok
+        self.assertEqual(len(self.mon._active_state[router.target_id].oks), 1)
+
+    def test_pause_is_not_a_sleep(self):
+        self.tick()
+        self.mon.stop()
+        self.suspended += 600.0                  # duraklamada uyku oldu
+        rows = self.tick()
+        self.assertEqual(self.diag("host_sleep"), [])
+        self.assertTrue(self.router_rows(rows))
+
+    def test_in_flight_tick_while_stopping_writes_nothing(self):
+        self.break_router()
+        with mock.patch.object(Monitor, "_events_blocked", return_value=True):
+            self.sleep(600.0)
+        self.assertEqual(self.diag("host_sleep"), [])
+        self.assertIsNone(self.diag("lan_down")[0]["end_ms"])      # Durdur kapatacak
+
+    def test_unreadable_sleep_clock_disables_detection(self):
+        def broken():
+            raise OSError("saat yok")
+
+        self.mon._suspended = broken
+        with self.assertLogs("aion2_ag_izleyici", level="ERROR"):
+            self.tick()
+            rows = self.sleep(600.0)
+        self.assertEqual(self.diag("host_sleep"), [])
+        self.assertTrue(self.router_rows(rows))
+
+    def test_default_reader_returns_zero_when_boot_clock_is_missing(self):
+        with mock.patch.object(monitor_mod.time, "clock_gettime", side_effect=OSError):
+            self.assertEqual(monitor_mod.suspended_seconds(), 0.0)
+        self.assertIsInstance(monitor_mod.suspended_seconds(), float)
 
 
 if __name__ == "__main__":

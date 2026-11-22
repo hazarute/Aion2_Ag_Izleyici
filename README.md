@@ -63,6 +63,8 @@ A local, privacy-friendly network quality monitor for **Aion 2** players on Linu
 
 Measurements are stored in a local SQLite database and served to the browser by a small built-in web server.
 
+When the computer sleeps, nothing is measured. On wake-up, open alerts are closed at the last measurement before the sleep, the sleep is logged as a `host_sleep` diagnosis, and the router and internet checks pause for the first 30 seconds while the network interface comes back. A sleep is never counted as a network fault.
+
 ## Requirements
 
 - **Linux** (developed and tested on a KDE desktop; uses `ss`, `/proc` and optionally systemd).
@@ -124,7 +126,7 @@ Default thresholds (editable in Settings): latency 100 / 200 ms, packet loss 1 %
 
 ## Optional: AI evaluation
 
-Off by default. When enabled, about 2 minutes after each hour ends the app builds a numeric summary of that hour (typical and worst values per layer, problem moments, route trace summary) and asks a free LLM service where the problems most likely came from (home network, ISP, WARP, path to the game server, the computer itself, or unclear) and how confident it is. The result is stored for you to read only; the app never acts on it. The hour's overall status (good / warning / bad) is decided by a fixed rule in the app, not by the model. Prompts and reports are in English.
+Off by default. When enabled, about 2 minutes after each hour ends the app builds a numeric summary of that hour (typical and worst values per layer, problem moments, route trace summary) and asks a free LLM service where the problems most likely came from (home network, ISP, WARP, path to the game server, the computer itself, or unclear) and how confident it is. The result is stored for you to read only; the app never acts on it. The hour's overall status (good / warning / bad) is decided by a fixed rule in the app, not by the model. Time the computer spent asleep is not a problem moment and does not worsen the status; the summary lists it separately. Prompts and reports are in English.
 
 **Privacy:** raw records are never sent. All IP addresses are replaced with labels such as `router_a`, and the hostname, username and folder paths are removed. The summary is scanned again right before sending; if anything identifying remains, the report is not sent. API keys live only in the config file below.
 

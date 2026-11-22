@@ -67,9 +67,9 @@ class PayloadStatsTest(PayloadTestBase):
         self.db.insert_host_sample(_host_sample(HOUR + 20_000, cpu_psi=25.0))
         payload = build_payload(self.db, HOUR, END)
         self.assertEqual(set(payload), {
-            "saat", "oyun_acik_dk", "warp", "ozet", "anlar", "tek_satir_anlar", "toplam_an",
-            "yan_sicramalar", "internet_tek_hedef", "genel_durum", "genel_durum_kurali",
-            "son_24_saat", "sinirlar", "paket_kaydi"})
+            "saat", "oyun_acik_dk", "warp", "uyku", "ozet", "anlar", "tek_satir_anlar",
+            "toplam_an", "yan_sicramalar", "internet_tek_hedef", "genel_durum",
+            "genel_durum_kurali", "son_24_saat", "sinirlar", "paket_kaydi"})
         latency = payload["ozet"]["main"]["latency_ms"]
         self.assertEqual(latency, {"ortanca": 50.5, "p95": 95.0, "en_kotu": 100.0,
                                    "sari_yuzde": 21.0, "kirmizi_yuzde": 0.0, "ornek": 100})
@@ -580,8 +580,8 @@ class FitPayloadTest(PayloadTestBase):
         self.assertTrue(tiny["kisaltildi"])
         self.assertEqual(set(tiny), {"saat", "oyun_acik_dk", "kisaltildi", "ozet",
                                      "tek_satir_anlar", "yan_sicramalar", "genel_durum",
-                                     "genel_durum_kurali"})
-        for key in ("yan_sicramalar", "genel_durum", "genel_durum_kurali"):
+                                     "genel_durum_kurali", "uyku"})
+        for key in ("yan_sicramalar", "genel_durum", "genel_durum_kurali", "uyku"):
             self.assertEqual(tiny[key], payload[key])
 
 
@@ -1217,6 +1217,70 @@ class OverallStatusTest(PayloadTestBase):
             self._alert("router", "red", 3, start_s=100 + i * 100, metric="jitter_ms")
         text = json.dumps(build_payload(self.db, HOUR, END))
         self.assertNotIn('"_', text)
+
+
+class SleepTest(PayloadTestBase):
+    """Bilgisayar uykusu (`host_sleep` tanısı) an değildir; ayrı `uyku` alanında özetlenir."""
+
+    def _sleep(self, start, end, seconds=None):
+        seconds = (end - start) / 1000 if seconds is None else seconds
+        diag = self.db.open_diagnostic("host_sleep", start, "disconnected",
+                                       "Bilgisayar uykudaydı (yaklaşık 40 dk); bu sürede ölçüm "
+                                       "yapılmadı.", {"uyku_sn": seconds}, seconds)
+        self.db.close_diagnostic(diag, end)
+
+    def test_periods_are_clipped_to_the_hour_and_sorted(self):
+        self._sleep(HOUR + 1_000_000, HOUR + 1_090_500)
+        self._sleep(HOUR - 600_000, HOUR + 300_000)            # saatten önce başladı
+        self._sleep(END - 60_000, END + 600_000)               # saatten sonra bitti
+        self._sleep(HOUR - 900_000, HOUR - 800_000)            # tamamen önceki saatte
+        payload = build_payload(self.db, HOUR, END)
+        sleep = payload["uyku"]
+        self.assertEqual(sleep["donemler"], [
+            {"baslangic": rp._iso(HOUR), "bitis": rp._iso(HOUR + 300_000), "sure_sn": 300},
+            {"baslangic": rp._iso(HOUR + 1_000_000), "bitis": rp._iso(HOUR + 1_090_500),
+             "sure_sn": 90},
+            {"baslangic": rp._iso(END - 60_000), "bitis": rp._iso(END), "sure_sn": 60}])
+        self.assertEqual(sleep["sure_dk"], 7.5)                  # 300 + 90,5 + 60 = 450,5 sn
+        self.assertEqual(sleep["aciklama"], rp.SLEEP_NOTE)
+
+    def test_no_sleep_still_writes_the_field(self):
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual(payload["uyku"], {"sure_dk": 0.0, "donemler": [],
+                                           "aciklama": rp.SLEEP_NOTE})
+
+    def test_sleep_is_not_a_moment_and_does_not_change_the_status(self):
+        self._sleep(HOUR + 60_000, HOUR + 2_500_000)           # 40 dk uyku
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual((payload["anlar"], payload["tek_satir_anlar"], payload["toplam_an"]),
+                         ([], [], 0))
+        self.assertEqual(payload["genel_durum"], "iyi")
+        self.assertNotIn("host_sleep", json.dumps(payload))
+        diag = self.db.open_diagnostic("lan_down", HOUR + 2_600_000, "connected", "Ev ağı kesildi",
+                                       {}, None)
+        self.db.close_diagnostic(diag, HOUR + 2_605_000)
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual([m["metrik"] for m in payload["anlar"]], ["lan_down"])
+        self.assertEqual(payload["genel_durum"], "dikkat")       # gerçek tanı yine sayılır
+
+    def test_short_form_keeps_the_field_and_no_leaks(self):
+        self.db.insert_measurements(
+            [self.meas(HOUR + i * 1000, self.main, rtt_ms=float(20 + i % 40)) for i in range(2000)])
+        for i in range(40):
+            alert = self.db.open_alert("router", "latency_ms", "Ev router'ı", "red",
+                                       HOUR + 100_000 + i * 20_000, 50.0, 20.0)
+            self.db.close_alert(alert, HOUR + 101_000 + i * 20_000)
+        self._sleep(HOUR + 2_000_000, HOUR + 2_600_000)
+        payload = build_payload(self.db, HOUR, END)
+        hosts = [MAIN_IP, SIDE_IP, GATEWAY_IP, DISCORD_HOST]
+        self.assertEqual(find_leaks(payload, hosts), [])
+        short = fit_payload(payload, limit=1500)
+        self.assertNotIn("anlar", short)
+        self.assertEqual(short["uyku"], payload["uyku"])
+        self.assertEqual(find_leaks(short, hosts), [])
+        tiny = fit_payload(payload, limit=500)                  # çok küçük sınırda sıkışır, kalır
+        self.assertEqual(tiny["uyku"]["sure_dk"], 10.0)
+        self.assertLessEqual(estimate_tokens(tiny), 500)
 
 
 class QuietTest(PayloadTestBase):

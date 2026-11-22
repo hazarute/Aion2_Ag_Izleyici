@@ -617,6 +617,11 @@ class SecretTests(unittest.TestCase):
             self.assertIn(field_name, p, field_name)
         self.assertIn("Write all text fields in English", p)
 
+    def test_system_prompt_says_sleep_is_not_a_network_fault(self):
+        p = ai_client.SYSTEM_PROMPT
+        self.assertIn('"uyku"', p)
+        self.assertIn("not a network fault", p)
+
 
 if __name__ == "__main__":
     unittest.main()

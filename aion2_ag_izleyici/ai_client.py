@@ -78,6 +78,8 @@ SYSTEM_PROMPT = (
     "stayed normal. \"dns_sinkhole\" means DNS returned a wrong address. \"lan_down\" means the "
     "home network was unreachable. \"main_reconnect\" means the main connection was renewed; "
     "this also happens when the player switches characters and is not a problem by itself.\n"
+    "- \"uyku\": periods when the computer was asleep and nothing was measured; they are not "
+    "a network fault, so never give them as a cause.\n"
     "- WARP: the \"durum\" and \"degisimler\" fields of the \"warp\" object give the state of "
     "Cloudflare WARP (\"connected\", \"disconnected\", \"connecting\", \"unknown\"). While "
     "\"connected\", the computer's internet traffic goes through the WARP tunnel; then, if the "

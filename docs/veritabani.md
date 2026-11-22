@@ -124,13 +124,13 @@ Ağ sorunlarının **deseni** burada tutulur: ne zaman başladı, ne zaman bitti
 | Sütun | Anlamı |
 |---|---|
 | `id` | Tanı kimliği. |
-| `code` | Tanının makinece okunur kodu (aşağıdaki dört koddan biri). |
+| `code` | Tanının makinece okunur kodu (aşağıdaki beş koddan biri). |
 | `start_ms`, `end_ms` | Başlangıç ve bitiş. Tanı sürüyorsa `end_ms` `NULL`. |
 | `start_local`, `end_local` | Aynı anların yerel saat metni (`2026-11-19T00:56:03+03:00`). |
 | `warp` | Tanı açıldığı anda WARP durumu: `connected`, `disconnected`, `connecting` ya da `unknown`. |
 | `summary` | Türkçe özet cümle. Sabit olan `code`'dur; `summary` metni değişebilir. |
 | `evidence` | Kanıt: JSON metni (aşağıda her kod için anahtarlar). En çok 4096 bayttır; aşarsa listeler ve uzun metinler kısaltılır, JSON geçerli kalır ve içinde `"kisaltildi": true` olur. |
-| `worst_value` | Tanı boyunca görülen en kötü rtt, milisaniye; yoksa `NULL`. |
+| `worst_value` | Tanı boyunca görülen en kötü rtt, milisaniye; yoksa `NULL`. `host_sleep` satırında uyku süresi, saniye. |
 
 Aynı `code` için aynı anda en çok **bir** açık satır (`end_ms IS NULL`) bulunur. `v_diagnostics` görünümü `duration_s` (saniye; sürüyorsa `NULL`) sütununu ekler.
 
@@ -160,7 +160,14 @@ Aynı `code` için aynı anda en çok **bir** açık satır (`end_ms IS NULL`) b
    - `evidence` anahtarları: `onceki` (`ip:port` ya da `null`), `yeni` (`ip:port`), `ilk_rtt_ms` (yeni soketin ilk rtt'si), `grace_icinde_en_yuksek_rtt_ms`, `grace_satir_sayisi` (geçiş süresinde kaydedilen satır sayısı), `grace_sonrasi_ilk_rtt_ms` (süre bittikten sonraki ilk satırın rtt'si; satır yoksa `null`). `worst_value` geçiş süresindeki en yüksek rtt'dir.
    - Bu satır "takılma karakter geçişi miydi, yoksa gerçek donma mıydı" sorusunu sorgulamak içindir: geçişten sonra rtt normale dönüyorsa yüksek değerler geçiş etkisidir; süre bittikten sonra da yüksek kalıyorsa normal kural işler ve (kırmızı eşik aşılırsa) ayrıca bir olay açılır.
 
-Uygulama beklenmedik biçimde kapanırsa açık kalan tanılar sonraki açılışta en son ölçüm zamanıyla kapatılır; uygulama Durdur'a basılınca ya da kapanırken açık tanılar son ölçüm turunun zamanıyla kapatılır.
+5. **`host_sleep`**: bilgisayar uykudaydı; bu sürede ölçüm yapılmadı. Ağ arızası **değildir**; saatlik raporda an sayılmaz, genel durumu etkilemez, ayrı `uyku` alanında özetlenir.
+   - **Tespit:** her ölçüm turunda işletim sisteminin uykuda geçen toplam süresi (boot saati ile tekdüze saat arasındaki fark) bir önceki turdakiyle karşılaştırılır; fark en az **5 saniye** arttıysa iki tur arasında uyku olmuştur. Uygulama açıldıktan ve Durdur/Başlat'tan sonraki ilk turda karşılaştırma yapılmaz (duraklama uyku sayılmaz). Bu süre okunamıyorsa tespit yapılmaz.
+   - Uyanış turunda, ölçümler işlenmeden önce açık olaylar, uyarılar ve tanılar uykudan önceki son ölçüm turunun zamanıyla kapatılır; ardışık sayaçlar, kayıp ve titreme pencereleri ile akış/hız sayaçları sıfırdan başlar. Uyanıştan sonraki **30 saniye** (tekdüze saatle) router, internet, DNS ve TCP hedefleri ölçülmez, tanılara ve uyarılara girdi olmaz (ağ kartı uyanıştan birkaç saniye sonra hazır olur); oyun bağlantıları normal izlenir.
+   - Satır açılıp hemen kapanır: `start_ms` uykudan önceki son ölçüm turu, `end_ms` uyanış sonrası ilk tur. `warp` son bilinen WARP durumudur.
+   - `summary`: `Bilgisayar uykudaydı (yaklaşık <N> dk); bu sürede ölçüm yapılmadı.` (bir dakikadan kısa uykuda `<N> sn`).
+   - `evidence` anahtarı: `uyku_sn` (işletim sisteminin saydığı uyku süresi, saniye). `worst_value` aynı süredir.
+
+Uygulama beklenmedik biçimde kapanırsa açık kalan tanılar sonraki açılışta en son ölçüm zamanıyla kapatılır; uygulama Durdur'a basılınca ya da kapanırken açık tanılar son ölçüm turunun zamanıyla kapatılır; bilgisayar uykudan uyanınca da uykudan önceki son ölçüm turunun zamanıyla kapatılır.
 
 ### Faz 2 tabloları (sürüm 3; `host_samples.disk_busy_pct` sürüm 4)
 

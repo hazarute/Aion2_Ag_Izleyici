@@ -7,6 +7,7 @@ sadece ölçer ve okur; ağ yapılandırmasını değiştirmez.
 
 import ipaddress
 import logging
+import math
 import re
 import threading
 import time
@@ -38,6 +39,8 @@ MIN_LOSS_SAMPLES = 5
 WARP_REFRESH_S = 5.0
 PURGE_EVERY_S = 3600
 MAIN_GRACE_S = 15          # yeni kurulan ana bağlantı soketinin ilk saniyeleri değerlendirilmez
+SLEEP_MIN_S = 5            # iki tur arasında bu kadar uyku birikirse bilgisayar uyumuş sayılır
+RESUME_GRACE_S = 30        # uyanıştan sonra aktif ölçüm yapılmaz (ağ arayüzü birkaç sn'de hazır olur)
 
 _MAX_WORKERS = 4
 _STOP_JOIN_S = 1.0
@@ -116,6 +119,18 @@ def _is_number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def suspended_seconds() -> float:
+    """Açılıştan beri toplam uyku süresi (sn); okunamazsa 0 (uyku tespiti yapılmaz).
+
+    Linux'ta tekdüze saat uykuda ilerlemez, boot saati ilerler; aradaki fark uykuda
+    geçen süredir.
+    """
+    try:
+        return time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
+    except (AttributeError, OSError, ValueError):
+        return 0.0
+
+
 def _settings_usable(s: dict) -> bool:
     """merge_settings'in doğrulamadığı alanların tur için kullanılabilirliği."""
     try:
@@ -186,11 +201,15 @@ class Monitor:
     def __init__(self, db: Database, readers: Optional[Readers] = None,
                  clock: Callable[[], float] = time.time,
                  mono: Callable[[], float] = time.monotonic,
-                 host_sampler: Optional[HostSampler] = None):
+                 host_sampler: Optional[HostSampler] = None,
+                 suspended: Callable[[], float] = suspended_seconds):
         self._db = db
         self._readers = readers if readers is not None else Readers()
         self._clock = clock
         self._mono = mono
+        self._suspended = suspended
+        self._last_suspended_s: Optional[float] = None   # önceki turdaki toplam uyku süresi
+        self._resume_until: Optional[float] = None       # uyanış sonrası aktif ölçüm arası (tekdüze)
         self._events = EventTracker(db)
         self._diagnosis: Optional[DiagnosisTracker] = (
             DiagnosisTracker(db) if getattr(db, "diagnostics_enabled", False) else None)
@@ -383,18 +402,81 @@ class Monitor:
             # tekdüze saatle yapılır (saat geri/ileri adımlasa da ölçüm donmaz).
             now_ms = int(self._clock() * 1000)
             mono_s = self._mono()
+            slept_s = self._slept_since_last_tick()
+            if slept_s is not None:
+                self._after_sleep(now_ms, mono_s, slept_s)
+            resuming = self._resuming(mono_s)
             cfg = self.settings()
             warp = self._read_warp(mono_s, now_ms)
             self._tick_game = None
             samples = self._game_samples(now_ms, mono_s, warp, cfg)
             active_targets = self._list_active_targets()
-            active = self._active_samples(mono_s, active_targets)
+            # Uyanıştan hemen sonra aktif ölçüm yapılmaz: ağ arayüzü hazır olmadan gelen
+            # yanıtsızlık ağ arızası gibi kaydedilmesin. Oyun soketleri (pasif) sürer.
+            active = [] if resuming else self._active_samples(mono_s, active_targets)
             rows = self._evaluate(samples + active, now_ms, warp, cfg)
             self._persist(rows, mono_s, now_ms, cfg)
             self._last_tick_ms = now_ms
-            self._feed_diagnosis(now_ms, warp, active_targets, active)
+            if not resuming:
+                self._feed_diagnosis(now_ms, warp, active_targets, active)
             self._feed_faz2(now_ms, mono_s, cfg, active_targets, active)
             return rows
+
+    # uyku
+
+    def _slept_since_last_tick(self) -> Optional[float]:
+        """Önceki turdan bu yana biriken uyku süresi (sn); uyku yoksa ya da bilinmiyorsa None.
+
+        İlk turda (ya da Durdur'dan sonraki ilk turda) karşılaştırma yapılmaz.
+        """
+        try:
+            current = float(self._suspended())
+        except Exception:
+            log.exception("Uyku süresi okunamadı")
+            current = None
+        if current is not None and not math.isfinite(current):
+            current = None
+        previous, self._last_suspended_s = self._last_suspended_s, current
+        if previous is None or current is None:
+            return None
+        gained = current - previous
+        return gained if gained >= SLEEP_MIN_S else None
+
+    def _after_sleep(self, now_ms: int, mono_s: float, slept_s: float) -> None:
+        """Bilgisayar uyandı: uyku öncesinden kalan her şey kapanır ve sıfırlanır.
+
+        Açık olaylar, uyarılar ve tanılar son ölçüm turunun zamanıyla kapanır (Durdur'daki
+        gibi; uykuya yayılmaz) ve uyku `host_sleep` tanısı olarak yazılır. Sayaçlar, kayıp ve
+        titreme pencereleri ile akış/hız sayaçları sıfırdan başlar; kayıp yüzdesi uyku
+        öncesi örnekleri taşımaz. Durdur sırasında süren tur bunların hiçbirini yazmaz.
+        """
+        last_ms = now_ms if self._last_tick_ms is None else self._last_tick_ms
+        if not self._events_blocked():
+            self._safe_events(self._events.close_all, last_ms)
+            self._close_alerts(last_ms)
+            self._safe_diag("close_all", last_ms)
+            self._safe_diag("host_sleep", last_ms, now_ms, self._warp or "unknown", slept_s)
+        self._reset_rate_state()
+        self._active_state = {}
+        self._socket_state = {}
+        self._resume_until = mono_s + RESUME_GRACE_S
+        log.info("Bilgisayar uykudan uyandı (yaklaşık %.0f sn); ölçüm yeniden başlıyor", slept_s)
+
+    def _resuming(self, mono_s: float) -> bool:
+        """Uyanış sonrası aktif ölçüm arası sürüyor mu (tekdüze saatle)."""
+        if self._resume_until is None:
+            return False
+        if mono_s < self._resume_until:
+            return True
+        self._resume_until = None
+        return False
+
+    def _reset_rate_state(self) -> None:
+        """Hız ve kart hatası sayaçları ile katman uyarı anahtarları sıfırdan başlar."""
+        self._flow_state = {}
+        self._last_host_mono = None
+        self._conn_alert_keys = set()
+        self._nic_alert_key = None
 
     def _read_warp(self, mono_s: float, now_ms: int) -> str:
         if self._warp is None or mono_s - self._warp_read_s >= WARP_REFRESH_S:
@@ -860,6 +942,7 @@ class Monitor:
             except Exception:
                 log.exception("Varsayılan hedefler eklenemedi")
             self._stopping = False
+            self._last_suspended_s = None   # duraklamadaki uyku, Başlat'tan sonra uyku sayılmaz
             self._stop_event = threading.Event()
             self._thread = threading.Thread(target=self._run, args=(self._stop_event,),
                                             name="ag-izleyici-olcum", daemon=True)
@@ -885,10 +968,9 @@ class Monitor:
             self._safe_diag("close_all", now_ms if self._last_tick_ms is None
                             else self._last_tick_ms)
             if locked:   # Başlat sonrası hızlar duraklamayı kapsamasın: sayaçlar sıfırdan başlar
-                self._flow_state = {}
-                self._last_host_mono = None
-                self._conn_alert_keys = set()
-                self._nic_alert_key = None
+                self._reset_rate_state()
+                # Duraklamadan sonraki ilk tur uyku karşılaştırması yapmaz (duraklama uyku sayılmaz).
+                self._last_suspended_s = None
         finally:
             if locked:
                 self._tick_lock.release()

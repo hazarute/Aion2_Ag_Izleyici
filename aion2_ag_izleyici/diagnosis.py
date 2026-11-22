@@ -31,6 +31,7 @@ CODE_TCP_STALL = "tcp_stall_udp_ok"
 CODE_DNS_SINKHOLE = "dns_sinkhole"
 CODE_LAN_DOWN = "lan_down"
 CODE_MAIN_RECONNECT = "main_reconnect"
+CODE_HOST_SLEEP = "host_sleep"
 
 _WARP_LABELS = {"connected": "Bağlı", "disconnected": "Bağlı değil",
                 "connecting": "Bağlanıyor", "unknown": "Bilinmiyor"}
@@ -313,6 +314,23 @@ class DiagnosisTracker:
         if row.clear_run >= CLOSE_AFTER_TICKS:
             self._db.close_diagnostic(row.diag_id, max(row.start_ms, row.clear_since_ms))
             del self._open[code]
+
+    # --- host_sleep (bilgisayar uykusu) -----------------------------------
+
+    def host_sleep(self, start_ms: int, end_ms: int, warp: str, slept_s: float) -> None:
+        """Bilgisayar uykudaydı: açılıp hemen kapanan bir satır yazılır (ağ arızası değildir).
+
+        `start_ms` uykudan önceki son ölçüm turu, `end_ms` uyanış sonrası ilk tur;
+        `slept_s` işletim sisteminin saydığı uyku süresidir.
+        """
+        slept = round(float(slept_s), 1)
+        amount = (f"{round(slept)} sn" if slept < 60 else f"{round(slept / 60)} dk")
+        with self._lock:
+            diag_id = self._db.open_diagnostic(
+                CODE_HOST_SLEEP, start_ms, warp,
+                f"Bilgisayar uykudaydı (yaklaşık {amount}); bu sürede ölçüm yapılmadı.",
+                {"uyku_sn": slept}, slept)
+            self._db.close_diagnostic(diag_id, max(start_ms, end_ms))
 
     # --- main_reconnect (ana bağlantı geçişi) -----------------------------
 
