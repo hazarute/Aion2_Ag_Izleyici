@@ -15,6 +15,8 @@ _TIMEOUT_S = 3
 
 _WARP_STATUS_RE = re.compile(r"Status update:\s*([A-Za-z]+)", re.IGNORECASE)
 _WARP_STATES = {"connected", "disconnected", "connecting"}
+# warp-svc kapalıyken warp-cli'nin yazdığı mesaj (küçük harfle karşılaştırılır).
+_WARP_DAEMON_DOWN = "unable to connect to the cloudflarewarp daemon"
 
 
 def _run(command, runner) -> str | None:
@@ -101,5 +103,24 @@ def parse_warp_status(text: str) -> str:
 
 
 def read_warp_status(runner=subprocess.run) -> str:
-    output = _run(WARP_COMMAND, runner)
-    return "unknown" if output is None else parse_warp_status(output)
+    """WARP durumunu okur; istisna fırlatmaz.
+
+    Servis çalışmıyorsa (warp-cli daemon'a bağlanamıyor) ya da warp-cli hiç kurulu
+    değilse trafik tünelden geçemez: `"disconnected"`. Diğer hatalar `"unknown"`.
+    """
+    try:
+        result = runner(
+            WARP_COMMAND,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=_TIMEOUT_S,
+        )
+    except FileNotFoundError:
+        return "disconnected"
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return "unknown"
+    if result.returncode != 0:
+        combined = f"{result.stdout or ''}\n{result.stderr or ''}".lower()
+        return "disconnected" if _WARP_DAEMON_DOWN in combined else "unknown"
+    return parse_warp_status(result.stdout or "")

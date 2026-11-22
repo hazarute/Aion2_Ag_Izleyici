@@ -81,10 +81,11 @@ class WarpStatusTest(unittest.TestCase):
         self.assertEqual(kwargs["errors"], "replace")
 
     def test_read_warp_status_missing_binary(self):
+        # warp-cli kurulu değilse trafik tünelden geçemez: bağlı değil.
         def fake(args, **kwargs):
             raise FileNotFoundError("warp-cli")
 
-        self.assertEqual(read_warp_status(runner=fake), "unknown")
+        self.assertEqual(read_warp_status(runner=fake), "disconnected")
 
         def timeout(args, **kwargs):
             raise subprocess.TimeoutExpired(args, 3)
@@ -92,8 +93,39 @@ class WarpStatusTest(unittest.TestCase):
         def failing(args, **kwargs):
             return CompletedProcess(args, 1, "Status update: Connected\n", "hata")
 
+        def other_oserror(args, **kwargs):
+            raise PermissionError("izin yok")
+
         self.assertEqual(read_warp_status(runner=timeout), "unknown")
         self.assertEqual(read_warp_status(runner=failing), "unknown")
+        self.assertEqual(read_warp_status(runner=other_oserror), "unknown")
+
+    def test_read_warp_status_daemon_not_running(self):
+        # Bu makinede servis kapalıyken ölçülen gerçek çıktı: rc=1, stdout boş, mesaj stderr'de.
+        stderr = ("Unable to connect to the CloudflareWARP daemon: No such file or directory "
+                  "(os error 2)\n\nMaybe the daemon is not running?")
+
+        def daemon_down(args, **kwargs):
+            return CompletedProcess(args, 1, "", stderr)
+
+        self.assertEqual(read_warp_status(runner=daemon_down), "disconnected")
+
+        def daemon_down_stdout_lower(args, **kwargs):
+            return CompletedProcess(args, 1, "unable to connect to the cloudflarewarp daemon\n", "")
+
+        self.assertEqual(read_warp_status(runner=daemon_down_stdout_lower), "disconnected")
+
+    def test_read_warp_status_other_failure_text_is_unknown(self):
+        def other(args, **kwargs):
+            return CompletedProcess(args, 1, "", "Error: something else went wrong")
+
+        self.assertEqual(read_warp_status(runner=other), "unknown")
+
+        # Mesaj geçse bile çıkış kodu 0 ise başarılı çıktı ayrıştırması değişmez.
+        def rc_zero(args, **kwargs):
+            return CompletedProcess(args, 0, "Unable to connect to the CloudflareWARP daemon", "")
+
+        self.assertEqual(read_warp_status(runner=rc_zero), "unknown")
 
 
 class ReadSsTest(unittest.TestCase):
