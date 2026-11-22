@@ -700,10 +700,53 @@ class PayloadChecksTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertNotIn("dogrulanmayan_sayilar", self.check(_response(ozet=text)))
 
-    def test_seconds_to_ms_conversion_both_ways(self):
-        payload = {"ozet": {"x": 2.77}}
-        self.assertNotIn("dogrulanmayan_sayilar",
-                         self.check(_response(ozet="2770 ms gap."), payload))
+    def unverified(self, text, payload=CHECK_PAYLOAD):
+        return self.check(_response(ozet=text), payload).get("dogrulanmayan_sayilar", [])
+
+    def test_seconds_to_ms_conversion_follows_units(self):
+        self.assertEqual(self.unverified("2770 ms gap.", {"uyku": {"donemler": [{"sure_sn": 2.77}]}}),
+                         [])                                      # saniye havuzunun x1000'i
+        self.assertEqual(self.unverified("2.8 s gap.", {"x": {"lastsnd_ms": 2770}}), [])
+        # birimsiz sayıya dönüşüm uygulanmaz; birimsiz anahtar ms/s havuzuna girmez
+        self.assertEqual(self.unverified("2770 gap.", {"x": 2.77}), [2770])
+        self.assertEqual(self.unverified("2770 ms gap.", {"x": 2.77}), [2770])
+
+    def test_realistic_payload_ms_value_written_as_seconds_is_flagged(self):
+        # pencere örneklerinde 1-100 arası pek çok değer var; 34 bunlardan birine birimsiz eşleşir
+        window = [{"t": t, "main": {"latency_ms": 20.0 + i, "silence_ms": 34.0 if t == 0 else 9.0,
+                                    "jitter_ms": 1.5 + i},
+                   "host": {"cpu_psi": 3.0 + i, "disk_busy_pct": 5.0 * i, "gpu_temp_c": 55.0},
+                   "akis": {"in_bps": 120_000.0, "out_bps": 35_520.0, "minrtt_ms": 18.0}}
+                  for i, t in enumerate(range(-60, 60, 10))]
+        payload = {"saat": "2026-11-22T15:00:00+03:00", "oyun_acik_dk": 58,
+                   "ozet": {"main": {"silence_ms": {"ortanca": 0.0, "p95": 9.0, "en_kotu": 75,
+                                                    "sari_yuzde": 0.0, "kirmizi_yuzde": 0.0,
+                                                    "ornek": 3400}}},
+                   "anlar": [{"an_id": "a1", "kaynak": "uyari", "katman": "main",
+                              "metrik": "latency_ms", "seviye": "sari",
+                              "baslangic": "2026-11-22T15:10:00+03:00", "sure_sn": 15,
+                              "en_kotu": 95.0, "pencere": window}],
+                   "tek_satir_anlar": ["a2 uyari host bilgisayar disk_busy_pct sari 15:20:00 "
+                                       "12sn en_kotu=80.6"],
+                   "uyku": {"sure_dk": 0, "donemler": []}}
+        self.assertEqual(self.unverified("Silence reached 34 s.", payload), [34])
+        for text in ("Silence peaked at 34 ms.", "A value of 34.", "Silence peaked at 75 ms.",
+                     "The moment lasted 15 sn.", "Lasted 15 seconds.", "Disk busy 80.6%.",
+                     "Game open for 58 min.", "Busy for 12 s."):
+            with self.subTest(text=text):
+                self.assertEqual(self.unverified(text, payload), [])
+        self.assertEqual(self.unverified("Disk busy 80.6 ms.", payload), [80.6])  # % ms değil
+        self.assertEqual(self.unverified("Latency 95%.", payload), [95])
+
+    def test_thousands_separator(self):
+        self.assertEqual(ai_client.numbers_in("1,500 and 2,436 and 2.770; 2,8 and 2.8; 1,2345"),
+                         [1500.0, 2436.0, 2770.0, 2.8, 2.8, 1.2345])
+        self.assertEqual(self.unverified("lan_down lasted 2,436 s."), [])
+
+    def test_minutes_use_seconds_pool(self):
+        payload = {"tek_satir_anlar": ["a4 tani tani lan_down kirmizi 18:11:11 2436sn"]}
+        self.assertEqual(self.unverified("Down for about 40.6 minutes.", payload), [])
+        self.assertEqual(self.unverified("Down for about 25 min.", payload), [25])
 
     def test_zero_in_payload_does_not_verify_small_numbers(self):
         self.assertEqual(self.check(_response(ozet="34 s."), {"x": 0, "y": 0.0})

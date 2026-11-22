@@ -448,38 +448,108 @@ def _moment_info(payload) -> dict[str, tuple[str, str]]:
 
 
 # Saatler (18:11 / 18:11:11), ISO tarih-saat parçaları ve an kimlikleri (a12) sayı sayılmaz;
-# önce metinden silinirler. Ondalık ayırıcı nokta ya da virgül olabilir; yüzde işareti yok sayılır.
+# önce metinden silinirler. Ondalık ayırıcı nokta ya da virgül olabilir. Virgülden ya da
+# noktadan sonra tam 3 rakam gelen 1-3 rakamlı sayı binlik ayırıcılıdır ("1,500" -> 1500);
+# "2,8" ve "2.8" ondalıktır.
 _ISO_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?"
                      r"(?:Z|[+-]\d{2}:?\d{2})?")
 _CLOCK_RE = re.compile(r"(?<![\d.,:])\d{1,2}:\d{2}(?::\d{2})?(?![\d:])")
 _MOMENT_ID_RE = re.compile(r"(?<!\w)a\d+(?!\w)")
-_NUMBER_RE = re.compile(r"(?<![\w.,])\d+(?:[.,]\d+)?")
+_NUMBER_RE = re.compile(
+    r"(?P<pre>%\s*)?(?<![\w.,])"
+    r"(?:(?P<thousands>\d{1,3}(?:,\d{3})+|\d{1,3}(?:\.\d{3})+)(?!\d)|(?P<plain>\d+(?:[.,]\d+)?))"
+    r"(?:(?:\s*|-)(?P<unit>ms|seconds?|secs?|sn|s|percent|%|minutes?|mins?|dk)"
+    r"(?![^\W\d_]))?", re.IGNORECASE)
+_UNITS = {"ms": "ms", "second": "s", "seconds": "s", "sec": "s", "secs": "s", "sn": "s",
+          "s": "s", "percent": "pct", "%": "pct", "minute": "dk", "minutes": "dk",
+          "min": "dk", "mins": "dk", "dk": "dk"}
 
 
-def numbers_in(text) -> list[float]:
-    """Metindeki sayılar (saat, ISO tarih ve an kimlikleri hariç), sırasıyla."""
+def _numbers_with_units(text) -> list[tuple[float, str | None]]:
+    """Metindeki (sayı, birim) çiftleri; birim 's' | 'ms' | 'pct' | 'dk' ya da None."""
     if not isinstance(text, str):
         return []
     for pattern in (_ISO_RE, _CLOCK_RE, _MOMENT_ID_RE):
         text = pattern.sub(" ", text)
-    return [float(m.group(0).replace(",", ".")) for m in _NUMBER_RE.finditer(text)]
+    found = []
+    for m in _NUMBER_RE.finditer(text):
+        if m.group("thousands"):
+            value = float(re.sub(r"[.,]", "", m.group("thousands")))
+        else:
+            value = float(m.group("plain").replace(",", "."))
+        unit = m.group("unit")
+        found.append((value, _UNITS[unit.lower()] if unit else ("pct" if m.group("pre") else None)))
+    return found
 
 
-def _payload_numbers(obj, out: list[float]) -> list[float]:
-    """İçerikteki bütün sayısal değerler (iç içe) ve metinlerin içindeki sayılar."""
+def numbers_in(text) -> list[float]:
+    """Metindeki sayılar (saat, ISO tarih ve an kimlikleri hariç), sırasıyla."""
+    return [value for value, _unit in _numbers_with_units(text)]
+
+
+def _unit_of_name(name) -> str | None:
+    """Anahtar ya da metrik adının birimi: _ms, _sn, _pct/_yuzde, _dk."""
+    if not isinstance(name, str):
+        return None
+    for suffix, unit in (("_ms", "ms"), ("_sn", "s"), ("_pct", "pct"), ("_yuzde", "pct"),
+                         ("_dk", "dk")):
+        if name.endswith(suffix):
+            return unit
+    return None
+
+
+_COUNT_KEYS = ("metrikler",)      # altındaki değerler ölçüm adına göre sayılmış adetlerdir
+_UNITLESS_KEYS = ("ornek",)       # ölçüm istatistiği içinde örnek adedi
+_LINE_WORST_RE = re.compile(r"(?<!\w)en_kotu=(\d+(?:\.\d+)?)")
+
+
+def _payload_numbers(obj, out: list, unit: str | None = None) -> list:
+    """İçerikteki (değer, birim) çiftleri, iç içe. Birim en yakın birimli anahtardan
+    (latency_ms altındaki ortanca/en_kotu ms'dir), pencereli anda `en_kotu` metrik adından,
+    tek satırlık anda `en_kotu=` değeri satırdaki metrik adından, metinlerde sayının
+    ardındaki birimden ("120sn") gelir."""
     if isinstance(obj, dict):
-        for value in obj.values():
-            _payload_numbers(value, out)
+        moment_unit = _unit_of_name(obj.get("metrik"))
+        for key, value in obj.items():
+            if key in _COUNT_KEYS:
+                _payload_numbers(value, out, None)
+                for count in (value.values() if isinstance(value, dict) else ()):
+                    if isinstance(count, (int, float)) and not isinstance(count, bool):
+                        out.append((float(count), None))
+                continue
+            if key == "en_kotu" and moment_unit:
+                child = moment_unit
+            elif key in _UNITLESS_KEYS:
+                child = None
+            else:
+                child = _unit_of_name(key) or unit
+            _payload_numbers(value, out, child)
     elif isinstance(obj, (list, tuple)):
         for value in obj:
-            _payload_numbers(value, out)
+            _payload_numbers(value, out, unit)
     elif isinstance(obj, bool):
         pass
     elif isinstance(obj, (int, float)):
-        out.append(float(obj))
+        out.append((float(obj), unit))
     elif isinstance(obj, str):
-        out.extend(numbers_in(obj))
+        worst = _LINE_WORST_RE.search(obj)
+        line_unit = next((u for u in map(_unit_of_name, obj.split()) if u), None)
+        for value, text_unit in _numbers_with_units(obj):
+            if worst and line_unit and value == float(worst.group(1)) and text_unit is None:
+                text_unit = line_unit
+            out.append((value, text_unit))
     return out
+
+
+def _pools(pairs: list) -> dict:
+    """Birime göre karşılaştırma havuzları; None birimsiz sayılar içindir (dönüşümsüz)."""
+    tagged = {u: [v for v, unit in pairs if unit == u] for u in ("s", "ms", "pct", "dk")}
+    seconds = tagged["s"] + [v / 1000 for v in tagged["ms"]]
+    return {"s": seconds,
+            "ms": tagged["ms"] + [v * 1000 for v in seconds],
+            "pct": tagged["pct"],
+            "dk": tagged["dk"] + [v / 60 for v in seconds],
+            None: [v for v, _unit in pairs]}
 
 
 def _measured_part(payload):
@@ -492,16 +562,8 @@ def _measured_part(payload):
 
 
 def _verified(number: float, pool: list[float]) -> bool:
-    """İçerikteki bir değere |fark| <= max(0,5; değerin %5'i) yakınsa ya da sn<->ms
-    (x1000 / ÷1000) dönüşümüyle bu toleransta eşleşiyorsa doğrulanmış sayılır.
-
-    Dönüşüm içerikteki değere uygulanır, tolerans dönüşmüş değerden hesaplanır: sayının
-    kendisini ÷1000 yapmak her küçük sayıyı (34 -> 0,034) içerikteki bir 0'a eşlerdi."""
-    for value in pool:
-        for scaled in (value, value * 1000, value / 1000):
-            if abs(number - scaled) <= max(0.5, abs(scaled) * 0.05):
-                return True
-    return False
+    """Havuzdaki bir değere |fark| <= max(0,5; değerin %5'i) yakınsa doğrulanmış sayılır."""
+    return any(abs(number - value) <= max(0.5, abs(value) * 0.05) for value in pool)
 
 
 def _plain_number(value: float):
@@ -516,7 +578,10 @@ def apply_payload_checks(response: dict, payload) -> dict:
     - Yol takibi anında "oyun_sunucusu_yolu" sebebi belirsiz olur (yol takibi referans
       sitelere gider). İçerikte bilgisi bulunmayan ana dokunulmaz.
     - Özet, kanıt ve not metinlerinde içerikte karşılığı bulunmayan sayılar
-      "dogrulanmayan_sayilar" alanına yazılır (yoksa alan eklenmez); cevap yine kabul edilir."""
+      "dogrulanmayan_sayilar" alanına yazılır (yoksa alan eklenmez); cevap yine kabul edilir.
+      Ardında birim olan sayı (s/sn, ms, %, dk) yalnız o birimin havuzuyla karşılaştırılır
+      (saniye havuzunda ms değerlerinin ÷1000'i de vardır); birimsiz sayı bütün değerlerle,
+      dönüşümsüz karşılaştırılır. Model ms değerini "s" diye yazarsa böylece yakalanır."""
     info = _moment_info(payload)
     moments = []
     for moment in response.get("anlar") or []:
@@ -532,12 +597,12 @@ def apply_payload_checks(response: dict, payload) -> dict:
     texts = [response.get("ozet")] + [m.get("kanit") for m in moments]
     texts += [n.get("metin") for n in response.get("gelistirme_notlari") or []
               if isinstance(n, dict)]
-    pool = _payload_numbers(_measured_part(payload), [])
+    pools = _pools(_payload_numbers(_measured_part(payload), []))
     unverified: list = []
     for text in texts:
-        for number in numbers_in(text):
+        for number, unit in _numbers_with_units(text):
             value = _plain_number(number)
-            if value not in unverified and not _verified(number, pool):
+            if value not in unverified and not _verified(number, pools[unit]):
                 unverified.append(value)
     if unverified:
         checked["dogrulanmayan_sayilar"] = unverified

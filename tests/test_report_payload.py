@@ -1289,6 +1289,26 @@ class InfoMomentTest(PayloadTestBase):
         self.assertEqual([m["an_id"] for m in payload["anlar"]], ["a1", "a2", "a3"])
         self.assertEqual(payload["tek_satir_anlar"], [])
 
+    def test_reconnect_crossing_the_hour_counts_only_in_its_start_hour(self):
+        diag = self.db.open_diagnostic("main_reconnect", HOUR - 2000, "connected",
+                                       "Yeniden bağlandı", {}, None)     # 14:59:58 gibi
+        self.db.close_diagnostic(diag, HOUR + 14_000)
+        self.assertEqual(build_payload(self.db, HOUR - 3_600_000, HOUR)["ana_baglanti_degisimi"], 1)
+        self.assertEqual(build_payload(self.db, HOUR, END)["ana_baglanti_degisimi"], 0)
+
+    def test_tiny_limit_drops_the_count_last(self):
+        short = {"saat": "x", "oyun_acik_dk": 1, "ozet": {}, "tek_satir_anlar": ["a1 y"],
+                 "genel_durum_kurali": "k" * 200, "ana_baglanti_degisimi": 3}
+        bare = {k: v for k, v in short.items() if k != "ana_baglanti_degisimi"}
+        limit = estimate_tokens({**bare, "tek_satir_anlar": [], "kisaltildi": True}) + 5
+        trimmed = rp._trim_short(dict(short), limit)
+        self.assertEqual(trimmed["tek_satir_anlar"], [])              # önce satırlar gitti
+        self.assertNotIn("ana_baglanti_degisimi", trimmed)            # sonra sayı
+        self.assertLessEqual(estimate_tokens(trimmed), limit)
+        roomy = rp._trim_short(dict(short), estimate_tokens(
+            {**short, "tek_satir_anlar": [], "kisaltildi": True}))
+        self.assertEqual(roomy["ana_baglanti_degisimi"], 3)           # satır gitmesi yeterliyse kalır
+
     def test_short_form_keeps_the_count(self):
         self.db.insert_measurements(
             [self.meas(HOUR + i * 1000, self.main, rtt_ms=float(20 + i % 40)) for i in range(2000)])

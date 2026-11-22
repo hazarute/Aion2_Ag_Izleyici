@@ -861,9 +861,11 @@ def build_payload(db, hour_start_ms: int, hour_end_ms: int, pcap_installed: bool
     all_moments = _moments(db, hour_start_ms, hour_end_ms, targets, labels, masker)
     # Bilgi anları (ana bağlantı yenilenmesi, ana soketin kapanması) sorun değildir; modele
     # tek tek sınıflandırılacak an olarak gitmez, yalnız yenilenme sayısı yazılır. Genel durum
-    # hesabı bunları zaten saymadığı için hüküm değişmez.
+    # hesabı bunları zaten saymadığı için hüküm değişmez. Önceki saatte başlayıp bu saate taşan
+    # yenilenme önceki saatte sayılmıştır; iki saatte sayılmasın diye yalnız burada başlayanlar.
     reconnects = sum(1 for m in all_moments
-                     if m["kaynak"] == "tani" and m["metrik"] == "main_reconnect")
+                     if m["kaynak"] == "tani" and m["metrik"] == "main_reconnect"
+                     and m["_start"] >= hour_start_ms)
     moments, side_summary = _split_side_moments(
         [m for m in all_moments if m["seviye"] != "bilgi"], series, grace)
     moments, internet_single = _split_internet_moments(moments, per_target)
