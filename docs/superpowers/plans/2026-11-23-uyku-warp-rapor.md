@@ -84,3 +84,18 @@ Eklenecek kurallar (var olan üslupla, kısa):
 - 3a: bilgi anları çıkarılır ve sayılır; kimlikler ardışık; genel durum değişmez; kısa biçim alanı korur.
 - 3b: sarı host anında yuksek→dusuk; kırmızı host anında değişmez; route + oyun_sunucusu_yolu → belirsiz; bilinmeyen an kimliğinde değişiklik yok.
 - 3c: yukarıdaki üç örnek; saat ve an kimliği sayı sayılmaz; alan yokken eklenmez; CLI satırı.
+
+## Düzeltme turu 1 (Görev 3 denetimi sonrası, denetleyici kararı)
+Denetim gerçek DB'de ölçtü: 3c, 14 raporda hiçbir sayıyı işaretlemedi; 38'deki "34 s" de geçti. Sebep birimsiz karşılaştırma:
+rapor 38'in havuzunda 466 değer var ve 1–100 arası tamsayıların çoğu bir değere yakın düşüyor (34 için ör. pencere örneğindeki silence_ms 34.0, yani model ms değerini "s" diye yazdı).
+Karar: birim gözeten eşleme.
+1. Metinde sayının hemen ardından birim gelirse (boşluklu ya da bitişik; büyük/küçük harf duyarsız):
+   - saniye (`s`, `sec`, `secs`, `second(s)`, `sn`): yalnız saniye havuzuyla karşılaştırılır — anahtarı `_sn` ile biten ya da `sure_sn` olan değerler, `_ms` anahtarlı değerlerin ÷1000'i, içerik metinlerindeki `Nsn`/`N sn`, tek satırlık anlarda metrik adı `_ms` ile biten satırın `en_kotu=` değerinin ÷1000'i.
+   - milisaniye (`ms`): `_ms` anahtarlı değerler, metrik adı `_ms` ile biten tek satırlık anın `en_kotu=` değeri, saniye havuzunun ×1000'i.
+   - yüzde (`%`, `percent`): `_pct` anahtarlı değerler ve metrik adı `_pct` ile biten tek satırlık anın `en_kotu=` değeri.
+   - dakika (`min`, `mins`, `minute(s)`, `dk`): `_dk` anahtarlı değerler, saniye havuzunun ÷60'ı, `oyun_acik_dk`.
+2. Birimsiz sayılar tüm havuzla karşılaştırılır, ama ×1000/÷1000 serbestliği KALDIRILIR.
+3. Tolerans aynı: |fark| ≤ max(0,5; değerin %5'i).
+4. Binlik ayırıcı: virgülden (ya da noktadan) sonra tam 3 rakam geliyor ve ardından rakam yoksa, ve sayının tam kısmı 1–3 rakamsa binlik ayırıcı sayılır ("1,500" → 1500, "2,436" → 2436). "2,8" ve "2.8" ondalık kalır.
+5. `ana_baglanti_degisimi` yalnız saat içinde BAŞLAYAN main_reconnect tanılarını sayar (önceki saatten taşan iki saatte sayılmasın).
+6. Kabul: gerçekçi boyutta (pencere örnekleri olan) bir içerikle "34 s" testi; gerçek DB'deki id 33–47 raporlarına salt okunur uygulamada 38 için `[34]` çıkmalı, diğerlerinde çıkan her işaret raporda gerekçesiyle listelenmeli.
