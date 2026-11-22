@@ -210,6 +210,8 @@ class Monitor:
         self._suspended = suspended
         self._last_suspended_s: Optional[float] = None   # önceki turdaki toplam uyku süresi
         self._resume_until: Optional[float] = None       # uyanış sonrası aktif ölçüm arası (tekdüze)
+        self._sleep_sockets: set[tuple] = set()   # uykudan sağ çıkan, henüz veri almamış soket 4'lüleri
+        self._wake_mono: Optional[float] = None    # son uyanışın tekdüze zamanı
         self._events = EventTracker(db)
         self._diagnosis: Optional[DiagnosisTracker] = (
             DiagnosisTracker(db) if getattr(db, "diagnostics_enabled", False) else None)
@@ -403,6 +405,9 @@ class Monitor:
             now_ms = int(self._clock() * 1000)
             mono_s = self._mono()
             slept_s = self._slept_since_last_tick()
+            # Durdur sırasında süren uyanış turu kapatma yapmaz; Durdur açık kalanları uykudan
+            # önceki son tur zamanıyla kapatsın diye o zaman korunur (uykuya yayılmasın).
+            keep_last_tick = slept_s is not None and self._events_blocked()
             if slept_s is not None:
                 self._after_sleep(now_ms, mono_s, slept_s)
             resuming = self._resuming(mono_s)
@@ -416,7 +421,8 @@ class Monitor:
             active = [] if resuming else self._active_samples(mono_s, active_targets)
             rows = self._evaluate(samples + active, now_ms, warp, cfg)
             self._persist(rows, mono_s, now_ms, cfg)
-            self._last_tick_ms = now_ms
+            if not keep_last_tick:
+                self._last_tick_ms = now_ms
             if not resuming:
                 self._feed_diagnosis(now_ms, warp, active_targets, active)
             self._feed_faz2(now_ms, mono_s, cfg, active_targets, active)
@@ -458,6 +464,10 @@ class Monitor:
             self._safe_diag("host_sleep", last_ms, now_ms, self._warp or "unknown", slept_s)
         self._reset_rate_state()
         self._active_state = {}
+        # Uykudan sağ çıkan oyun soketleri uyanıştan sonra veri alana dek değerlendirilmez:
+        # uykuda büyüyen sessizlik ve uyanıştaki yeniden gönderimler donma gibi görünmesin.
+        self._sleep_sockets = {state.four_tuple for state in self._socket_state.values()}
+        self._wake_mono = mono_s
         self._socket_state = {}
         self._resume_until = mono_s + RESUME_GRACE_S
         log.info("Bilgisayar uykudan uyandı (yaklaşık %.0f sn); ölçüm yeniden başlıyor", slept_s)
@@ -710,13 +720,18 @@ class Monitor:
         game_view: list[tuple] = []    # Faz 2 beslemesi: (hedef, anahtar, soket, örnek, ana mı)
         main_now: list[tuple] = []     # bu turdaki ana bağlantı soketleri (4'lü, "ip:port")
         new_main: list[str] = []       # bu turda yeni görülen ana soketlerin adresleri
+        seen_now: set[tuple] = set()   # bu turdaki tüm oyun soketi 4'lüleri
         for (ip, port), sock in sockets.items():
             is_main = port == main_port
             name = "Oyun ana bağlantısı" if is_main else "Oyun bağlantısı"
             target_id = self._target_id("game", ip, port, name, "auto")
+            four = (sock.local_ip, sock.local_port, sock.peer_ip, sock.peer_port)
+            seen_now.add(four)
+            asleep = self._quiet_since_wake((ip, port), four, sock, mono_s)
             sample = self._game_sample(target_id, (ip, port), sock, is_main)
+            if asleep:    # geçiş süresindeki gibi: ham değerler yazılır, kademe bilinmiyor
+                sample.grace, sample.idle = True, False
             if is_main:
-                four = (sock.local_ip, sock.local_port, sock.peer_ip, sock.peer_port)
                 main_now.append((four, f"{ip}:{port}"))
                 self._main_grace(sample, four, f"{ip}:{port}", first_read, new_main,
                                  now_ms, mono_s, warp)
@@ -736,10 +751,28 @@ class Monitor:
             self._safe_events(self._events.close_target, target_id, now_ms)
         self._game_peers, self._idle_ids = peers, idle_ids
         self._socket_state = {k: v for k, v in self._socket_state.items() if k in sockets}
+        self._sleep_sockets &= seen_now          # kaybolan soket artık beklenmez
         self._finish_main_tracking(main_now, new_main, now_ms)
         self._sockets_read_once = True
         self._tick_game = game_view
         return samples
+
+    def _quiet_since_wake(self, key: tuple[str, int], four: tuple, sock, mono_s: float) -> bool:
+        """Soket uykudan sağ çıktı ve uyanıştan beri hiç veri almadı mı.
+
+        Veri alındığı (lastrcv uyanıştan geçen süreden küçük) ilk turda soket kümeden çıkar ve
+        sayaç geçmişi sıfırdan başlar: uyanıştan sonraki yeniden gönderimler kayıp yüzdesine
+        girmez. lastrcv okunamıyorsa eski kural işler.
+        """
+        if four not in self._sleep_sockets:
+            return False
+        lastrcv = sock.lastrcv_ms
+        if (lastrcv is not None and self._wake_mono is not None
+                and lastrcv >= (mono_s - self._wake_mono) * 1000):
+            return True
+        self._sleep_sockets.discard(four)
+        self._socket_state.pop(key, None)
+        return False
 
     def _main_grace(self, sample: _Sample, four: tuple, address: str, first_read: bool,
                     new_main: list[str], now_ms: int, mono_s: float, warp: str) -> None:

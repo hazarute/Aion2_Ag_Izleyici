@@ -63,7 +63,7 @@ A local, privacy-friendly network quality monitor for **Aion 2** players on Linu
 
 Measurements are stored in a local SQLite database and served to the browser by a small built-in web server.
 
-When the computer sleeps, nothing is measured. On wake-up, open alerts are closed at the last measurement before the sleep, the sleep is logged as a `host_sleep` diagnosis, and the router and internet checks pause for the first 30 seconds while the network interface comes back. A sleep is never counted as a network fault.
+When the computer sleeps, nothing is measured. On wake-up, open alerts are closed at the last measurement before the sleep, the sleep is logged as a `host_sleep` diagnosis, and the router and internet checks pause for the first 30 seconds while the network interface comes back. A game connection that survives the sleep is not judged until it receives data again. A sleep is never counted as a network fault.
 
 ## Requirements
 

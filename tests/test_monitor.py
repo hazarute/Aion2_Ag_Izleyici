@@ -1970,6 +1970,86 @@ class MonitorSleepTest(MonitorFaz2TestBase):
         self.assertEqual(self.diag("host_sleep"), [])
         self.assertIsNone(self.diag("lan_down")[0]["end_ms"])      # Durdur kapatacak
 
+    def test_stop_during_wake_tick_closes_at_the_last_tick_before_sleep(self):
+        last_ms = self.break_router()
+        with mock.patch.object(Monitor, "_events_blocked", return_value=True):
+            self.sleep(2400.0)                   # Durdur sırasında süren uyanış turu
+        self.mon.stop()
+        self.assertEqual(self.diag("lan_down")[0]["end_ms"], last_ms)   # uykuya yayılmaz
+        for alert in self.alerts("router"):
+            self.assertEqual(alert["end_ms"], last_ms)
+
+    def test_probes_resume_exactly_30_seconds_after_wake(self):
+        self.tick()
+        self.sleep(600.0)
+        probes = len(self.calls["icmp"])
+        rows = self.tick(RESUME_GRACE_S - 0.25)  # uyanış + 29,75 sn
+        self.assertEqual(self.router_rows(rows), [])
+        self.assertEqual(len(self.calls["icmp"]), probes)
+        rows = self.tick(0.25)                   # uyanış + 30 sn
+        self.assertTrue(self.router_rows(rows))
+        self.assertEqual(len(self.calls["icmp"]), probes + 1)
+
+    # oyun soketleri
+
+    def game_text(self, lastrcv, segs, retrans):
+        """Ana ve yan oyun soketi (aynı sayaçlarla)."""
+        return (_game_line(MAIN_IP, 13328, rtt="45.0/5.0", lastrcv=lastrcv, segs=segs,
+                           retrans=f"0/{retrans}")
+                + _game_line(TLS_IP, 443, rtt="40.0/5.0", lastrcv=lastrcv, segs=segs,
+                             retrans=f"0/{retrans}", local="172.16.0.2:6000"))
+
+    def game_rows(self, rows):
+        ids = {self.tid(MAIN_IP), self.tid(TLS_IP)}
+        return [r for r in rows if r.target_id in ids]
+
+    def test_socket_surviving_sleep_is_not_judged_until_it_receives_data(self):
+        segs, retrans = 1000, 0
+        for _ in range(8):                       # oyun açık, trafik normal
+            segs += 20
+            self.ss_text = self.game_text(20, segs, retrans)
+            self.tick()
+        self.assertEqual(self.alerts("main"), [])
+        self.ss_text = self.game_text(2020, segs, retrans)
+        game = self.game_rows(self.sleep(600.0))
+        for k in range(1, 21):                   # 40 sn: hiç veri gelmiyor, yeniden gönderim sürüyor
+            segs, retrans = segs + 1, retrans + 1
+            self.ss_text = self.game_text(2020 + k * 2000, segs, retrans)
+            game += self.game_rows(self.tick())
+        self.assertEqual(len(game), 42)
+        self.assertEqual({(r.tier, r.idle) for r in game}, {("unknown", False)})
+        self.assertGreater(max(r.lastrcv_ms for r in game), 40_000)
+        self.assertEqual(self.alerts("main"), [])
+        self.assertEqual(self.events(), [])
+        for _ in range(3):                       # veri geldi: normal değerlendirme
+            segs += 20
+            self.ss_text = self.game_text(30, segs, retrans)
+            game = self.game_rows(self.tick())
+            self.assertEqual({r.tier for r in game}, {"ok"})
+        self.assertEqual(self.mon._sleep_sockets, set())
+        self.assertEqual({r.loss_pct for r in game}, {0.0})       # uyanıştaki yeniden gönderimler sayılmaz
+        self.assertEqual(self.alerts("main"), [])
+        self.assertEqual(self.events(), [])
+
+    def test_vanished_socket_is_forgotten(self):
+        self.ss_text = self.game_text(20, 100, 0)
+        self.tick()
+        self.ss_text = NON_GAME_TEXT
+        self.sleep(600.0)
+        self.assertEqual(self.mon._sleep_sockets, set())
+
+    def test_passive_loss_window_starts_empty_after_sleep(self):
+        segs, retrans = 1000, 0
+        for _ in range(MIN_LOSS_SAMPLES + 1):    # uyku öncesi kayıplı trafik
+            segs, retrans = segs + 100, retrans + 5
+            self.ss_text = self.game_text(20, segs, retrans)
+            before = self.game_rows(self.tick())
+        self.assertTrue(all(r.loss_pct > 0 for r in before))
+        self.ss_text = self.game_text(2020, segs + 1, retrans + 1)
+        wake = self.game_rows(self.sleep(600.0))
+        self.assertEqual([r.loss_pct for r in wake], [None, None])  # pencere boş başladı
+        self.assertEqual({r.retrans_total for r in wake}, {retrans + 1})
+
     def test_unreadable_sleep_clock_disables_detection(self):
         def broken():
             raise OSError("saat yok")
