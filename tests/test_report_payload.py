@@ -718,6 +718,74 @@ class InternetSingleTargetTest(PayloadTestBase):
         self.assertEqual(build_payload(self.db, HOUR, END)["anlar"][0]["diger_hedefler"],
                          "etkilendi")
 
+    def test_shared_jitter_without_latency_spike_stays_a_moment(self):
+        # üç hedefte aynı anda titreme ~40 ms, gecikme < 60 ms, kayıp 0: ortak bozulmadır
+        self._rows(self.cloudflare, -3 * 3600, 0, rtt_ms=12.0, jitter_ms=1.0)
+        self._rows(self.cloudflare, 580, 620, rtt_ms=40.0, jitter_ms=40.0)
+        self._rows(self.discord, 580, 620, rtt_ms=40.0, jitter_ms=40.0)
+        self._alert(level="yellow", metric="jitter_ms", worst=40.0)
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual(payload["anlar"][0]["diger_hedefler"], "etkilendi")
+        self.assertEqual(payload["internet_tek_hedef"]["diger_hedefler_normal"], 0)
+
+    def _jittery_after_spike(self, spike_s, from_s, to_s):
+        """Diğer hedef 2 sn arayla ölçülür; `spike_s`'de tek gecikme sıçraması olur ve titreme,
+        sıçramanın kendisi dahil son 10 ölçümden hesaplandığı için 10 örnek boyunca yüksek kalır."""
+        self.db.insert_measurements([
+            self.meas(HOUR + t * 1000, self.cloudflare,
+                      rtt_ms=900.0 if t == spike_s else 12.0,
+                      jitter_ms=180.0 if spike_s <= t < spike_s + 20 else 1.0)
+            for t in range(from_s, to_s, 2)])
+
+    def test_stale_jitter_from_one_latency_spike_does_not_count(self):
+        # diğer hedefte pencereden ~10 sn önce tek gecikme sıçraması: titremesi yüksek ama
+        # gecikmesi sakin değil, titreme yolu bunu saymaz
+        self._rows(self.cloudflare, -3 * 3600, 0, rtt_ms=12.0, jitter_ms=1.0)
+        self._jittery_after_spike(585, 571, 621)
+        self._alert(level="yellow", metric="jitter_ms", worst=40.0)
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual(payload["anlar"], [])
+        self.assertEqual(payload["internet_tek_hedef"]["diger_hedefler_normal"], 1)
+
+    def test_failed_pings_between_spike_and_jitter_keep_the_spike_in_view(self):
+        # sıçramadan sonra başarısız denemeler (gecikme boş) olsa da titreme son 10 BAŞARILI
+        # gecikmeden hesaplanır; sıçrama hâlâ o 10 içindedir ve titreme bayat sayılır
+        self._rows(self.cloudflare, -3 * 3600, 0, rtt_ms=12.0, jitter_ms=1.0)
+        rows = []
+        for t in range(571, 621, 2):
+            if 587 <= t < 595:
+                rows.append(self.meas(HOUR + t * 1000, self.cloudflare, ok=False, rtt_ms=None,
+                                      jitter_ms=None))
+            else:
+                rows.append(self.meas(HOUR + t * 1000, self.cloudflare,
+                                      rtt_ms=900.0 if t == 585 else 12.0,
+                                      jitter_ms=180.0 if 585 <= t < 613 else 1.0))
+        self.db.insert_measurements(rows)
+        self._alert(level="yellow", metric="jitter_ms", worst=40.0)
+        self.assertEqual(build_payload(self.db, HOUR, END)["anlar"], [])
+
+    def test_long_jitter_moment_needs_more_than_one_spike_elsewhere(self):
+        self._rows(self.cloudflare, -3 * 3600, 0, rtt_ms=12.0, jitter_ms=1.0)
+        self._jittery_after_spike(801, 571, 1521)
+        self._alert(level="yellow", metric="jitter_ms", worst=40.0, dur_s=912)
+        self.assertEqual(build_payload(self.db, HOUR, END)["anlar"], [])
+
+    def test_jitter_only_on_this_target_is_single(self):
+        self._rows(self.cloudflare, 580, 620, rtt_ms=12.0, jitter_ms=1.0)
+        self._alert(level="yellow", metric="jitter_ms", worst=40.0)
+        self.assertEqual(build_payload(self.db, HOUR, END)["anlar"], [])
+
+    def test_other_targets_jitter_is_ignored_for_latency_moments(self):
+        # diğer hedefin titremesi eski bir tek sıçramadan kalmış olabilir: gecikme anını etkilemez
+        self._rows(self.cloudflare, 580, 620, rtt_ms=12.0, jitter_ms=45.0)
+        self._alert()
+        self.assertEqual(build_payload(self.db, HOUR, END)["anlar"], [])
+
+    def test_persistently_jittery_other_target_does_not_count(self):
+        self._rows(self.cloudflare, -3 * 3600, 900, rtt_ms=40.0, jitter_ms=45.0)
+        self._alert(level="yellow", metric="jitter_ms", worst=40.0)
+        self.assertEqual(build_payload(self.db, HOUR, END)["anlar"], [])
+
     def test_single_noise_sample_in_a_long_window_is_not_enough(self):
         self._rows(self.cloudflare, -3 * 3600, 0, rtt_ms=12.0)
         self._rows(self.cloudflare, 580, 900, rtt_ms=12.0)

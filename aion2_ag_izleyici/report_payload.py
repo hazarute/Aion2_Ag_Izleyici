@@ -20,6 +20,7 @@ from typing import Iterable, Optional
 
 from .host_readers import HOST_INTERVAL_S
 from .route_trace import ROUTE_TARGETS, analyze_trace
+from .stats import JITTER_WINDOW
 from .thresholds import LAYER_THRESHOLDS, PCAP_GAP_MS, layer_tier
 
 # monitor.py'de ana soketin hedef adı; hedef tablosundan ana/yan sunucu ayrımı bununla yapılır.
@@ -262,6 +263,20 @@ class _Series:
     def keys(self):
         return self._sorted.keys()
 
+    def times_values_between(self, key, lo: int, hi: int) -> tuple[list[int], list[float]]:
+        """[lo, hi) aralığındaki (zamanlar, değerler)."""
+        times, values = self._sorted[key]
+        a, b = bisect.bisect_left(times, lo), bisect.bisect_left(times, hi)
+        return times[a:b], values[a:b]
+
+    def last_values_until(self, key, ts: int, count: int) -> list[float]:
+        """`ts` dahil, ona kadarki son `count` değer."""
+        if key not in self._sorted:
+            return []
+        times, values = self._sorted[key]
+        end = bisect.bisect_right(times, ts)
+        return values[max(0, end - count):end]
+
     def values_between(self, key, lo: int, hi: int) -> list[float]:
         """[lo, hi) aralığındaki değerler."""
         times, values = self._sorted[key]
@@ -355,6 +370,7 @@ def _collect_series(measurements, host_rows, targets_by_id, flow_rows=()) -> tup
         if layer == "internet":
             per_target.add(row["target_id"], "latency_ms", ts, row["rtt_ms"])
             per_target.add(row["target_id"], "loss_pct", ts, row["loss_pct"])
+            per_target.add(row["target_id"], "jitter_ms", ts, row["jitter_ms"])
     for row in flow_rows:          # yalnız ana soketin akışı; yan soketler özete girmez
         target = targets_by_id.get(row["target_id"])
         if target is None or _layer_of(target) != "main":
@@ -555,7 +571,25 @@ INTERNET_SINGLE_NOTE = (
 OTHER_AFFECTED_SHARE = 0.2     # diğer hedefin penceredeki örneklerinin en az bu payı kötü olmalı
 
 
-def _other_internet_state(per_target: _Series, target_id, start_ms: int, duration_s: int) -> str:
+def _other_baseline(per_target: _Series, key, lo: int, hi: int) -> float:
+    """Diğer hedefin [lo, hi) normali: gecikme/titremede ortanca, kayıpta 95. yüzdelik (kırmızı
+    eşikle sınırlı: kötü bir günden sonra %100'e oturup susmasın); ölçüm yoksa 0."""
+    if key not in per_target.keys():
+        return 0.0
+    history = sorted(per_target.values_between(key, lo, hi))
+    if not history:
+        return 0.0
+    if key[1] == "loss_pct":
+        return min(_p95(history), LAYER_THRESHOLDS[("internet", "loss_pct")][1])
+    return statistics.median(history)
+
+
+_OTHER_METRICS = ("latency_ms", "loss_pct")
+_OTHER_METRICS_FOR_JITTER = ("latency_ms", "loss_pct", "jitter_ms")
+
+
+def _other_internet_state(per_target: _Series, target_id, start_ms: int, duration_s: int,
+                          metric_of_moment: str = "latency_ms") -> str:
     """İnternet anının ±5 sn penceresinde DİĞER internet hedefleri: 'normal' | 'etkilendi' |
     'olcum_yok'.
 
@@ -567,16 +601,25 @@ def _other_internet_state(per_target: _Series, target_id, start_ms: int, duratio
     OTHER_AFFECTED_SHARE payı (aşağı yuvarlanır, en az 1 örnek) kötüyse 'etkilendi' yapar; uzun bir pencerede tek
     bir gürültü örneği yetmez. Böylece saatlerce kötü seyreden bir hedef başka bir hedefin tekil
     sıçramasını "birlikte bozuldu" göstermez; normal 24 saatten alındığı için uzun süren ortak bir
-    arıza da kendini normalleştiremez."""
+    arıza da kendini normalleştiremez.
+
+    Diğer hedeflerde gecikme ve kayba bakılır; titreme anında (`metric_of_moment` jitter_ms)
+    titremeye de bakılır (normali ortanca), çünkü gecikme sarıya çıkmadan yalnız titremenin
+    birlikte bozulduğu bir an ancak böyle görülür. Titreme son JITTER_WINDOW gecikme ölçümünden
+    hesaplanır; bu yüzden tek bir gecikme sıçraması ~10 titreme örneğine yayılır ve %20 kuralını
+    uzun pencerelerde tek sıçramaya indirirdi. Bunu önlemek için bir titreme örneği, ancak aynı
+    hedefin o ana kadarki son JITTER_WINDOW gecikmesinde sıçrama (gecikme kuralına göre kötü
+    örnek) yoksa sayılır: titreme yolu yalnız gecikme kuralının göremediği "gecikmesi sakin ama
+    titremesi yüksek" durumu yakalar. Gecikme ve kayıp anlarında titremeye hiç bakılmaz."""
     end_ms = start_ms + duration_s * 1000
     lo = start_ms - SIDE_CHECK_MARGIN_MS
     hi = end_ms + SIDE_CHECK_MARGIN_MS + 1      # bitiş dahil
-    limits = {"latency_ms": LAYER_THRESHOLDS[("internet", "latency_ms")][0],
-              "loss_pct": LAYER_THRESHOLDS[("internet", "loss_pct")][0]}
+    checked = _OTHER_METRICS_FOR_JITTER if metric_of_moment == "jitter_ms" else _OTHER_METRICS
+    limits = {m: LAYER_THRESHOLDS[("internet", m)][0] for m in checked}
     measured = False
     for key in per_target.keys():
         other, metric = key
-        if other == target_id:
+        if other == target_id or metric not in limits:
             continue
         values = per_target.values_between(key, lo, hi)
         if not values:
@@ -585,14 +628,18 @@ def _other_internet_state(per_target: _Series, target_id, start_ms: int, duratio
         limit = limits[metric]
         if max(values) < limit:
             continue
-        history = sorted(per_target.values_between(key, start_ms - DAY_MS, lo))   # pencere hariç
-        if not history:
-            baseline = 0.0
-        elif metric == "loss_pct":     # tavan: kötü bir günden sonra %100'e oturup susmasın
-            baseline = min(_p95(history), LAYER_THRESHOLDS[("internet", "loss_pct")][1])
+        baseline = _other_baseline(per_target, key, start_ms - DAY_MS, lo)
+        if metric == "jitter_ms":
+            latency_key = (other, "latency_ms")
+            latency_limit = LAYER_THRESHOLDS[("internet", "latency_ms")][0]
+            latency_base = _other_baseline(per_target, latency_key, start_ms - DAY_MS, lo)
+            times, _ = per_target.times_values_between(key, lo, hi)
+            bad = sum(1 for t, v in zip(times, values)
+                      if v >= limit and v - baseline >= limit and not any(
+                          x >= latency_limit and x - latency_base >= latency_limit
+                          for x in per_target.last_values_until(latency_key, t, JITTER_WINDOW)))
         else:
-            baseline = statistics.median(history)
-        bad = sum(1 for v in values if v >= limit and v - baseline >= limit)
+            bad = sum(1 for v in values if v >= limit and v - baseline >= limit)
         if bad >= max(1, math.floor(OTHER_AFFECTED_SHARE * len(values))):
             return "etkilendi"
     return "normal" if measured else "olcum_yok"
@@ -606,7 +653,7 @@ def _split_internet_moments(moments: list[dict], per_target: _Series) -> tuple[l
     for moment in moments:
         if moment["katman"] == "internet" and moment["kaynak"] in ("uyari", "olay"):
             state = _other_internet_state(per_target, moment.get("_target_id"),
-                                          moment["_start"], moment["sure_sn"])
+                                          moment["_start"], moment["sure_sn"], moment["metrik"])
             if state == "normal":
                 dropped.append(moment)
                 continue
