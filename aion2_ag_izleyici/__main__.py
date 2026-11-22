@@ -696,6 +696,10 @@ def _format_report(report: dict) -> list[str]:
     overall = response.get("genel_durum")
     lines.append(f"Genel durum: {_OVERALL_TEXT.get(overall, _plain(overall))}")
     lines.append(f"Özet: {_plain(response.get('ozet', ''))}")
+    unverified = response.get("dogrulanmayan_sayilar")
+    if isinstance(unverified, list) and unverified:
+        lines.append("Doğrulanamayan sayılar: "
+                     + ", ".join(_plain(str(n)) for n in unverified))
     layers = _layer_by_moment(report["payload"])
     moments = [m for m in response.get("anlar") or [] if isinstance(m, dict)]
     if moments:

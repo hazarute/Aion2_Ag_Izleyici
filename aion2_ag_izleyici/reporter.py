@@ -15,7 +15,8 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
-from .ai_client import GENEL_DURUM, SYSTEM_PROMPT, ProviderConfig, load_providers, run_chain
+from .ai_client import (GENEL_DURUM, SYSTEM_PROMPT, ProviderConfig, apply_payload_checks,
+                        load_providers, run_chain)
 from .report_payload import build_payload, estimate_tokens, find_leaks, fit_payload, is_quiet
 
 log = logging.getLogger("aion2_ag_izleyici")
@@ -230,6 +231,8 @@ class Reporter:
         rule_status = payload.get("genel_durum")
         if rule_status in GENEL_DURUM:      # genel durumu uygulamanın kuralı belirler, model değil
             response = {**response, "genel_durum": rule_status}
+        # Katman/seviyeye göre güven ve sebep düzeltmeleri, içerikte karşılığı olmayan sayılar
+        response = apply_payload_checks(response, payload)
         self._db.complete_report(report_id, cfg.name, served_models.get(cfg.name) or cfg.model,
                                  response, response["genel_durum"], response["ozet"])
         return True

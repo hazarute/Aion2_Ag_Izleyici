@@ -397,6 +397,28 @@ class RuleStatusAndServedModelTest(ReporterTestBase):
         row = self.by_hour()[hour]
         self.assertEqual((row["overall"], row["response"]["genel_durum"]), ("dikkat", "dikkat"))
 
+    def test_stored_response_carries_payload_checks(self):
+        hour = BASE + 9 * H
+        self.db.create_report(hour, "pending", {
+            "saat": "eski", "genel_durum": "iyi", "ozet": {"main": {"silence_ms": {"en_kotu": 75}}},
+            "anlar": [{"an_id": "a1", "katman": "host", "seviye": "sari"}],
+            "tek_satir_anlar": ["a2 uyari route frankfurt hop_loss_pct kirmizi 10:00:05 3sn"]})
+        response = {"genel_durum": "kotu", "ozet": "Silence reached 34 s, worst 75 ms.",
+                    "anlar": [{"an_id": "a1", "sebep": "bilgisayar", "guven": "yuksek",
+                               "kanit": "Disk busy."},
+                              {"an_id": "a2", "sebep": "oyun_sunucusu_yolu", "guven": "orta",
+                               "kanit": "Route loss."}],
+                    "gelistirme_notlari": []}
+        self.chain.outcomes = [(["ok"], response)]
+        self.reporter.step(NOW)
+        row = self.by_hour()[hour]
+        stored = row["response"]
+        self.assertEqual((row["overall"], stored["genel_durum"]), ("iyi", "iyi"))
+        self.assertEqual([(m["an_id"], m["sebep"], m["guven"]) for m in stored["anlar"]],
+                         [("a1", "bilgisayar", "dusuk"), ("a2", "belirsiz", "orta")])
+        self.assertEqual(stored["dogrulanmayan_sayilar"], [34])
+        self.assertEqual(response["anlar"][0]["guven"], "yuksek")      # girdi değişmedi
+
     def test_served_model_is_recorded_for_attempts_and_report(self):
         hour = self._red_router_hour(40)
 

@@ -68,8 +68,8 @@ class PayloadStatsTest(PayloadTestBase):
         payload = build_payload(self.db, HOUR, END)
         self.assertEqual(set(payload), {
             "saat", "oyun_acik_dk", "warp", "uyku", "ozet", "anlar", "tek_satir_anlar",
-            "toplam_an", "yan_sicramalar", "internet_tek_hedef", "genel_durum",
-            "genel_durum_kurali", "son_24_saat", "sinirlar", "paket_kaydi"})
+            "toplam_an", "ana_baglanti_degisimi", "yan_sicramalar", "internet_tek_hedef",
+            "genel_durum", "genel_durum_kurali", "son_24_saat", "sinirlar", "paket_kaydi"})
         latency = payload["ozet"]["main"]["latency_ms"]
         self.assertEqual(latency, {"ortanca": 50.5, "p95": 95.0, "en_kotu": 100.0,
                                    "sari_yuzde": 21.0, "kirmizi_yuzde": 0.0, "ornek": 100})
@@ -331,6 +331,17 @@ class NoLeakTest(PayloadTestBase):
              "hedefler": [{"ad": DISCORD_HOST, "cozulen_adres": "203.0.113.77"}], "v6": ipv6},
             12.0)
         self.db.close_diagnostic(diag, start + 9000)
+        diag = self.db.open_diagnostic(
+            "lan_down", start + 3000, "connected",
+            f"Ev ağı kesildi ({MAIN_IP}:13328 → {SIDE_IP}:7777, {ipv6}, {DISCORD_HOST}).",
+            {"onceki": f"{MAIN_IP}:13328", "yeni": f"{SIDE_IP}:7777",
+             "hedefler": [{"ad": DISCORD_HOST, "cozulen_adres": "203.0.113.77"}], "v6": ipv6},
+            12.0)
+        self.db.close_diagnostic(diag, start + 9000)
+        ev = self.db.open_event(self.main, "latency_ms", "red", start + 1500, 300.0, 80.0,
+                                f"Gecikme: {MAIN_IP}:13328 ve {ipv6} "
+                                f"({DISCORD_HOST}, {custom_host}) /home/hazars/.local/share/x.db")
+        self.db.close_event(ev, start + 5000)
         hops = [NS(hop=1, addr="10.0.0.1", rtt_ms=1.0, loss_pct=60.0),
                 NS(hop=2, addr="100.64.3.1", rtt_ms=2.0, loss_pct=60.0),
                 NS(hop=3, addr="198.51.100.20", rtt_ms=60.0, loss_pct=60.0),
@@ -346,7 +357,8 @@ class NoLeakTest(PayloadTestBase):
 
         payload = build_payload(self.db, HOUR, END, pcap_installed=True)
         text = json.dumps(payload, ensure_ascii=False)
-        self.assertIn("main_reconnect", text)
+        self.assertEqual(payload["ana_baglanti_degisimi"], 1)
+        self.assertIn("lan_down", text)
         self.assertEqual(IPV4_RE.findall(text), [])
         self.assertEqual(IPV6_RE.findall(text), [])
         for target in self.db.list_targets(include_disabled=True):
@@ -373,8 +385,8 @@ class NoLeakTest(PayloadTestBase):
                    ("y" * 150) + " 2001:db8:85a3::8a2e:370:7334 sonra",
                    ("y" * 140) + " /home/hazars/.local/share/x sonra"]
         for i, detail in enumerate(details):
-            ev = self.db.open_event(self.main, "connection", "info", start + i * 1000, None, None,
-                                    detail)
+            ev = self.db.open_event(self.main, "connection", "red", start + i * 1000, None, None,
+                                    detail)            # bilgi seviyesi an olmaz; kırmızı olay
             self.db.close_event(ev, start + i * 1000 + 500)
         payload = build_payload(self.db, HOUR, END)
         texts = [m["ayrinti"] for m in payload["anlar"]]
@@ -580,8 +592,9 @@ class FitPayloadTest(PayloadTestBase):
         self.assertTrue(tiny["kisaltildi"])
         self.assertEqual(set(tiny), {"saat", "oyun_acik_dk", "kisaltildi", "ozet",
                                      "tek_satir_anlar", "yan_sicramalar", "genel_durum",
-                                     "genel_durum_kurali", "uyku"})
-        for key in ("yan_sicramalar", "genel_durum", "genel_durum_kurali", "uyku"):
+                                     "genel_durum_kurali", "uyku", "ana_baglanti_degisimi"})
+        for key in ("yan_sicramalar", "genel_durum", "genel_durum_kurali", "uyku",
+                    "ana_baglanti_degisimi"):
             self.assertEqual(tiny[key], payload[key])
 
 
@@ -1217,6 +1230,76 @@ class OverallStatusTest(PayloadTestBase):
             self._alert("router", "red", 3, start_s=100 + i * 100, metric="jitter_ms")
         text = json.dumps(build_payload(self.db, HOUR, END))
         self.assertNotIn('"_', text)
+
+
+class InfoMomentTest(PayloadTestBase):
+    """Bilgi seviyeli anlar (main_reconnect tanısı, connection olayı) modele an olarak gitmez."""
+
+    def _alert(self, level, start_s, dur_s):
+        alert = self.db.open_alert("router", "latency_ms", "Ev router'ı", level,
+                                   HOUR + start_s * 1000, 50.0, 20.0)
+        self.db.close_alert(alert, HOUR + (start_s + dur_s) * 1000)
+
+    def _info(self, count, start_s=1000):
+        for i in range(count):
+            at = HOUR + (start_s + i * 30) * 1000
+            diag = self.db.open_diagnostic("main_reconnect", at, "connected", "Yeniden bağlandı",
+                                           {}, None)
+            self.db.close_diagnostic(diag, at + 16_000)
+            ev = self.db.open_event(self.main, "connection", "info", at + 1000, None, None,
+                                    "Oyun ana bağlantısı kapandı")
+            self.db.close_event(ev, at + 1000)
+
+    def test_info_moments_leave_and_are_counted(self):
+        self._alert("red", 100, 10)
+        self._alert("yellow", 300, 70)
+        before = build_payload(self.db, HOUR, END)
+        self.assertEqual(before["ana_baglanti_degisimi"], 0)
+        self._info(3)
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual(payload["ana_baglanti_degisimi"], 3)
+        self.assertEqual(payload["toplam_an"], 2)
+        self.assertEqual([m["seviye"] for m in payload["anlar"]], ["kirmizi", "sari"])
+        self.assertEqual([m["an_id"] for m in payload["anlar"]], ["a1", "a2"])
+        text = json.dumps(payload["anlar"] + payload["tek_satir_anlar"], ensure_ascii=False)
+        for gone in ("main_reconnect", "connection", "bilgi"):
+            self.assertNotIn(gone, text)
+        self.assertEqual(payload["genel_durum"], before["genel_durum"])   # hüküm değişmez
+        self.assertEqual(payload["genel_durum"], "dikkat")
+
+    def test_overall_status_same_with_and_without_info_moments(self):
+        self._alert("red", 100, 10)
+        info = [{"katman": "tani", "metrik": "main_reconnect", "seviye": "bilgi", "sure_sn": 300,
+                 "_start": HOUR + 200_000},
+                {"katman": "main", "metrik": "connection", "seviye": "bilgi", "sure_sn": 0,
+                 "_start": HOUR + 400_000}]
+        real = [{"katman": "router", "metrik": "latency_ms", "seviye": "kirmizi", "sure_sn": 10,
+                 "_start": HOUR + 100_000}]
+        for moments in ([], real):
+            self.assertEqual(rp._overall_status(moments + info, HOUR, END),
+                             rp._overall_status(moments, HOUR, END))
+
+    def test_filter_happens_before_the_moment_cut(self):
+        self._info(rp.MAX_MOMENTS + 5, start_s=10)
+        for i in range(3):
+            self._alert("red", 2000 + i * 100, 1)
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual(payload["toplam_an"], 3)
+        self.assertEqual(payload["ana_baglanti_degisimi"], rp.MAX_MOMENTS + 5)
+        self.assertEqual([m["an_id"] for m in payload["anlar"]], ["a1", "a2", "a3"])
+        self.assertEqual(payload["tek_satir_anlar"], [])
+
+    def test_short_form_keeps_the_count(self):
+        self.db.insert_measurements(
+            [self.meas(HOUR + i * 1000, self.main, rtt_ms=float(20 + i % 40)) for i in range(2000)])
+        for i in range(40):
+            self._alert("red", 100 + i * 20, 1)
+        self._info(2, start_s=3000)
+        payload = build_payload(self.db, HOUR, END)
+        short = fit_payload(payload, limit=1500)
+        self.assertNotIn("anlar", short)
+        self.assertEqual(short["ana_baglanti_degisimi"], 2)
+        self.assertEqual(fit_payload(short, limit=1200)["ana_baglanti_degisimi"], 2)
 
 
 class SleepTest(PayloadTestBase):

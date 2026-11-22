@@ -858,8 +858,14 @@ def build_payload(db, hour_start_ms: int, hour_end_ms: int, pcap_installed: bool
         if values:
             day.setdefault(layer, {})[metric] = _num(statistics.median(values))
 
+    all_moments = _moments(db, hour_start_ms, hour_end_ms, targets, labels, masker)
+    # Bilgi anları (ana bağlantı yenilenmesi, ana soketin kapanması) sorun değildir; modele
+    # tek tek sınıflandırılacak an olarak gitmez, yalnız yenilenme sayısı yazılır. Genel durum
+    # hesabı bunları zaten saymadığı için hüküm değişmez.
+    reconnects = sum(1 for m in all_moments
+                     if m["kaynak"] == "tani" and m["metrik"] == "main_reconnect")
     moments, side_summary = _split_side_moments(
-        _moments(db, hour_start_ms, hour_end_ms, targets, labels, masker), series, grace)
+        [m for m in all_moments if m["seviye"] != "bilgi"], series, grace)
     moments, internet_single = _split_internet_moments(moments, per_target)
     # MAX_MOMENTS kesiminden önceki tam liste üzerinden
     overall = _overall_status(moments, hour_start_ms, hour_end_ms)
@@ -894,6 +900,7 @@ def build_payload(db, hour_start_ms: int, hour_end_ms: int, pcap_installed: bool
         "anlar": windowed,
         "tek_satir_anlar": lines,
         "toplam_an": total_moments,
+        "ana_baglanti_degisimi": reconnects,
         "yan_sicramalar": side_summary,
         "internet_tek_hedef": internet_single,
         "genel_durum": overall,
@@ -981,8 +988,9 @@ def fit_payload(payload: dict, limit: int = DEFAULT_TOKEN_LIMIT) -> dict:
     lines = [_line(m) for m in p["anlar"]] + p["tek_satir_anlar"]
     short = {"saat": p["saat"], "oyun_acik_dk": p["oyun_acik_dk"], "kisaltildi": True,
              "ozet": p["ozet"], "tek_satir_anlar": lines}
-    for key in ("yan_sicramalar", "genel_durum", "genel_durum_kurali", "uyku"):
-        if key in p:                                 # kurallı hüküm, yan özet ve uyku kısa biçimde kalır
+    for key in ("yan_sicramalar", "genel_durum", "genel_durum_kurali", "uyku",
+                "ana_baglanti_degisimi"):
+        if key in p:                                 # kurallı hüküm, yan özet, uyku ve yenilenme sayısı kalır
             short[key] = p[key]
     single = p.get("internet_tek_hedef")
     if single and single.get("diger_hedefler_normal"):   # boşsa kısa biçimde yer kaplamaz
@@ -1015,4 +1023,6 @@ def _trim_short(short: dict, limit: int) -> dict:
         short["uyku"] = {k: v for k, v in sleep.items() if k != "aciklama"}
         if estimate_tokens(short) > limit:
             short["uyku"] = {"sure_dk": sleep.get("sure_dk", 0), "donemler": []}
+    if estimate_tokens(short) > limit:               # çok küçük sınırda en son ana bağlantı
+        short.pop("ana_baglanti_degisimi", None)     # yenilenme sayısı gider
     return short

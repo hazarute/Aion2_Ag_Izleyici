@@ -968,7 +968,7 @@ class RaporCommandTest(CliTestBase):
         self.addCleanup(patcher.stop)
 
     def add_done(self, hour_ms, provider="groq", overall="dikkat", summary="Oyun bağlantısında kopma var.",
-                 moments=None, notes=None, payload_moments=None):
+                 moments=None, notes=None, payload_moments=None, extra=None):
         db = Database(self.db_file)
         try:
             payload = {"anlar": payload_moments if payload_moments is not None else [
@@ -981,7 +981,8 @@ class RaporCommandTest(CliTestBase):
                              "kanit": "Router gecikmesi de yükseldi."},
                             {"an_id": "a2", "sebep": "belirsiz", "guven": "dusuk",
                              "kanit": "Tek ölçüm."}],
-                        "gelistirme_notlari": notes if notes is not None else []}
+                        "gelistirme_notlari": notes if notes is not None else [],
+                        **(extra or {})}
             db.complete_report(report_id, provider, "model-x", response, overall, summary)
         finally:
             db.close()
@@ -1020,6 +1021,15 @@ class RaporCommandTest(CliTestBase):
         self.assertIn("Disk ölçümü yok.", out)         # geliştirme notları da görünür
         self.assertEqual(out.count("== 2026-"), 4)     # quiet gösterilmez
         self.assertLess(out.index("17:00–18:00"), out.index("14:00–15:00"))   # yeniden eskiye
+
+    def test_rapor_shows_unverified_numbers_only_when_present(self):
+        self.add_done(HOUR_14_LOCAL_MS, extra={"dogrulanmayan_sayilar": [34, 2.5]})
+        _code, out, _err = run_cli("rapor")
+        self.assertIn("Doğrulanamayan sayılar: 34, 2.5", out)
+        self.assertLess(out.index("Özet:"), out.index("Doğrulanamayan sayılar:"))
+        self.add_done(HOUR_14_LOCAL_MS + 3_600_000)
+        _code, out, _err = run_cli("rapor", "--son", "1")
+        self.assertNotIn("Doğrulanamayan", out)
 
     def test_rapor_son_limits_the_count(self):
         for n in range(4):

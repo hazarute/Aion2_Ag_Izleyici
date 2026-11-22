@@ -622,6 +622,116 @@ class SecretTests(unittest.TestCase):
         self.assertIn('"uyku"', p)
         self.assertIn("not a network fault", p)
 
+    def test_system_prompt_has_reliability_rules(self):
+        p = ai_client.SYSTEM_PROMPT
+        self.assertIn('"ana_baglanti_degisimi"', p)
+        self.assertIn("Use only numbers that appear in the summary", p)
+        self.assertIn("is not a cause of lag by itself", p)
+        self.assertIn('never use "oyun_sunucusu_yolu" for "route" moments', p)
+        self.assertEqual(p.count("not a network fault"), 1)      # uyku cümlesi tekrar edilmez
+
+
+CHECK_PAYLOAD = {
+    "saat": "2026-11-22T18:00:00+03:00",
+    "anlar": [{"an_id": "a1", "katman": "host", "seviye": "sari", "metrik": "disk_busy_pct",
+               "en_kotu": 80.6},
+              {"an_id": "a2", "katman": "host", "seviye": "kirmizi", "metrik": "cpu_psi"},
+              {"an_id": "a5", "katman": "route", "seviye": "kirmizi", "metrik": "hop_loss_pct"}],
+    "tek_satir_anlar": ["a3 uyari route frankfurt hop_increase_ms sari 18:11:11 12sn en_kotu=45.0",
+                        "a4 tani tani lan_down kirmizi 18:11:11 2436sn"],
+    "ozet": {"main": {"silence_ms": {"en_kotu": 75, "ortanca": 0},
+                      "latency_ms": {"en_kotu": 41.6}},
+             "akis": {"lastsnd_ms": {"en_kotu": 2770}}},
+    "son_24_saat": {"katman_ortancalari": {},
+                    "onceki_raporlar": [{"saat": "x", "genel_durum": "iyi",
+                                         "ozet": "Silence reached 34 s."}]},
+}
+
+
+def _response(moments=(), ozet="Quiet hour.", notes=()):
+    return {"genel_durum": "dikkat", "ozet": ozet,
+            "anlar": [dict(an_id=i, sebep=s, guven=g, kanit="x") for i, s, g in moments],
+            "gelistirme_notlari": [{"tur": "diger", "metin": t} for t in notes]}
+
+
+class PayloadChecksTest(unittest.TestCase):
+    """Cevap doğrulandıktan sonra içerikle karşılaştırma (3b, 3c)."""
+
+    def check(self, response, payload=CHECK_PAYLOAD):
+        return ai_client.apply_payload_checks(response, payload)
+
+    def moments(self, response):
+        return {m["an_id"]: (m["sebep"], m["guven"]) for m in response["anlar"]}
+
+    def test_yellow_minor_layer_confidence_drops_to_low(self):
+        got = self.check(_response([("a1", "bilgisayar", "yuksek"), ("a3", "ev_agi", "orta")]))
+        self.assertEqual(self.moments(got), {"a1": ("bilgisayar", "dusuk"),
+                                             "a3": ("ev_agi", "dusuk")})   # a3 tek satırdan
+
+    def test_red_minor_layer_and_low_confidence_stay(self):
+        got = self.check(_response([("a2", "bilgisayar", "yuksek"), ("a1", "bilgisayar", "dusuk"),
+                                    ("a4", "ev_agi", "yuksek")]))
+        self.assertEqual(self.moments(got), {"a2": ("bilgisayar", "yuksek"),
+                                             "a1": ("bilgisayar", "dusuk"),
+                                             "a4": ("ev_agi", "yuksek")})
+
+    def test_route_moment_never_blames_game_server_path(self):
+        got = self.check(_response([("a5", "oyun_sunucusu_yolu", "yuksek"),
+                                    ("a3", "oyun_sunucusu_yolu", "orta")]))
+        self.assertEqual(self.moments(got), {"a5": ("belirsiz", "yuksek"),
+                                             "a3": ("belirsiz", "dusuk")})
+
+    def test_unknown_moment_id_is_untouched(self):
+        response = _response([("a9", "oyun_sunucusu_yolu", "yuksek")])
+        self.assertEqual(self.check(response), response)
+        self.assertEqual(self.check(response, payload={"anlar": []}), response)
+
+    def test_input_is_not_modified(self):
+        response = _response([("a1", "bilgisayar", "yuksek")], ozet="Silence 34 s.")
+        frozen = json.dumps(response, sort_keys=True)
+        self.check(response)
+        self.assertEqual(json.dumps(response, sort_keys=True), frozen)
+
+    def test_acceptance_examples(self):
+        got = self.check(_response(ozet="Main silence reached 34 s."))
+        self.assertEqual(got["dogrulanmayan_sayilar"], [34])      # içerikte en kötü 75
+        for text in ("A 2.8 s gap on the flow.", "A 2,8 s gap on the flow.",
+                     "Latency peaked at 42 ms.", "Disk busy 80.6% for 12 s."):
+            with self.subTest(text=text):
+                self.assertNotIn("dogrulanmayan_sayilar", self.check(_response(ozet=text)))
+
+    def test_seconds_to_ms_conversion_both_ways(self):
+        payload = {"ozet": {"x": 2.77}}
+        self.assertNotIn("dogrulanmayan_sayilar",
+                         self.check(_response(ozet="2770 ms gap."), payload))
+
+    def test_zero_in_payload_does_not_verify_small_numbers(self):
+        self.assertEqual(self.check(_response(ozet="34 s."), {"x": 0, "y": 0.0})
+                         ["dogrulanmayan_sayilar"], [34])
+
+    def test_clock_times_moment_ids_and_iso_dates_are_not_numbers(self):
+        text = ("At 18:11:11 and 18:05 moment a12 and a3 started, on 2026-11-22T18:11:11+03:00 "
+                "and 2026-11-22.")
+        self.assertEqual(ai_client.numbers_in(text), [])
+        self.assertNotIn("dogrulanmayan_sayilar", self.check(_response(ozet=text)))
+        self.assertEqual(ai_client.numbers_in("loss 18% and %2,5, then 3.75."),
+                         [18.0, 2.5, 3.75])
+
+    def test_evidence_and_notes_are_checked_and_list_is_unique_in_order(self):
+        response = _response([("a4", "ev_agi", "yuksek")], ozet="Silence 34 s, then 99 s.",
+                             notes=["Gap of 34 s again; 500 samples."])
+        response["anlar"][0]["kanit"] = "Home network down for 2436 s and 7 s."
+        got = self.check(response)
+        self.assertEqual(got["dogrulanmayan_sayilar"], [34, 99, 7, 500])
+
+    def test_previous_report_summaries_do_not_verify_numbers(self):
+        self.assertEqual(self.check(_response(ozet="Silence 34 s."))["dogrulanmayan_sayilar"],
+                         [34])
+
+    def test_field_absent_when_everything_is_verified(self):
+        got = self.check(_response(ozet="Silence peaked at 75 ms; lan_down lasted 2436 s."))
+        self.assertNotIn("dogrulanmayan_sayilar", got)
+
 
 if __name__ == "__main__":
     unittest.main()

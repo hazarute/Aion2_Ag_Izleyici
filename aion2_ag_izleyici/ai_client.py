@@ -8,6 +8,7 @@ import http.client
 import json
 import logging
 import os
+import re
 import socket
 import time
 import urllib.error
@@ -76,8 +77,10 @@ SYSTEM_PROMPT = (
     "time tasks spent waiting; \"disk_busy_pct\" is the percentage of time the disk was busy.\n"
     "- Diagnoses: \"tcp_stall_udp_ok\" means TCP connections stalled while DNS and the router "
     "stayed normal. \"dns_sinkhole\" means DNS returned a wrong address. \"lan_down\" means the "
-    "home network was unreachable. \"main_reconnect\" means the main connection was renewed; "
-    "this also happens when the player switches characters and is not a problem by itself.\n"
+    "home network was unreachable.\n"
+    "- \"ana_baglanti_degisimi\": how many times the main connection was renewed "
+    "(\"main_reconnect\"); this also happens when the player switches characters or servers "
+    "and is not a problem by itself. Renewals are not listed in \"anlar\".\n"
     "- \"uyku\": periods when the computer was asleep and nothing was measured; they are not "
     "a network fault, so never give them as a cause.\n"
     "- WARP: the \"durum\" and \"degisimler\" fields of the \"warp\" object give the state of "
@@ -108,15 +111,21 @@ SYSTEM_PROMPT = (
     "the overall status yourself (\"iyi\" good, \"dikkat\" warning, \"kotu\" bad).\n"
     "Rules:\n"
     "1. Every number in the summary was computed by the app. Use the numbers as given; do not "
-    "recompute, correct or round them.\n"
+    "recompute, correct or round them. Use only numbers that appear in the summary; do not "
+    "convert or invent values.\n"
     "2. Rely only on the given evidence. Base every statement on data in the summary.\n"
     "3. When unsure, use \"belirsiz\" (unknown) for the cause and \"dusuk\" (low) for the "
     "confidence.\n"
-    "4. Write development notes only of these types: \"eksik_olcum\" (a missing measurement), "
+    "4. A yellow or short moment on the computer, network card or route trace (\"host\", "
+    "\"nic\", \"route\") is not a cause of lag by itself; never claim it caused freezes unless "
+    "the main connection was degraded at the same time.\n"
+    "5. Route traces go to reference sites, not to the game server; never use "
+    "\"oyun_sunucusu_yolu\" for \"route\" moments.\n"
+    "6. Write development notes only of these types: \"eksik_olcum\" (a missing measurement), "
     "\"yanlis_alarm\" (an alert that looks false), \"sinir_onerisi\" (a threshold change "
     "suggestion), \"diger\" (other).\n"
-    "5. Write all text fields in English.\n"
-    "6. Your response is a single JSON object matching this schema; keys and enum values are "
+    "7. Write all text fields in English.\n"
+    "8. Your response is a single JSON object matching this schema; keys and enum values are "
     "exactly as written:\n"
     "{\n"
     "  \"genel_durum\": \"iyi\" | \"dikkat\" | \"kotu\",\n"
@@ -412,6 +421,129 @@ def parse_report_response(text: str, valid_ids: set[str] | None = None) -> dict:
             }
         )
     return {"genel_durum": genel, "ozet": ozet, "anlar": anlar, "gelistirme_notlari": notlar}
+
+
+# --- cevabın içerikle karşılaştırılması ---------------------------------------------------
+
+_LEVELS = ("kirmizi", "sari", "bilgi")
+_MINOR_LAYERS = ("host", "nic", "route")
+
+
+def _moment_info(payload) -> dict[str, tuple[str, str]]:
+    """İçerikteki an kimliği -> (katman, seviye): pencereli anların alanlarından, tek satırlık
+    anlarda satırdan ("a3 uyari internet internet_1 loss_pct kirmizi 18:11:11 ..."; hedef
+    olmayabilir, seviye katmandan sonraki ilk seviye sözcüğüdür)."""
+    info: dict[str, tuple[str, str]] = {}
+    if not isinstance(payload, dict):
+        return info
+    for moment in payload.get("anlar") or []:
+        if isinstance(moment, dict) and moment.get("an_id") and moment.get("katman"):
+            info[str(moment["an_id"])] = (str(moment["katman"]), str(moment.get("seviye") or ""))
+    for line in payload.get("tek_satir_anlar") or []:
+        parts = line.split() if isinstance(line, str) else []
+        if len(parts) >= 4:
+            level = next((p for p in parts[3:6] if p in _LEVELS), "")
+            info.setdefault(parts[0], (parts[2], level))
+    return info
+
+
+# Saatler (18:11 / 18:11:11), ISO tarih-saat parçaları ve an kimlikleri (a12) sayı sayılmaz;
+# önce metinden silinirler. Ondalık ayırıcı nokta ya da virgül olabilir; yüzde işareti yok sayılır.
+_ISO_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?"
+                     r"(?:Z|[+-]\d{2}:?\d{2})?")
+_CLOCK_RE = re.compile(r"(?<![\d.,:])\d{1,2}:\d{2}(?::\d{2})?(?![\d:])")
+_MOMENT_ID_RE = re.compile(r"(?<!\w)a\d+(?!\w)")
+_NUMBER_RE = re.compile(r"(?<![\w.,])\d+(?:[.,]\d+)?")
+
+
+def numbers_in(text) -> list[float]:
+    """Metindeki sayılar (saat, ISO tarih ve an kimlikleri hariç), sırasıyla."""
+    if not isinstance(text, str):
+        return []
+    for pattern in (_ISO_RE, _CLOCK_RE, _MOMENT_ID_RE):
+        text = pattern.sub(" ", text)
+    return [float(m.group(0).replace(",", ".")) for m in _NUMBER_RE.finditer(text)]
+
+
+def _payload_numbers(obj, out: list[float]) -> list[float]:
+    """İçerikteki bütün sayısal değerler (iç içe) ve metinlerin içindeki sayılar."""
+    if isinstance(obj, dict):
+        for value in obj.values():
+            _payload_numbers(value, out)
+    elif isinstance(obj, (list, tuple)):
+        for value in obj:
+            _payload_numbers(value, out)
+    elif isinstance(obj, bool):
+        pass
+    elif isinstance(obj, (int, float)):
+        out.append(float(obj))
+    elif isinstance(obj, str):
+        out.extend(numbers_in(obj))
+    return out
+
+
+def _measured_part(payload):
+    """Sayı havuzuna giren içerik: önceki raporların özetleri modelin kendi yazısıdır, ölçüm
+    değildir; havuza girerse eski bir uydurma sayı sonraki raporda doğrulanmış görünür."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("son_24_saat"), dict):
+        return payload
+    day = {k: v for k, v in payload["son_24_saat"].items() if k != "onceki_raporlar"}
+    return {**payload, "son_24_saat": day}
+
+
+def _verified(number: float, pool: list[float]) -> bool:
+    """İçerikteki bir değere |fark| <= max(0,5; değerin %5'i) yakınsa ya da sn<->ms
+    (x1000 / ÷1000) dönüşümüyle bu toleransta eşleşiyorsa doğrulanmış sayılır.
+
+    Dönüşüm içerikteki değere uygulanır, tolerans dönüşmüş değerden hesaplanır: sayının
+    kendisini ÷1000 yapmak her küçük sayıyı (34 -> 0,034) içerikteki bir 0'a eşlerdi."""
+    for value in pool:
+        for scaled in (value, value * 1000, value / 1000):
+            if abs(number - scaled) <= max(0.5, abs(scaled) * 0.05):
+                return True
+    return False
+
+
+def _plain_number(value: float):
+    return int(value) if value.is_integer() else value
+
+
+def apply_payload_checks(response: dict, payload) -> dict:
+    """Doğrulanmış cevabı içerikle karşılaştırıp düzeltir; girdiyi değiştirmez.
+
+    - Bilgisayar, ağ kartı ya da yol takibi katmanındaki sarı anın güveni yuksek/orta ise
+      dusuk'a iner (tek başına takılma nedeni değildir).
+    - Yol takibi anında "oyun_sunucusu_yolu" sebebi belirsiz olur (yol takibi referans
+      sitelere gider). İçerikte bilgisi bulunmayan ana dokunulmaz.
+    - Özet, kanıt ve not metinlerinde içerikte karşılığı bulunmayan sayılar
+      "dogrulanmayan_sayilar" alanına yazılır (yoksa alan eklenmez); cevap yine kabul edilir."""
+    info = _moment_info(payload)
+    moments = []
+    for moment in response.get("anlar") or []:
+        moment = dict(moment)
+        layer, level = info.get(moment.get("an_id"), (None, None))
+        if layer in _MINOR_LAYERS and level == "sari" and moment.get("guven") in ("yuksek", "orta"):
+            moment["guven"] = "dusuk"
+        if layer == "route" and moment.get("sebep") == "oyun_sunucusu_yolu":
+            moment["sebep"] = "belirsiz"
+        moments.append(moment)
+    checked = {**response, "anlar": moments}
+
+    texts = [response.get("ozet")] + [m.get("kanit") for m in moments]
+    texts += [n.get("metin") for n in response.get("gelistirme_notlari") or []
+              if isinstance(n, dict)]
+    pool = _payload_numbers(_measured_part(payload), [])
+    unverified: list = []
+    for text in texts:
+        for number in numbers_in(text):
+            value = _plain_number(number)
+            if value not in unverified and not _verified(number, pool):
+                unverified.append(value)
+    if unverified:
+        checked["dogrulanmayan_sayilar"] = unverified
+    else:
+        checked.pop("dogrulanmayan_sayilar", None)
+    return checked
 
 
 def run_chain(
