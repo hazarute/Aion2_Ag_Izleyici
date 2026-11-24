@@ -874,15 +874,22 @@ class SideBurstTest(PayloadTestBase):
         self.assertEqual(payload["tek_satir_anlar"], [])
         self.assertEqual(payload["toplam_an"], 0)
         self.assertEqual(payload["yan_sicramalar"], {
-            "ana_etkilenmedi": 2, "gecis_sirasinda": 0, "hedef_sayisi": 1,
+            "ana_etkilenmedi": 2, "ana_olcum_yok": 0, "gecis_sirasinda": 0, "hedef_sayisi": 1,
             "metrikler": {"jitter_ms": 1, "latency_ms": 1}, "en_kotu_gecikme_ms": 250.0,
             "aciklama": rp.SIDE_NOTE})
 
     def test_empty_side_summary_is_still_written(self):
         payload = self._payload()
         self.assertEqual(payload["yan_sicramalar"], {
-            "ana_etkilenmedi": 0, "gecis_sirasinda": 0, "hedef_sayisi": 0, "metrikler": {},
-            "en_kotu_gecikme_ms": None, "aciklama": rp.SIDE_NOTE})
+            "ana_etkilenmedi": 0, "ana_olcum_yok": 0, "gecis_sirasinda": 0, "hedef_sayisi": 0,
+            "metrikler": {}, "en_kotu_gecikme_ms": None, "aciklama": rp.SIDE_NOTE})
+
+    def test_side_note_explains_both_counts(self):
+        self.assertEqual(rp.SIDE_NOTE, (
+            "Secondary connections carry little data, so their latency measurement can spike on "
+            "its own. In 'ana_etkilenmedi' spikes the main game connection was healthy at the "
+            "same time; in 'ana_olcum_yok' spikes the main connection was not measured (e.g. "
+            "while the game was starting), so their effect is unknown."))
 
     def test_two_side_targets_are_counted_separately(self):
         other = self.db.upsert_target("game", "45.10.20.31", 7778, "Oyun bağlantısı 2", "auto")
@@ -962,24 +969,47 @@ class SideBurstTest(PayloadTestBase):
         self.assertEqual(payload["anlar"][0]["ana_baglanti"], "etkilendi")
         self.assertEqual(payload["yan_sicramalar"]["gecis_sirasinda"], 0)
 
-    def test_missing_main_measurement_is_olcum_yok_and_kept(self):
+    def test_missing_main_measurement_is_counted_not_kept(self):
         self._side_event()
-        [moment] = self._payload()["anlar"]
-        self.assertEqual(moment["ana_baglanti"], "olcum_yok")
+        payload = self._payload()
+        self.assertEqual(payload["anlar"], [])
+        self.assertEqual(payload["yan_sicramalar"]["ana_olcum_yok"], 1)
+        self.assertEqual(payload["yan_sicramalar"]["ana_etkilenmedi"], 0)
 
     def test_idle_main_samples_do_not_count_as_a_measurement(self):
         self._main_rows(540, 660, rtt_ms=20.0, lastrcv_ms=100, idle=True)
         self._side_event()
-        [moment] = self._payload()["anlar"]
-        self.assertEqual(moment["ana_baglanti"], "olcum_yok")
+        payload = self._payload()
+        self.assertEqual(payload["anlar"], [])
+        self.assertEqual(payload["yan_sicramalar"]["ana_olcum_yok"], 1)
+
+    def test_side_moments_without_main_measurement_are_counted(self):
+        for i in range(3):                                     # ana ölçüm yok
+            self._side_event(start_s=100 + i * 100, worst=200.0 + i)
+        self._main_rows(1995, 2010, rtt_ms=300.0, lastrcv_ms=100)
+        self._side_event(start_s=2000)                         # ana etkilendi: kalır
+        payload = self._payload()
+        [moment] = payload["anlar"]
+        self.assertEqual((moment["katman"], moment["ana_baglanti"]), ("yan", "etkilendi"))
+        self.assertEqual(payload["tek_satir_anlar"], [])
+        self.assertEqual(payload["toplam_an"], 1)
+        summary = payload["yan_sicramalar"]
+        self.assertEqual(summary["ana_olcum_yok"], 3)
+        self.assertEqual(summary["ana_etkilenmedi"], 0)
+        self.assertEqual(summary["metrikler"], {"latency_ms": 3})
+        self.assertEqual(summary["hedef_sayisi"], 1)
+        self.assertEqual(summary["en_kotu_gecikme_ms"], 202.0)
+        text = json.dumps(payload["anlar"] + payload["tek_satir_anlar"], ensure_ascii=False)
+        self.assertNotIn("olcum_yok", text)
 
     def test_single_line_form_carries_main_state(self):
+        self._main_rows(0, 1000, rtt_ms=300.0, lastrcv_ms=100)
         for i in range(7):
             self._side_event(start_s=100 + i * 100)
         payload = self._payload()
         self.assertEqual(len(payload["anlar"]), 5)
         self.assertEqual(len(payload["tek_satir_anlar"]), 2)
-        self.assertTrue(all(line.endswith(" ana=olcum_yok") for line in payload["tek_satir_anlar"]))
+        self.assertTrue(all(line.endswith(" ana=etkilendi") for line in payload["tek_satir_anlar"]))
         self.assertEqual(rp._line({"an_id": "a9", "kaynak": "uyari", "katman": "main",
                                    "metrik": "latency_ms", "seviye": "kirmizi",
                                    "baslangic": "2026-01-01T10:00:00+03:00", "sure_sn": 3,
@@ -1002,6 +1032,7 @@ class SideBurstTest(PayloadTestBase):
         self.assertEqual(payload["tek_satir_anlar"], [])
 
     def test_more_than_max_moments_after_filtering_is_still_cut(self):
+        self._main_rows(0, 1000, rtt_ms=300.0, lastrcv_ms=100)      # ana etkilendi: anlar kalır
         for i in range(rp.MAX_MOMENTS + 5):
             self._side_event(start_s=10 + i * 20, dur_s=2)
         payload = self._payload()
@@ -1232,6 +1263,64 @@ class OverallStatusTest(PayloadTestBase):
         self.assertNotIn('"_', text)
 
 
+class ReconnectEndTest(PayloadTestBase):
+    """Yeniden bağlanmayla biten ana bağlantı kesintisi işaretlenir."""
+
+    SILENCE_S = 554           # 17:09:14 gibi; 18 sn sürer (17:09:32'de biter)
+    SILENCE_DUR_S = 18
+
+    def _silence(self, start_s=SILENCE_S, dur_s=SILENCE_DUR_S):
+        alert = self.db.open_alert("main", "silence_ms", "ana", "red", HOUR + start_s * 1000,
+                                   17682.0, 3000.0)
+        self.db.close_alert(alert, HOUR + (start_s + dur_s) * 1000)
+
+    def _reconnect(self, at_s):
+        diag = self.db.open_diagnostic("main_reconnect", HOUR + at_s * 1000, "connected",
+                                       "Yeniden bağlandı", {}, None)
+        self.db.close_diagnostic(diag, HOUR + (at_s + 16) * 1000)
+
+    def _silence_moment(self, payload):
+        [moment] = [m for m in payload["anlar"] if m["metrik"] == "silence_ms"]
+        return moment
+
+    def test_constant(self):
+        self.assertEqual(rp.RECONNECT_AFTER_SILENCE_MS, 10_000)
+
+    def test_silence_ending_in_reconnect_is_marked(self):
+        self._silence()
+        before = build_payload(self.db, HOUR, END)["genel_durum"]
+        self._reconnect(self.SILENCE_S + self.SILENCE_DUR_S)
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual(self._silence_moment(payload)["sonu"], "yeniden_baglanti")
+        self.assertEqual(payload["genel_durum"], "dikkat")
+        self.assertEqual(payload["genel_durum"], before)
+
+    def test_reconnect_shortly_after_silence_is_marked(self):
+        self._silence()
+        self._reconnect(self.SILENCE_S + self.SILENCE_DUR_S + 8)
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual(self._silence_moment(payload)["sonu"], "yeniden_baglanti")
+
+    def test_reconnect_long_after_silence_is_not_marked(self):
+        self._silence()
+        self._reconnect(self.SILENCE_S + self.SILENCE_DUR_S + 30)
+        payload = build_payload(self.db, HOUR, END)
+        self.assertNotIn("sonu", self._silence_moment(payload))
+
+    def test_single_line_moment_shows_reconnect_end(self):
+        for i in range(5):                     # daha uzun 5 kırmızı an öne geçer
+            alert = self.db.open_alert("router", "latency_ms", "Ev router'ı", "red",
+                                       HOUR + (1000 + i * 100) * 1000, 50.0, 20.0)
+            self.db.close_alert(alert, HOUR + (1030 + i * 100) * 1000)
+        self._silence()
+        self._reconnect(self.SILENCE_S + self.SILENCE_DUR_S)
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual(len(payload["anlar"]), 5)
+        [line] = payload["tek_satir_anlar"]
+        self.assertTrue(line.startswith("a6 uyari main ana silence_ms "), line)
+        self.assertTrue(line.endswith(" sonu=yeniden_baglanti"), line)
+
+
 class InfoMomentTest(PayloadTestBase):
     """Bilgi seviyeli anlar (main_reconnect tanısı, connection olayı) modele an olarak gitmez."""
 
@@ -1308,6 +1397,18 @@ class InfoMomentTest(PayloadTestBase):
         roomy = rp._trim_short(dict(short), estimate_tokens(
             {**short, "tek_satir_anlar": [], "kisaltildi": True}))
         self.assertEqual(roomy["ana_baglanti_degisimi"], 3)           # satır gitmesi yeterliyse kalır
+
+    def test_tiny_limit_drops_side_note_but_keeps_side_counts(self):
+        side = {"ana_etkilenmedi": 2, "ana_olcum_yok": 3, "aciklama": rp.SIDE_NOTE}
+        short = {"saat": "x", "oyun_acik_dk": 1, "ozet": {}, "tek_satir_anlar": [],
+                 "yan_sicramalar": dict(side), "ana_baglanti_degisimi": 3}
+        roomy = rp._trim_short(dict(short), estimate_tokens({**short, "kisaltildi": True}))
+        self.assertEqual(roomy["yan_sicramalar"], side)                # sığıyorsa açıklama kalır
+        limit = estimate_tokens({**short, "kisaltildi": True}) - 1
+        trimmed = rp._trim_short(dict(short), limit)
+        self.assertEqual(trimmed["yan_sicramalar"], {"ana_etkilenmedi": 2, "ana_olcum_yok": 3})
+        self.assertEqual(trimmed["ana_baglanti_degisimi"], 3)          # sayı açıklamadan sonra gider
+        self.assertLessEqual(estimate_tokens(trimmed), limit)
 
     def test_short_form_keeps_the_count(self):
         self.db.insert_measurements(

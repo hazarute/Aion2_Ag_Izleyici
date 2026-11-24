@@ -39,6 +39,10 @@ EVIDENCE_MAX_CHARS = 600
 MAX_BAD_HOPS_SHOWN = 6
 MAX_WARP_CHANGES = 10
 SIDE_CHECK_MARGIN_MS = 5000   # yan sıçramada ana bağlantıya bakılan pencerenin ±payı
+# Ana sessizliği bu aralıkta başlayan bir yenilenmeyle biterse "yeniden bağlanmayla bitti" sayılır:
+# [bitiş − RECONNECT_BEFORE_END_MS, bitiş + RECONNECT_AFTER_SILENCE_MS]
+RECONNECT_BEFORE_END_MS = 2000
+RECONNECT_AFTER_SILENCE_MS = 10_000
 # Genel durum kuralının eşikleri (süre = önemli katmanlardaki toplam süre).
 STATUS_DURATION_S = 60
 STATUS_RED_COUNT = 5            # kırmızı bölüm sayısı (birleştirilmiş aralıklar)
@@ -520,8 +524,10 @@ def _moments(db, hour_start: int, hour_end: int, targets: list[dict],
 
 # --- yan sıçramalar ve genel durum ---------------------------------------------------------
 
-SIDE_NOTE = ("The main game connection was healthy at the same time; secondary connections carry "
-             "little data, so their latency measurement can spike on its own.")
+SIDE_NOTE = ("Secondary connections carry little data, so their latency measurement can spike on "
+             "its own. In 'ana_etkilenmedi' spikes the main game connection was healthy at the "
+             "same time; in 'ana_olcum_yok' spikes the main connection was not measured (e.g. "
+             "while the game was starting), so their effect is unknown.")
 
 
 def _main_state(series: _Series, start_ms: int, duration_s: int,
@@ -549,13 +555,15 @@ def _main_state(series: _Series, start_ms: int, duration_s: int,
 
 def _split_side_moments(moments: list[dict], series: _Series,
                         grace: Optional[_Series] = None) -> tuple[list[dict], dict]:
-    """Ana bağlantı etkilenmeden ya da ana soket geçişi sırasında olan yan sıçramaları
-    anlardan çıkarıp tek özette toplar.
+    """Ana bağlantı etkilenmeden, ana bağlantı ölçülmezken ya da ana soket geçişi sırasında olan
+    yan sıçramaları anlardan çıkarıp tek özette toplar.
 
-    Kalan yan anlar `ana_baglanti` alanı alır. İçsel `_start` anahtarı genel durum hesabı için
-    kalır; `build_payload` içerikten önce atar."""
+    Kalan yan anlar (yalnız ana bağlantının da etkilendiği anlar) `ana_baglanti` alanı alır.
+    İçsel `_start` anahtarı genel durum hesabı için kalır; `build_payload` içerikten önce atar."""
     kept: list[dict] = []
-    dropped: list[dict] = []
+    dropped: list[dict] = []          # etkilenmedi + olcum_yok; metrik/hedef özeti bunlardan
+    unaffected = 0
+    unmeasured = 0
     during_switch = 0
     for moment in moments:
         start = moment["_start"]
@@ -565,6 +573,11 @@ def _split_side_moments(moments: list[dict], series: _Series,
                 during_switch += 1
                 continue
             if state == "etkilenmedi":
+                unaffected += 1
+                dropped.append(moment)
+                continue
+            if state == "olcum_yok":
+                unmeasured += 1
                 dropped.append(moment)
                 continue
             moment["ana_baglanti"] = state
@@ -574,7 +587,8 @@ def _split_side_moments(moments: list[dict], series: _Series,
         metrics[moment["metrik"]] = metrics.get(moment["metrik"], 0) + 1
     latencies = [m["en_kotu"] for m in dropped
                  if m["metrik"] == "latency_ms" and m["en_kotu"] is not None]
-    summary = {"ana_etkilenmedi": len(dropped),
+    summary = {"ana_etkilenmedi": unaffected,
+               "ana_olcum_yok": unmeasured,
                "gecis_sirasinda": during_switch,
                "hedef_sayisi": len({m["hedef"] for m in dropped if m.get("hedef")}),
                "metrikler": dict(sorted(metrics.items(), key=lambda kv: (-kv[1], kv[0]))),
@@ -826,6 +840,24 @@ def _system_username() -> list[str]:
         return []
 
 
+def _mark_reconnect_end(moments: list[dict]) -> None:
+    """Ana bağlantı sessizliği (`silence_ms`) bitişinden en çok 2 sn önce ile
+    RECONNECT_AFTER_SILENCE_MS sonrası arasında bir `main_reconnect` yenilenmesi başladıysa ana
+    `"sonu": "yeniden_baglanti"` yazar. Bilgi anları (yenilenmeler) dahil bütün anlarla, `_start`
+    atılmadan önce çağrılır. Genel durum hesabını değiştirmez."""
+    reconnects = [m["_start"] for m in moments
+                  if m["kaynak"] == "tani" and m["metrik"] == "main_reconnect"]
+    if not reconnects:
+        return
+    for moment in moments:
+        if moment["katman"] != "main" or moment["metrik"] != "silence_ms":
+            continue
+        end = moment["_start"] + moment["sure_sn"] * 1000
+        if any(end - RECONNECT_BEFORE_END_MS <= at <= end + RECONNECT_AFTER_SILENCE_MS
+               for at in reconnects):
+            moment["sonu"] = "yeniden_baglanti"
+
+
 def build_payload(db, hour_start_ms: int, hour_end_ms: int, pcap_installed: bool = False) -> dict:
     """[hour_start_ms, hour_end_ms) saatinin maskelenmiş özetini kurar (henüz sığdırılmamış)."""
     targets = db.list_targets(include_disabled=True)
@@ -866,6 +898,7 @@ def build_payload(db, hour_start_ms: int, hour_end_ms: int, pcap_installed: bool
     reconnects = sum(1 for m in all_moments
                      if m["kaynak"] == "tani" and m["metrik"] == "main_reconnect"
                      and m["_start"] >= hour_start_ms)
+    _mark_reconnect_end(all_moments)
     moments, side_summary = _split_side_moments(
         [m for m in all_moments if m["seviye"] != "bilgi"], series, grace)
     moments, internet_single = _split_internet_moments(moments, per_target)
@@ -937,9 +970,10 @@ def _line(moment: dict) -> str:
     worst = "" if moment.get("en_kotu") is None else f" en_kotu={moment['en_kotu']}"
     main = f" ana={moment['ana_baglanti']}" if moment.get("ana_baglanti") else ""
     others = f" diger_hedef={moment['diger_hedefler']}" if moment.get("diger_hedefler") else ""
+    end = f" sonu={moment['sonu']}" if moment.get("sonu") else ""     # her zaman satırın sonunda
     return (f"{moment['an_id']} {moment['kaynak']} {moment['katman']}{target} {moment['metrik']} "
             f"{moment['seviye']} {moment['baslangic'][11:19]} {moment['sure_sn']}sn{worst}{main}"
-            f"{others}")
+            f"{others}{end}")
 
 
 # --- boyut -------------------------------------------------------------------------------
@@ -1025,6 +1059,10 @@ def _trim_short(short: dict, limit: int) -> dict:
         short["uyku"] = {k: v for k, v in sleep.items() if k != "aciklama"}
         if estimate_tokens(short) > limit:
             short["uyku"] = {"sure_dk": sleep.get("sure_dk", 0), "donemler": []}
+    side = short.get("yan_sicramalar")
+    if isinstance(side, dict) and "aciklama" in side and estimate_tokens(short) > limit:
+        # Yan sıçrama açıklaması talimatta da var; sayılar kalır, açıklama gider.
+        short["yan_sicramalar"] = {k: v for k, v in side.items() if k != "aciklama"}
     if estimate_tokens(short) > limit:               # çok küçük sınırda en son ana bağlantı
         short.pop("ana_baglanti_degisimi", None)     # yenilenme sayısı gider
     return short

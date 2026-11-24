@@ -617,6 +617,12 @@ class SecretTests(unittest.TestCase):
             self.assertIn(field_name, p, field_name)
         self.assertIn("Write all text fields in English", p)
 
+    def test_system_prompt_explains_reconnect_end_and_unmeasured_side_spikes(self):
+        p = ai_client.SYSTEM_PROMPT
+        self.assertIn("ana_olcum_yok", p)
+        self.assertIn("yeniden_baglanti", p)
+        self.assertIn("sonu=yeniden_baglanti", p)
+
     def test_system_prompt_says_sleep_is_not_a_network_fault(self):
         p = ai_client.SYSTEM_PROMPT
         self.assertIn('"uyku"', p)
