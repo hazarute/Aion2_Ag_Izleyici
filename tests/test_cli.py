@@ -1031,6 +1031,19 @@ class RaporCommandTest(CliTestBase):
         _code, out, _err = run_cli("rapor", "--son", "1")
         self.assertNotIn("Doğrulanamayan", out)
 
+    def test_rapor_shows_app_corrections_only_when_present(self):
+        self.add_done(HOUR_14_LOCAL_MS, moments=[
+            {"an_id": "a1", "sebep": "belirsiz", "guven": "dusuk", "kanit": "Disk meşguldü.",
+             "duzeltme": ["aynı anda bilgisayar anı yok", "ikinci açıklama"]}])
+        _code, out, _err = run_cli("rapor")
+        self.assertIn("    Uygulama düzeltmesi: aynı anda bilgisayar anı yok; ikinci açıklama\n", out)
+        self.assertLess(out.index("Kanıt: Disk meşguldü."), out.index("Uygulama düzeltmesi:"))
+        self.add_done(HOUR_14_LOCAL_MS + 3_600_000)       # duzeltme alanı olmayan eski cevap
+        code, out, err = run_cli("rapor", "--son", "1")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("Kanıt: Router gecikmesi de yükseldi.", out)
+        self.assertNotIn("Uygulama düzeltmesi", out)
+
     def test_rapor_son_limits_the_count(self):
         for n in range(4):
             self.add_done(HOUR_14_LOCAL_MS + n * 3_600_000)

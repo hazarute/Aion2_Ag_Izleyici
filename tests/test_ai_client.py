@@ -636,6 +636,12 @@ class SecretTests(unittest.TestCase):
         self.assertIn('never use "oyun_sunucusu_yolu" for "route" moments', p)
         self.assertEqual(p.count("not a network fault"), 1)      # uyku cümlesi tekrar edilmez
 
+    def test_system_prompt_limits_causes_to_moments(self):
+        self.assertIn('Only the moments in "anlar" and "tek_satir_anlar" can be causes; values '
+                      'below the yellow threshold are normal and must not be named as a possible '
+                      'cause of freezes. Say that two moments happened together only if their '
+                      'times overlap.', ai_client.SYSTEM_PROMPT)
+
 
 CHECK_PAYLOAD = {
     "saat": "2026-11-22T18:00:00+03:00",
@@ -673,6 +679,103 @@ class PayloadChecksTest(unittest.TestCase):
         got = self.check(_response([("a1", "bilgisayar", "yuksek"), ("a3", "ev_agi", "orta")]))
         self.assertEqual(self.moments(got), {"a1": ("bilgisayar", "dusuk"),
                                              "a3": ("ev_agi", "dusuk")})   # a3 tek satırdan
+        for moment in got["anlar"]:
+            with self.subTest(an_id=moment["an_id"]):
+                self.assertEqual(len(moment["duzeltme"]), 1)
+                self.assertTrue(moment["duzeltme"][0])
+
+    def test_uncorrected_moment_has_no_correction_field(self):
+        got = self.check(_response([("a2", "bilgisayar", "yuksek")]))
+        self.assertNotIn("duzeltme", got["anlar"][0])
+
+    # --- sebep tutarlılığı (katman ve zaman) ---
+
+    TIMED_PAYLOAD = {
+        "saat": "2026-11-24T17:00:00+03:00",
+        "anlar": [{"an_id": "a1", "kaynak": "uyari", "katman": "main", "metrik": "silence_ms",
+                   "seviye": "kirmizi", "baslangic": "2026-11-24T17:09:14+03:00", "sure_sn": 18,
+                   "en_kotu": 17682}],
+        "tek_satir_anlar": ["a2 uyari host disk_busy_pct kirmizi 17:29:02 12sn en_kotu=96.3"],
+    }
+
+    def test_computer_cause_without_overlapping_host_moment_is_unknown(self):
+        got = self.check(_response([("a1", "bilgisayar", "yuksek"), ("a2", "bilgisayar", "yuksek")]),
+                         self.TIMED_PAYLOAD)
+        self.assertEqual(self.moments(got), {"a1": ("belirsiz", "dusuk"),
+                                             "a2": ("bilgisayar", "yuksek")})
+        self.assertEqual(got["anlar"][0]["duzeltme"], ["aynı anda bilgisayar anı yok"])
+        self.assertNotIn("duzeltme", got["anlar"][1])
+
+    def test_computer_cause_with_overlapping_host_moment_is_kept(self):
+        payload = dict(self.TIMED_PAYLOAD, tek_satir_anlar=[
+            "a2 uyari host disk_busy_pct kirmizi 17:09:20 12sn en_kotu=96.3"])
+        response = _response([("a1", "bilgisayar", "yuksek")])
+        got = self.check(response, payload)
+        self.assertEqual(self.moments(got), {"a1": ("bilgisayar", "yuksek")})
+        self.assertNotIn("duzeltme", got["anlar"][0])
+
+    def test_overlap_margin_is_ten_seconds(self):
+        self.assertEqual(ai_client.CAUSE_OVERLAP_MARGIN_S, 10)
+        # a1 17:09:14-17:09:32; host 17:09:42'de başlarsa kenar payı içinde, 17:09:43'te dışında
+        for start, kept in (("17:09:42", True), ("17:09:43", False)):
+            payload = dict(self.TIMED_PAYLOAD, tek_satir_anlar=[
+                f"a2 uyari nic eth0 rx_errors kirmizi {start} 5sn"])
+            got = self.check(_response([("a1", "bilgisayar", "orta")]), payload)
+            with self.subTest(start=start):
+                self.assertEqual(got["anlar"][0]["sebep"] == "bilgisayar", kept)
+
+    def test_route_computer_cause_is_unknown(self):
+        got = self.check(_response([("a5", "bilgisayar", "yuksek")]))
+        self.assertEqual(self.moments(got), {"a5": ("belirsiz", "yuksek")})
+        self.assertEqual(got["anlar"][0]["duzeltme"], ["yol takibi bilgisayara bağlanamaz"])
+
+    def test_host_cause_outside_computer_is_unknown(self):
+        got = self.check(_response([("a2", "ev_agi", "yuksek"), ("a1", "belirsiz", "dusuk")]))
+        self.assertEqual(self.moments(got), {"a2": ("belirsiz", "yuksek"),
+                                             "a1": ("belirsiz", "dusuk")})
+        self.assertEqual(len(got["anlar"][0]["duzeltme"]), 1)
+        self.assertNotIn("duzeltme", got["anlar"][1])
+
+    def test_cause_check_across_midnight(self):
+        payload = {"saat": "2026-11-24T00:00:00+03:00",
+                   "tek_satir_anlar": ["a1 uyari main silence_ms kirmizi 23:59:55 10sn",
+                                       "a2 uyari host disk_busy_pct kirmizi 00:00:02 12sn"]}
+        response = _response([("a1", "bilgisayar", "yuksek")])
+        got = self.check(response, payload)
+        self.assertEqual(got, response)
+        # hedefli satır ve son eklerle de aynı
+        payload["tek_satir_anlar"][1] = "a2 uyari host gpu gpu_temp_c kirmizi 00:00:02 12sn en_kotu=90"
+        self.assertEqual(self.check(response, payload), response)
+
+    def test_cause_check_on_short_payload(self):
+        payload = {"saat": "2026-11-24T17:00:00+03:00", "kisaltildi": True,
+                   "tek_satir_anlar": ["a1 uyari main silence_ms kirmizi 17:09:14 18sn "
+                                       "en_kotu=17682 sonu=yeniden_baglanti",
+                                       "a2 uyari host disk_busy_pct kirmizi 17:29:02 12sn"]}
+        got = self.check(_response([("a1", "bilgisayar", "yuksek")]), payload)
+        self.assertEqual(self.moments(got), {"a1": ("belirsiz", "dusuk")})
+
+    def test_computer_cause_without_any_host_moment_is_unknown(self):
+        payload = {"saat": "2026-11-24T17:00:00+03:00",
+                   "tek_satir_anlar": ["a1 uyari yan yan_1 latency_ms kirmizi 17:09:14 18sn"]}
+        got = self.check(_response([("a1", "bilgisayar", "orta")]), payload)
+        self.assertEqual(self.moments(got), {"a1": ("belirsiz", "dusuk")})
+
+    def test_unresolved_times_leave_computer_cause_alone(self):
+        response = _response([("a1", "bilgisayar", "yuksek")])
+        no_clock = {"tek_satir_anlar": ["a1 uyari main silence_ms kirmizi 17:09:14 18sn"]}
+        self.assertEqual(self.check(response, no_clock), response)           # saat yok
+        untimed_host = dict(self.TIMED_PAYLOAD, tek_satir_anlar=[],
+                            anlar=self.TIMED_PAYLOAD["anlar"] + [
+                                {"an_id": "a2", "katman": "host", "seviye": "kirmizi"}])
+        self.assertEqual(self.check(response, untimed_host), response)       # aday zamansız
+
+    def test_empty_or_missing_moments_do_not_fail(self):
+        response = _response([("a1", "bilgisayar", "yuksek")])
+        for payload in ({"saat": "2026-11-24T17:00:00+03:00", "anlar": []}, {}, None,
+                        {"saat": "bozuk", "tek_satir_anlar": ["a1 uyari main"]}):
+            with self.subTest(payload=payload):
+                self.assertEqual(self.check(response, payload)["anlar"], response["anlar"])
 
     def test_red_minor_layer_and_low_confidence_stay(self):
         got = self.check(_response([("a2", "bilgisayar", "yuksek"), ("a1", "bilgisayar", "dusuk"),

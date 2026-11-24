@@ -14,8 +14,9 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Callable
+from typing import Callable, NamedTuple
 
 log = logging.getLogger("aion2_ag_izleyici")
 
@@ -131,7 +132,10 @@ SYSTEM_PROMPT = (
     "\"yanlis_alarm\" (an alert that looks false), \"sinir_onerisi\" (a threshold change "
     "suggestion), \"diger\" (other).\n"
     "7. Write all text fields in English.\n"
-    "8. Your response is a single JSON object matching this schema; keys and enum values are "
+    "8. Only the moments in \"anlar\" and \"tek_satir_anlar\" can be causes; values below the "
+    "yellow threshold are normal and must not be named as a possible cause of freezes. Say "
+    "that two moments happened together only if their times overlap.\n"
+    "9. Your response is a single JSON object matching this schema; keys and enum values are "
     "exactly as written:\n"
     "{\n"
     "  \"genel_durum\": \"iyi\" | \"dikkat\" | \"kotu\",\n"
@@ -433,24 +437,100 @@ def parse_report_response(text: str, valid_ids: set[str] | None = None) -> dict:
 
 _LEVELS = ("kirmizi", "sari", "bilgi")
 _MINOR_LAYERS = ("host", "nic", "route")
+_COMPUTER_LAYERS = ("host", "nic")
+# "bilgisayar" sebebi bu katmanlarda ancak aynı anda bir bilgisayar/ağ kartı anı varsa kalır.
+_TIMED_CAUSE_LAYERS = ("main", "yan", "router", "internet", "tani")
+CAUSE_OVERLAP_MARGIN_S = 10
+_CLOCK_TOKEN_RE = re.compile(r"^(\d{2}):(\d{2}):(\d{2})$")
+_DURATION_TOKEN_RE = re.compile(r"^(\d+)sn$")
 
 
-def _moment_info(payload) -> dict[str, tuple[str, str]]:
-    """İçerikteki an kimliği -> (katman, seviye): pencereli anların alanlarından, tek satırlık
-    anlarda satırdan ("a3 uyari internet internet_1 loss_pct kirmizi 18:11:11 ..."; hedef
-    olmayabilir, seviye katmandan sonraki ilk seviye sözcüğüdür)."""
-    info: dict[str, tuple[str, str]] = {}
+class MomentInfo(NamedTuple):
+    """İçerikteki bir anın katmanı, seviyesi ve aralığı (Unix saniye; çözülemezse None)."""
+    layer: str
+    level: str
+    start_s: float | None
+    end_s: float | None
+
+
+def _parse_iso(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _windowed_span(moment: dict) -> tuple[float | None, float | None]:
+    start = _parse_iso(moment.get("baslangic"))
+    duration = _number(moment.get("sure_sn"))
+    if start is None or duration is None:
+        return None, None
+    return start.timestamp(), start.timestamp() + duration
+
+
+def _line_span(parts: list[str], level_at: int | None, hour) -> tuple[float | None, float | None]:
+    """Tek satırlık anın aralığı: seviye sözcüğünden sonraki ilk HH:MM:SS ve ilk <N>sn.
+    Tarih ve saat dilimi içeriğin "saat"inden gelir; sonuç saat + 1 saatten sonraya düşerse
+    an önceki güne aittir (gece yarısını kesen saat)."""
+    if hour is None or level_at is None:
+        return None, None
+    rest = parts[level_at + 1:]
+    clock = next((m for m in map(_CLOCK_TOKEN_RE.match, rest) if m), None)
+    duration = next((m for m in map(_DURATION_TOKEN_RE.match, rest) if m), None)
+    if clock is None or duration is None:
+        return None, None
+    h, mi, se = (int(g) for g in clock.groups())
+    if h > 23 or mi > 59 or se > 59:
+        return None, None
+    start = hour.replace(hour=h, minute=mi, second=se, microsecond=0)
+    if start > hour + timedelta(hours=1):
+        start -= timedelta(days=1)
+    return start.timestamp(), start.timestamp() + int(duration.group(1))
+
+
+def _moment_info(payload) -> dict[str, MomentInfo]:
+    """İçerikteki an kimliği -> MomentInfo: pencereli anların alanlarından (baslangic,
+    sure_sn), tek satırlık anlarda satırdan ("a3 uyari internet internet_1 loss_pct kirmizi
+    18:11:11 12sn ..."; hedef olmayabilir, seviye katmandan sonraki ilk seviye sözcüğüdür)."""
+    info: dict[str, MomentInfo] = {}
     if not isinstance(payload, dict):
         return info
     for moment in payload.get("anlar") or []:
         if isinstance(moment, dict) and moment.get("an_id") and moment.get("katman"):
-            info[str(moment["an_id"])] = (str(moment["katman"]), str(moment.get("seviye") or ""))
+            info[str(moment["an_id"])] = MomentInfo(str(moment["katman"]),
+                                                    str(moment.get("seviye") or ""),
+                                                    *_windowed_span(moment))
+    hour = _parse_iso(payload.get("saat"))
     for line in payload.get("tek_satir_anlar") or []:
         parts = line.split() if isinstance(line, str) else []
         if len(parts) >= 4:
-            level = next((p for p in parts[3:6] if p in _LEVELS), "")
-            info.setdefault(parts[0], (parts[2], level))
+            level_at = next((i for i in range(3, min(6, len(parts))) if parts[i] in _LEVELS), None)
+            level = parts[level_at] if level_at is not None else ""
+            info.setdefault(parts[0], MomentInfo(parts[2], level,
+                                                 *_line_span(parts, level_at, hour)))
     return info
+
+
+def _computer_moment_overlaps(target: MomentInfo, info: dict[str, MomentInfo]) -> bool | None:
+    """Aralığı target'ınkiyle ±CAUSE_OVERLAP_MARGIN_S içinde kesişen host/nic anı var mı;
+    target'ın ya da herhangi bir host/nic anının zamanı çözülemiyorsa None (karar yok)."""
+    if target.start_s is None or target.end_s is None:
+        return None
+    candidates = [m for m in info.values() if m.layer in _COMPUTER_LAYERS]
+    if any(m.start_s is None or m.end_s is None for m in candidates):
+        return None
+    low = target.start_s - CAUSE_OVERLAP_MARGIN_S
+    high = target.end_s + CAUSE_OVERLAP_MARGIN_S
+    return any(m.start_s <= high and m.end_s >= low for m in candidates)
 
 
 # Saatler (18:11 / 18:11:11), ISO tarih-saat parçaları ve an kimlikleri (a12) sayı sayılmaz;
@@ -576,28 +656,52 @@ def _plain_number(value: float):
     return int(value) if value.is_integer() else value
 
 
+def _check_moment(moment: dict, info: dict[str, MomentInfo]) -> dict:
+    """Tek bir cevap anını içerikteki bilgisine göre düzeltir (moment kopyadır)."""
+    found = info.get(moment.get("an_id"))
+    if found is None:
+        return moment
+    notes: list[str] = []
+    layer, cause = found.layer, moment.get("sebep")
+    if layer in _MINOR_LAYERS and found.level == "sari" and moment.get("guven") in ("yuksek", "orta"):
+        moment["guven"] = "dusuk"
+        notes.append("sarı bilgisayar, ağ kartı ya da yol takibi anı tek başına takılma "
+                     "nedeni değildir: güven düşük")
+    if layer == "route" and cause == "oyun_sunucusu_yolu":
+        moment["sebep"] = "belirsiz"
+        notes.append("yol takibi referans sitelere gider, oyun sunucusu yoluna bağlanamaz")
+    elif layer == "route" and cause == "bilgisayar":
+        moment["sebep"] = "belirsiz"
+        notes.append("yol takibi bilgisayara bağlanamaz")
+    elif layer in _COMPUTER_LAYERS and cause not in ("bilgisayar", "belirsiz"):
+        moment["sebep"] = "belirsiz"
+        notes.append("bilgisayar ve ağ kartı anları yalnız bilgisayara bağlanabilir")
+    elif (layer in _TIMED_CAUSE_LAYERS and cause == "bilgisayar"
+          and _computer_moment_overlaps(found, info) is False):
+        moment["sebep"] = "belirsiz"
+        moment["guven"] = "dusuk"
+        notes.append("aynı anda bilgisayar anı yok")
+    if notes:
+        moment["duzeltme"] = notes
+    return moment
+
+
 def apply_payload_checks(response: dict, payload) -> dict:
     """Doğrulanmış cevabı içerikle karşılaştırıp düzeltir; girdiyi değiştirmez.
 
     - Bilgisayar, ağ kartı ya da yol takibi katmanındaki sarı anın güveni yuksek/orta ise
       dusuk'a iner (tek başına takılma nedeni değildir).
     - Yol takibi anında "oyun_sunucusu_yolu" sebebi belirsiz olur (yol takibi referans
-      sitelere gider). İçerikte bilgisi bulunmayan ana dokunulmaz.
+      sitelere gider).
+    - Sebep katmana ve zamana uymalı (bkz. _check_moment). Düzeltilen ana "duzeltme" alanı
+      (Türkçe kısa açıklamalar) eklenir. İçerikte bilgisi bulunmayan ana dokunulmaz.
     - Özet, kanıt ve not metinlerinde içerikte karşılığı bulunmayan sayılar
       "dogrulanmayan_sayilar" alanına yazılır (yoksa alan eklenmez); cevap yine kabul edilir.
       Ardında birim olan sayı (s/sn, ms, %, dk) yalnız o birimin havuzuyla karşılaştırılır
       (saniye havuzunda ms değerlerinin ÷1000'i de vardır); birimsiz sayı bütün değerlerle,
       dönüşümsüz karşılaştırılır. Model ms değerini "s" diye yazarsa böylece yakalanır."""
     info = _moment_info(payload)
-    moments = []
-    for moment in response.get("anlar") or []:
-        moment = dict(moment)
-        layer, level = info.get(moment.get("an_id"), (None, None))
-        if layer in _MINOR_LAYERS and level == "sari" and moment.get("guven") in ("yuksek", "orta"):
-            moment["guven"] = "dusuk"
-        if layer == "route" and moment.get("sebep") == "oyun_sunucusu_yolu":
-            moment["sebep"] = "belirsiz"
-        moments.append(moment)
+    moments = [_check_moment(dict(moment), info) for moment in response.get("anlar") or []]
     checked = {**response, "anlar": moments}
 
     texts = [response.get("ozet")] + [m.get("kanit") for m in moments]

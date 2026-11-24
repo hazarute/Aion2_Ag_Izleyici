@@ -712,6 +712,10 @@ def _format_report(report: dict) -> list[str]:
                      f"sebep: {_CAUSE_TEXT.get(cause, _plain(cause))}, "
                      f"güven: {_CONFIDENCE_TEXT.get(confidence, _plain(confidence))}")
         lines.append(f"    Kanıt: {_plain(moment.get('kanit', ''))}")
+        corrections = moment.get("duzeltme")
+        if isinstance(corrections, list) and corrections:
+            lines.append("    Uygulama düzeltmesi: "
+                         + "; ".join(_plain(str(c)) for c in corrections))
     notes = [n for n in response.get("gelistirme_notlari") or [] if isinstance(n, dict)]
     if notes:
         lines.append("Geliştirme notları:")
