@@ -724,17 +724,38 @@ class PayloadChecksTest(unittest.TestCase):
             with self.subTest(start=start):
                 self.assertEqual(got["anlar"][0]["sebep"] == "bilgisayar", kept)
 
+    def test_truncated_moment_list_leaves_computer_cause_alone(self):
+        # MAX_MOMENTS kesiminde kısa host/nic anları düşmüş olabilir: "aynı anda bilgisayar
+        # anı yok" kararı verilemez.
+        response = _response([("a1", "bilgisayar", "yuksek")])
+        cut = dict(self.TIMED_PAYLOAD, toplam_an=35)
+        got = self.check(response, cut)
+        self.assertEqual(self.moments(got), {"a1": ("bilgisayar", "yuksek")})
+        self.assertNotIn("duzeltme", got["anlar"][0])
+        whole = dict(self.TIMED_PAYLOAD, toplam_an=2)        # listelenen an sayısına eşit
+        got = self.check(response, whole)
+        self.assertEqual(self.moments(got), {"a1": ("belirsiz", "dusuk")})
+        self.assertEqual(got["anlar"][0]["duzeltme"], ["aynı anda bilgisayar anı yok"])
+
     def test_route_computer_cause_is_unknown(self):
         got = self.check(_response([("a5", "bilgisayar", "yuksek")]))
-        self.assertEqual(self.moments(got), {"a5": ("belirsiz", "yuksek")})
-        self.assertEqual(got["anlar"][0]["duzeltme"], ["yol takibi bilgisayara bağlanamaz"])
+        self.assertEqual(self.moments(got), {"a5": ("belirsiz", "dusuk")})
+        self.assertEqual(got["anlar"][0]["duzeltme"],
+                         ["yol takibi bilgisayara bağlanamaz, güven düşürüldü"])
 
     def test_host_cause_outside_computer_is_unknown(self):
-        got = self.check(_response([("a2", "ev_agi", "yuksek"), ("a1", "belirsiz", "dusuk")]))
-        self.assertEqual(self.moments(got), {"a2": ("belirsiz", "yuksek"),
+        got = self.check(_response([("a2", "ev_agi", "orta"), ("a1", "belirsiz", "dusuk")]))
+        self.assertEqual(self.moments(got), {"a2": ("belirsiz", "dusuk"),
                                              "a1": ("belirsiz", "dusuk")})
-        self.assertEqual(len(got["anlar"][0]["duzeltme"]), 1)
+        self.assertEqual(got["anlar"][0]["duzeltme"],
+                         ["bilgisayar ve ağ kartı anları yalnız bilgisayara bağlanabilir, "
+                          "güven düşürüldü"])
         self.assertNotIn("duzeltme", got["anlar"][1])
+
+    def test_unknown_cause_with_low_confidence_keeps_note_plain(self):
+        got = self.check(_response([("a5", "bilgisayar", "dusuk")]))
+        self.assertEqual(self.moments(got), {"a5": ("belirsiz", "dusuk")})
+        self.assertEqual(got["anlar"][0]["duzeltme"], ["yol takibi bilgisayara bağlanamaz"])
 
     def test_cause_check_across_midnight(self):
         payload = {"saat": "2026-11-24T00:00:00+03:00",
@@ -787,8 +808,12 @@ class PayloadChecksTest(unittest.TestCase):
     def test_route_moment_never_blames_game_server_path(self):
         got = self.check(_response([("a5", "oyun_sunucusu_yolu", "yuksek"),
                                     ("a3", "oyun_sunucusu_yolu", "orta")]))
-        self.assertEqual(self.moments(got), {"a5": ("belirsiz", "yuksek"),
+        self.assertEqual(self.moments(got), {"a5": ("belirsiz", "dusuk"),
                                              "a3": ("belirsiz", "dusuk")})
+        self.assertEqual(got["anlar"][0]["duzeltme"],
+                         ["yol takibi referans sitelere gider, oyun sunucusu yoluna "
+                          "bağlanamaz, güven düşürüldü"])
+        self.assertEqual(len(got["anlar"][1]["duzeltme"]), 2)   # sarı not + sebep notu
 
     def test_unknown_moment_id_is_untouched(self):
         response = _response([("a9", "oyun_sunucusu_yolu", "yuksek")])

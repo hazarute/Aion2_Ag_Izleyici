@@ -415,7 +415,7 @@ class RuleStatusAndServedModelTest(ReporterTestBase):
         stored = row["response"]
         self.assertEqual((row["overall"], stored["genel_durum"]), ("iyi", "iyi"))
         self.assertEqual([(m["an_id"], m["sebep"], m["guven"]) for m in stored["anlar"]],
-                         [("a1", "bilgisayar", "dusuk"), ("a2", "belirsiz", "orta")])
+                         [("a1", "bilgisayar", "dusuk"), ("a2", "belirsiz", "dusuk")])
         self.assertEqual(stored["dogrulanmayan_sayilar"], [34])
         self.assertEqual(response["anlar"][0]["guven"], "yuksek")      # girdi değişmedi
 

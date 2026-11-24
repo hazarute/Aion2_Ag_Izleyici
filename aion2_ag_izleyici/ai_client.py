@@ -520,10 +520,13 @@ def _moment_info(payload) -> dict[str, MomentInfo]:
     return info
 
 
-def _computer_moment_overlaps(target: MomentInfo, info: dict[str, MomentInfo]) -> bool | None:
+def _computer_moment_overlaps(target: MomentInfo, info: dict[str, MomentInfo],
+                              complete: bool = True) -> bool | None:
     """Aralığı target'ınkiyle ±CAUSE_OVERLAP_MARGIN_S içinde kesişen host/nic anı var mı;
-    target'ın ya da herhangi bir host/nic anının zamanı çözülemiyorsa None (karar yok)."""
-    if target.start_s is None or target.end_s is None:
+    target'ın ya da herhangi bir host/nic anının zamanı çözülemiyorsa ya da an listesi
+    kesilmişse (complete=False: MAX_MOMENTS kesimi kısa host/nic anlarını önce düşürür)
+    None (karar yok)."""
+    if not complete or target.start_s is None or target.end_s is None:
         return None
     candidates = [m for m in info.values() if m.layer in _COMPUTER_LAYERS]
     if any(m.start_s is None or m.end_s is None for m in candidates):
@@ -656,8 +659,10 @@ def _plain_number(value: float):
     return int(value) if value.is_integer() else value
 
 
-def _check_moment(moment: dict, info: dict[str, MomentInfo]) -> dict:
-    """Tek bir cevap anını içerikteki bilgisine göre düzeltir (moment kopyadır)."""
+def _check_moment(moment: dict, info: dict[str, MomentInfo], complete: bool = True) -> dict:
+    """Tek bir cevap anını içerikteki bilgisine göre düzeltir (moment kopyadır). Sebep
+    "belirsiz"e çevrilirken güven orta/yuksek ise dusuk'a iner; not bunu da söyler.
+    complete=False ise içerikteki an listesi kesilmiştir, zaman kuralı uygulanmaz."""
     found = info.get(moment.get("an_id"))
     if found is None:
         return moment
@@ -667,20 +672,24 @@ def _check_moment(moment: dict, info: dict[str, MomentInfo]) -> dict:
         moment["guven"] = "dusuk"
         notes.append("sarı bilgisayar, ağ kartı ya da yol takibi anı tek başına takılma "
                      "nedeni değildir: güven düşük")
+    unknown_note = None
     if layer == "route" and cause == "oyun_sunucusu_yolu":
-        moment["sebep"] = "belirsiz"
-        notes.append("yol takibi referans sitelere gider, oyun sunucusu yoluna bağlanamaz")
+        unknown_note = "yol takibi referans sitelere gider, oyun sunucusu yoluna bağlanamaz"
     elif layer == "route" and cause == "bilgisayar":
-        moment["sebep"] = "belirsiz"
-        notes.append("yol takibi bilgisayara bağlanamaz")
+        unknown_note = "yol takibi bilgisayara bağlanamaz"
     elif layer in _COMPUTER_LAYERS and cause not in ("bilgisayar", "belirsiz"):
-        moment["sebep"] = "belirsiz"
-        notes.append("bilgisayar ve ağ kartı anları yalnız bilgisayara bağlanabilir")
+        unknown_note = "bilgisayar ve ağ kartı anları yalnız bilgisayara bağlanabilir"
     elif (layer in _TIMED_CAUSE_LAYERS and cause == "bilgisayar"
-          and _computer_moment_overlaps(found, info) is False):
+          and _computer_moment_overlaps(found, info, complete) is False):
         moment["sebep"] = "belirsiz"
         moment["guven"] = "dusuk"
         notes.append("aynı anda bilgisayar anı yok")
+    if unknown_note is not None:
+        moment["sebep"] = "belirsiz"
+        if moment.get("guven") in ("yuksek", "orta"):
+            moment["guven"] = "dusuk"
+            unknown_note += ", güven düşürüldü"
+        notes.append(unknown_note)
     if notes:
         moment["duzeltme"] = notes
     return moment
@@ -693,15 +702,22 @@ def apply_payload_checks(response: dict, payload) -> dict:
       dusuk'a iner (tek başına takılma nedeni değildir).
     - Yol takibi anında "oyun_sunucusu_yolu" sebebi belirsiz olur (yol takibi referans
       sitelere gider).
-    - Sebep katmana ve zamana uymalı (bkz. _check_moment). Düzeltilen ana "duzeltme" alanı
-      (Türkçe kısa açıklamalar) eklenir. İçerikte bilgisi bulunmayan ana dokunulmaz.
+    - Sebep katmana ve zamana uymalı (bkz. _check_moment); sebebi belirsize çevrilen anın
+      güveni de dusuk olur. İçerikteki "toplam_an" listelenen anlardan fazlaysa liste
+      kesilmiştir, zaman kuralı uygulanmaz. Düzeltilen ana "duzeltme" alanı (Türkçe kısa
+      açıklamalar) eklenir. İçerikte bilgisi bulunmayan ana dokunulmaz.
     - Özet, kanıt ve not metinlerinde içerikte karşılığı bulunmayan sayılar
       "dogrulanmayan_sayilar" alanına yazılır (yoksa alan eklenmez); cevap yine kabul edilir.
       Ardında birim olan sayı (s/sn, ms, %, dk) yalnız o birimin havuzuyla karşılaştırılır
       (saniye havuzunda ms değerlerinin ÷1000'i de vardır); birimsiz sayı bütün değerlerle,
       dönüşümsüz karşılaştırılır. Model ms değerini "s" diye yazarsa böylece yakalanır."""
     info = _moment_info(payload)
-    moments = [_check_moment(dict(moment), info) for moment in response.get("anlar") or []]
+    total = payload.get("toplam_an", 0) if isinstance(payload, dict) else 0
+    if isinstance(total, bool) or not isinstance(total, int):
+        total = 0
+    complete = total <= len(info)
+    moments = [_check_moment(dict(moment), info, complete)
+               for moment in response.get("anlar") or []]
     checked = {**response, "anlar": moments}
 
     texts = [response.get("ozet")] + [m.get("kanit") for m in moments]
