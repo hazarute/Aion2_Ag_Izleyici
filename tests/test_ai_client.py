@@ -737,6 +737,24 @@ class PayloadChecksTest(unittest.TestCase):
         self.assertEqual(self.moments(got), {"a1": ("belirsiz", "dusuk")})
         self.assertEqual(got["anlar"][0]["duzeltme"], ["aynı anda bilgisayar anı yok"])
 
+    def test_shortened_payload_keeps_total_and_leaves_computer_cause_alone(self):
+        # Kısa biçime inerken sondaki satırlar atılır; çakışan host satırı düşse bile
+        # toplam_an taşındığı için zaman kuralı karar vermez.
+        from aion2_ag_izleyici import report_payload
+        lines = [f"a{i} uyari main silence_ms kirmizi 17:{10 + i:02d}:00 20sn en_kotu=999 "
+                 "ek_bilgi_dolgu_metni_xxxxxxxxxxxxxxxx" for i in range(1, 30)]
+        lines.append("a30 uyari host disk_busy_pct kirmizi 17:11:05 12sn")   # a1 ile çakışır
+        full = {"saat": "2026-11-24T17:00:00+03:00", "oyun_acik_dk": 60, "ozet": {},
+                "anlar": [], "tek_satir_anlar": lines, "toplam_an": 30,
+                "son_24_saat": {"onceki_raporlar": []}}
+        response = _response([("a1", "bilgisayar", "yuksek")])
+        self.assertEqual(self.check(response, full), response)
+        short = report_payload.fit_payload(full, report_payload.estimate_tokens(full) - 40)
+        self.assertTrue(short.get("kisaltildi"))
+        self.assertFalse(any(line.startswith("a30 ") for line in short["tek_satir_anlar"]))
+        self.assertEqual(short.get("toplam_an"), 30)
+        self.assertEqual(self.check(response, short), response)
+
     def test_route_computer_cause_is_unknown(self):
         got = self.check(_response([("a5", "bilgisayar", "yuksek")]))
         self.assertEqual(self.moments(got), {"a5": ("belirsiz", "dusuk")})

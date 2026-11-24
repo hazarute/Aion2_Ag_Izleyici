@@ -592,7 +592,8 @@ class FitPayloadTest(PayloadTestBase):
         self.assertTrue(tiny["kisaltildi"])
         self.assertEqual(set(tiny), {"saat", "oyun_acik_dk", "kisaltildi", "ozet",
                                      "tek_satir_anlar", "yan_sicramalar", "genel_durum",
-                                     "genel_durum_kurali", "uyku", "ana_baglanti_degisimi"})
+                                     "genel_durum_kurali", "uyku", "ana_baglanti_degisimi",
+                                     "toplam_an"})
         for key in ("yan_sicramalar", "genel_durum", "genel_durum_kurali", "uyku",
                     "ana_baglanti_degisimi"):
             self.assertEqual(tiny[key], payload[key])

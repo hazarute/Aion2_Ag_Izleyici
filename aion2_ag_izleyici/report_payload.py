@@ -1039,8 +1039,10 @@ def fit_payload(payload: dict, limit: int = DEFAULT_TOKEN_LIMIT) -> dict:
     short = {"saat": p["saat"], "oyun_acik_dk": p["oyun_acik_dk"], "kisaltildi": True,
              "ozet": p["ozet"], "tek_satir_anlar": lines}
     for key in ("yan_sicramalar", "genel_durum", "genel_durum_kurali", "uyku",
-                "ana_baglanti_degisimi"):
-        if key in p:                                 # kurallı hüküm, yan özet, uyku ve yenilenme sayısı kalır
+                "ana_baglanti_degisimi", "toplam_an"):
+        # kurallı hüküm, yan özet, uyku, yenilenme sayısı ve toplam an sayısı kalır; toplam_an
+        # olmazsa satırlar atıldıktan sonra zaman kuralı listeyi tam sanır
+        if key in p:
             short[key] = p[key]
     single = p.get("internet_tek_hedef")
     if single and single.get("diger_hedefler_normal"):   # boşsa kısa biçimde yer kaplamaz
