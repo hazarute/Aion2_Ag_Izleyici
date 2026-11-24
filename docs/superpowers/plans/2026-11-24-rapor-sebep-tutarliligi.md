@@ -40,7 +40,7 @@
 
 ---
 
-### Görev 1: Yeniden bağlanmayla biten kesinti ve ana ölçülmezken olan yan sıçramalar (içerik)
+### Task 1: Yeniden bağlanmayla biten kesinti ve ana ölçülmezken olan yan sıçramalar (içerik)
 
 **Files:**
 - Modify: `aion2_ag_izleyici/report_payload.py` (`build_payload`, `_split_side_moments`, `SIDE_NOTE`, `_line`)
@@ -74,7 +74,7 @@ Kurallar:
 - [ ] **Adım 6: README.md / README.tr.md** — yan sıçrama cümlesine "ana bağlantı ölçülmezken olanlar da ayrıca sayılır" ve "yeniden bağlanmayla biten kesinti raporda belirtilir" anlamı eklenir.
 - [ ] **Adım 7: Commit** — `feat: yeniden bağlanmayla biten kesinti işaretlenir, ana ölçülmezken olan yan sıçramalar sayılır`
 
-### Görev 2: Cevapta sebep tutarlılığı ve düzeltme kaydı
+### Task 2: Cevapta sebep tutarlılığı ve düzeltme kaydı
 
 **Files:**
 - Modify: `aion2_ag_izleyici/ai_client.py` (`_moment_info`, `apply_payload_checks`, SYSTEM_PROMPT)
@@ -109,7 +109,7 @@ Kurallar (`apply_payload_checks`, var olan düzeltmelerden sonra):
 - [ ] **Adım 6: README.md / README.tr.md** — "iki tür abartı" cümlesi yeni düzeltmeleri (yol takibi bilgisayara bağlanmaz; aynı anda bilgisayar anı yoksa "bilgisayar" sebebi "belirsiz" olur; düzeltmeler raporda gösterilir) kapsayacak biçimde güncellenir.
 - [ ] **Adım 7: Commit** — `fix: yapay zekâ sebebi katmana ve zamana uymuyorsa düzeltilir, düzeltme raporda görünür`
 
-### Görev 3: Bilgisayar/ağ kartı/yol takibi kırmızısı ana bağlantı bozulmadıysa durumu yükseltmez
+### Task 3: Bilgisayar/ağ kartı/yol takibi kırmızısı ana bağlantı bozulmadıysa durumu yükseltmez
 
 **Files:**
 - Modify: `aion2_ag_izleyici/report_payload.py` (`_overall_status`, `_STATUS_RULE`)
