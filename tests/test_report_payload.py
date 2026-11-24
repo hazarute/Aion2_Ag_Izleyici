@@ -1122,18 +1122,71 @@ class OverallStatusTest(PayloadTestBase):
         self._alert("router", "yellow", 30)
         self.assertEqual(self._status(), "iyi")
 
-    def test_host_only_red_is_attention_not_bad(self):
+    def test_host_only_red_never_makes_it_bad(self):
+        # ana bağlantı bozulmadıkça bilgisayar kırmızısı ne "kotu" ne "dikkat" yapar
         for i in range(6):
             self._alert("host", "red", 300, metric="cpu_psi", key="bilgisayar", start_s=100 + i * 400)
+        self.assertEqual(self._status(), "iyi")
+
+    def test_host_red_alone_keeps_status_good(self):
+        # tek an: 12 sn disk kırmızısı, ana bağlantı aynı anda sağlıklı ölçülüyor
+        self.db.insert_measurements([self.meas(HOUR + t * 1000, self.main, rtt_ms=20.0,
+                                               lastrcv_ms=100) for t in range(0, 1200)])
+        self._alert("host", "red", 12, metric="disk_busy_pct", key="bilgisayar", start_s=600)
+        self.assertEqual(self._status(), "iyi")
+
+    def test_host_red_with_main_degradation_is_warning(self):
+        self._alert("host", "red", 12, metric="disk_busy_pct", key="bilgisayar", start_s=600)
+        self._alert("main", "yellow", 5, metric="silence_ms", key="ana", start_s=605)
         self.assertEqual(self._status(), "dikkat")
 
-    def test_nic_and_route_red_are_attention(self):
-        self._alert("nic", "red", 5, metric="errors_per_min", key="enp5s0")
+    def test_host_red_near_main_degradation_within_gap_is_warning(self):
+        # host [600, 612] sn; ana sarı 617'de başlar: 5 sn boşluk sınırda sayılır, 6 sn sayılmaz
+        for start_s, expected in ((617, "dikkat"), (618, "iyi")):
+            with self.subTest(start_s=start_s):
+                self.db.conn.execute("DELETE FROM alerts")
+                self.db.conn.commit()
+                self._alert("host", "red", 12, metric="disk_busy_pct", key="bilgisayar",
+                            start_s=600)
+                self._alert("main", "yellow", 5, metric="silence_ms", key="ana", start_s=start_s)
+                self.assertEqual(self._status(), expected)
+
+    def test_host_red_with_affected_side_burst_is_warning(self):
+        self.db.insert_measurements([self.meas(HOUR + 101_000, self.main, rtt_ms=400.0)])
+        event = self.db.open_event(self.side, "latency_ms", "yellow", HOUR + 100_000,
+                                   300.0, 80.0, "x")
+        self.db.close_event(event, HOUR + 102_000)
+        self._alert("host", "red", 3, metric="disk_busy_pct", key="bilgisayar", start_s=101)
         self.assertEqual(self._status(), "dikkat")
-        self.db.conn.execute("DELETE FROM alerts")
-        self.db.conn.commit()
+
+    def test_host_red_with_router_yellow_only_is_good(self):
+        # ana bağlantı sorunu değil: router sarısı bilgisayar kırmızısını dikkate çekmez
+        self._alert("host", "red", 12, metric="disk_busy_pct", key="bilgisayar", start_s=600)
+        self._alert("router", "yellow", 10, start_s=605)
+        self.assertEqual(self._status(), "iyi")
+
+    def test_route_red_alone_keeps_status_good(self):
         self._alert("route", "red", 5, metric="hop_loss_pct", key="frankfurt")
-        self.assertEqual(self._status(), "dikkat")
+        self.assertEqual(self._status(), "iyi")
+
+    def test_nic_red_alone_keeps_status_good(self):
+        self._alert("nic", "red", 5, metric="errors_per_min", key="enp5s0")
+        self.assertEqual(self._status(), "iyi")
+
+    def test_nic_and_route_red_with_main_degradation_are_warning(self):
+        for layer, metric, key in (("nic", "errors_per_min", "enp5s0"),
+                                   ("route", "hop_loss_pct", "frankfurt")):
+            with self.subTest(layer=layer):
+                self.db.conn.execute("DELETE FROM alerts")
+                self.db.conn.commit()
+                self._alert(layer, "red", 5, metric=metric, key=key)
+                self._alert("main", "yellow", 3, metric="silence_ms", key="ana", start_s=102)
+                self.assertEqual(self._status(), "dikkat")
+
+    def test_rule_text_ties_minor_red_to_main_degradation(self):
+        self.assertIn("or the computer, network card or route trace has a red moment while the "
+                      "main connection was degraded at the same time; otherwise iyi (good).",
+                      rp._STATUS_RULE)
 
     def test_host_yellow_alone_is_good(self):
         self._alert("host", "yellow", 600, metric="cpu_psi", key="bilgisayar")

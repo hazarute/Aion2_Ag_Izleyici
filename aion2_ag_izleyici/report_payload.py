@@ -713,7 +713,8 @@ _STATUS_RULE = (
     f"{STATUS_MERGE_GAP_MS // 1000} s apart; kotu (bad) if red episodes total {STATUS_DURATION_S} s "
     f"or more, or number {STATUS_RED_COUNT} or more; dikkat (warning) if these layers have at "
     f"least one red moment, merged yellow time totals {STATUS_DURATION_S} s or more, or the computer, "
-    f"network card or route trace has a red moment; otherwise iyi (good).")
+    f"network card or route trace has a red moment while the main connection was degraded at the "
+    f"same time; otherwise iyi (good).")
 
 
 def _merged_episodes(moments: list[dict], hour_start_ms: int,
@@ -724,9 +725,9 @@ def _merged_episodes(moments: list[dict], hour_start_ms: int,
     tek bölüm olur."""
     spans = []
     for m in moments:
-        start = m["_start"]
+        start, end = _moment_span(m)
         lo = max(start, hour_start_ms)
-        hi = min(start + max(m["sure_sn"], 1) * 1000, hour_end_ms)
+        hi = min(end, hour_end_ms)
         if hi > lo:
             spans.append((lo, hi))
     merged: list[list[int]] = []
@@ -738,17 +739,30 @@ def _merged_episodes(moments: list[dict], hour_start_ms: int,
     return [(a, b) for a, b in merged]
 
 
+def _moment_span(moment: dict) -> tuple[int, int]:
+    """Anın gerçek aralığı (ms): [başlangıç, başlangıç + max(sure_sn, 1) sn]."""
+    start = moment["_start"]
+    return start, start + max(moment["sure_sn"], 1) * 1000
+
+
 def _overall_status(moments: list[dict], hour_start_ms: int, hour_end_ms: int) -> str:
     """Uygulamanın kuralıyla genel durum ('iyi' | 'dikkat' | 'kotu'). Anlar `_start` taşır."""
-    important, minor_red = [], False
+    important, minor_reds, main_issues = [], [], []
     for m in moments:
         layer = m["katman"]
-        if layer in ("main", "router", "internet") or (
-                layer == "yan" and m.get("ana_baglanti") == "etkilendi") or (
+        main_issue = layer == "main" or (layer == "yan" and m.get("ana_baglanti") == "etkilendi")
+        if main_issue:
+            main_issues.append(m)
+        if main_issue or layer in ("router", "internet") or (
                 layer == "tani" and m["metrik"] != "main_reconnect"):
             important.append(m)
         elif layer in ("host", "nic", "route") and m["seviye"] == "kirmizi":
-            minor_red = True
+            minor_reds.append(m)
+    # Bilgisayar / ağ kartı / yol takibi kırmızısı ancak ±STATUS_MERGE_GAP_MS içinde ana bağlantı
+    # sorunuyla (ana bağlantı anı ya da ana bağlantıyı etkileyen yan an) kesişirse dikkat sebebidir.
+    issue_spans = [_moment_span(m) for m in main_issues]
+    minor_red = any(lo - STATUS_MERGE_GAP_MS <= i_hi and i_lo <= hi + STATUS_MERGE_GAP_MS
+                    for lo, hi in map(_moment_span, minor_reds) for i_lo, i_hi in issue_spans)
     red = _merged_episodes([m for m in important if m["seviye"] == "kirmizi"],
                            hour_start_ms, hour_end_ms)
     yellow = _merged_episodes([m for m in important if m["seviye"] == "sari"],
