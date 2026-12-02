@@ -1653,3 +1653,52 @@ class GameClosedTest(PayloadTestBase):
         payload = build_payload(self.db, HOUR, END)
         self.assertNotIn("oyun_kapali", payload)
         self.assertIn("main", payload["son_24_saat"]["katman_ortancalari"])
+
+
+class PreSleepEdgeTest(SleepTest):
+    def test_still_open_moment_at_sleep_start_is_dropped(self):
+        sleep_at = HOUR + 1_000_000
+        self._sleep(sleep_at, sleep_at + 600_000)
+        self.db.open_alert("router", "loss_pct", "Ev router'ı", "red", sleep_at - 2000, 15.8, 10.0)
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual((payload["toplam_an"], payload["uyku"]["uykuya_gecis_anlari"]), (0, 1))
+
+    def test_sleep_starting_just_after_the_hour_drops_moment_at_hour_end(self):
+        sleep_at = END + 3000
+        self._sleep(sleep_at, sleep_at + 600_000)
+        alert = self.db.open_alert("router", "loss_pct", "Ev router'ı", "red", END - 1000,
+                                   15.8, 10.0)
+        self.db.close_alert(alert, sleep_at)
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual((payload["toplam_an"], payload["genel_durum"]), (0, "iyi"))
+        self.assertEqual(payload["uyku"]["uykuya_gecis_anlari"], 1)
+
+
+class SpreadDurationEdgeTest(PayloadTestBase):
+    def test_spike_before_moment_start_keeps_at_least_one_second(self):
+        start = HOUR + 600_000
+        self.db.insert_measurements([
+            self.meas(start - 4000, self.discord, ok=False, rtt_ms=None, loss_pct=5.0),
+            self.meas(start, self.discord, rtt_ms=10.0, loss_pct=5.0)])
+        alert = self.db.open_alert("internet", "loss_pct", "Discord", "yellow", start, 5.0, 1.0)
+        self.db.close_alert(alert, start + 40_000)
+        self.assertEqual(build_payload(self.db, HOUR, END)["anlar"][0]["sure_sn"], 1)
+
+    def test_targets_jumping_together_are_not_single_target_after_trim(self):
+        """Şişmiş 20 sn'lik pencerede diğer hedefin tek kötü örneği %20 payın altında kalırdı;
+        asıl süreyle iki hedefin birlikte bozulduğu görülür (2026-11-28 17:36 örneği)."""
+        cloudflare = self.db.upsert_target("dns", "1.1.1.1", 53, "İnternet referansı", "default")
+        start = HOUR + 600_000
+        rows = []
+        for target in (self.discord, cloudflare):
+            rows += [self.meas(start - 20_000 + i * 2000, target, rtt_ms=10.0) for i in range(10)]
+            rows += [self.meas(start, target, rtt_ms=1500.0, jitter_ms=150.0)]
+            rows += [self.meas(start + 2000 + i * 2000, target, rtt_ms=10.0, jitter_ms=150.0)
+                     for i in range(10)]
+        self.db.insert_measurements(rows)
+        alert = self.db.open_alert("internet", "jitter_ms", "Discord", "red", start, 150.0, 50.0)
+        self.db.close_alert(alert, start + 20_000)
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual(payload["internet_tek_hedef"]["diger_hedefler_normal"], 0)
+        self.assertEqual([(m["metrik"], m["sure_sn"], m["diger_hedefler"])
+                          for m in payload["anlar"]], [("jitter_ms", 4, "etkilendi")])

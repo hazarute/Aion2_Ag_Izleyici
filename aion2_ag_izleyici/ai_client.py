@@ -190,7 +190,7 @@ class ProviderConfig:
 
 @dataclass(frozen=True)
 class AttemptResult:
-    outcome: str  # ok | quota | http_error | timeout | network | invalid
+    outcome: str  # ok | quota | http_error | timeout | network | invalid | rejected
     duration_ms: int
     text: str | None
     tokens_in: int | None
@@ -752,21 +752,35 @@ def unverified_numbers(response: dict, payload) -> list:
     return unverified
 
 
-# İçerikle çelişki denetimleri (gerçek 94 raporda denendi, 2026-12-02: doğru raporların hiçbirini
-# reddetmedi). Cümle . ; ! ? ile, yan cümle virgül/noktalı virgül/iki nokta/parantez ve bağlaçla
-# bölünür. Olumsuzluk sözcüğü cümlede donma sözcüğünden önce ya da kendi yan cümlesinde geçerse
-# iddia olumsuzdur ("no freeze", "did not cause freezes").
+# İçerikle çelişki denetimleri (gerçek 95 raporda denendi, 2026-12-02: doğru raporların hiçbirini
+# reddetmedi). Cümle . ; ! ? ile bölünür; olumsuzluk kuralı için bkz. _negated.
 _SENTENCE_RE = re.compile(r"(?<=[.;!?])\s+")
-_CLAUSE_RE = re.compile(r"[,;:\u2014()]|\s(?:so|but|and|while|because|which)\s")
-_MAIN_RE = re.compile(r"\bmain\b|game connection|game server connection|game link", re.I)
+# "main" sıfat olarak ("the main finding") değil, ana bağlantı anlamında geçmeli.
+_MAIN_RE = re.compile(
+    r"\bmain(?:[- ](?:aion ?2 |game |server )?)(?:connection|link|server|game)\b|"
+    r"game (?:server )?connection|game link", re.I)
 _MAIN_UNMEASURED_RE = re.compile(
-    r"not (?:been )?(?:measured|running|open|active|captured|available)|\bno main\b|was closed|"
-    r"unmeasured|\b0 min|without (?:a |the )?(?:game|main)|no game", re.I)
-_FREEZE_RE = re.compile(r"freez|stall", re.I)
-_NEGATION_RE = re.compile(r"\b(?:no|not|without|never|none|nor|cannot|unknown|any)\b|n't", re.I)
+    r"not (?:been )?(?:measured|running|open|active|captured|available)|"
+    r"n't (?:been )?(?:measured|running|open|active|captured|available)|\bno main\b|"
+    r"was closed|unmeasured|unavailable|\bidle\b|game (?:was )?off|\b0 min|"
+    r"without (?:a |the )?(?:game|main)|no game", re.I)
+# "tcp_stall_udp_ok" tanı adı ve "install" donma sayılmaz.
+_FREEZE_RE = re.compile(r"\bfreez\w*|\bstall(?:s|ed|ing)?\b", re.I)
+_NEGATION_RE = re.compile(
+    r"\b(?:no|not|without|never|none|nor|cannot|unknown|zero|if|whether)\b|n't|-free", re.I)
+# Karşıtlık sözcüğü olumsuzluğun etkisini keser: "no loss, but disk spikes caused freezes".
+_CONTRAST_RE = re.compile(r"\b(?:but|however|yet|although|though|whereas)\b", re.I)
 _ISOLATED_RE = re.compile(
     r"other (?:internet |reference )?targets? (?:\w+ ){0,2}normal|isolated|single[- ]target|"
     r"only one (?:internet )?target|target-specific", re.I)
+
+
+def _negated(sentence: str, at: int) -> bool:
+    """Cümlede `at` konumundaki iddia olumsuz mu: olumsuzluk sözcüğü, önündeki son karşıtlık
+    sözcüğünden sonra ya da arkasında ilk karşıtlık sözcüğüne kadar geçiyorsa."""
+    before = _CONTRAST_RE.split(sentence[:at])[-1]
+    after = _CONTRAST_RE.split(sentence[at:])[0]
+    return bool(_NEGATION_RE.search(before) or _NEGATION_RE.search(after))
 
 
 def _sentences(text) -> list[str]:
@@ -804,7 +818,11 @@ def content_problems(response: dict, payload) -> list[str]:
     if not isinstance(payload, dict):
         return []
     problems: list[str] = []
-    numbers = unverified_numbers(response, payload)
+    # Eşik önerisi tanımı gereği içerikte olmayan yeni bir sayı önerir; sayı denetimine girmez.
+    without_proposals = {**response, "gelistirme_notlari": [
+        n for n in response.get("gelistirme_notlari") or []
+        if not (isinstance(n, dict) and n.get("tur") == "sinir_onerisi")]}
+    numbers = unverified_numbers(without_proposals, payload)
     if numbers:
         problems.append("içerikte olmayan sayılar: " + ", ".join(str(n) for n in numbers))
     texts = _response_texts(response)
@@ -814,15 +832,15 @@ def content_problems(response: dict, payload) -> list[str]:
         problems.append("oyun kapalıyken ana bağlantı anlatılıyor")
     if not _main_issue_in(payload):
         for sentence in (s for t in texts for s in _sentences(t)):
-            if any(not _NEGATION_RE.search(sentence[:m.start()])
-                   and not _NEGATION_RE.search(_CLAUSE_RE.split(sentence[m.start():])[0])
-                   for m in _FREEZE_RE.finditer(sentence)):
+            if any(not _negated(sentence, m.start()) for m in _FREEZE_RE.finditer(sentence)):
                 problems.append("ana bağlantı sorunu yokken donma iddiası")
                 break
     affected = _affected_internet_ids(payload)
     for moment in response.get("anlar") or []:
         if (isinstance(moment, dict) and moment.get("an_id") in affected
-                and _ISOLATED_RE.search(moment.get("kanit") or "")):
+                and any(not _negated(sentence, m.start())
+                        for sentence in _sentences(moment.get("kanit"))
+                        for m in _ISOLATED_RE.finditer(sentence))):
             problems.append(f"{moment['an_id']}: diğer hedefler de bozulmuşken tek hedef deniyor")
     return problems
 

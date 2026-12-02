@@ -276,7 +276,7 @@ Saat başına en çok bir rapor satırı vardır (`hour_start_ms` benzersizdir).
 | `ai_attempts.tokens_in`, `tokens_out` | Servisin bildirdiği belirteç sayıları; bildirilmediyse `NULL`. |
 | `ai_attempts.rate_info` | Servisin bildirdiği kota bilgisi (JSON metni; anahtar içermez). |
 
-Bir saat için servis zincirindeki her deneme `ai_attempts` içinde ayrı satırdır; sonuncusu başarılıysa `ai_reports.status` `done` olur.
+Bir saat için servis zincirindeki her deneme `ai_attempts` içinde ayrı satırdır; zincir bir cevap kabul ederse `ai_reports.status` `done` olur: son deneme `ok` olabilir ya da hiçbir servis temiz cevap vermediğinde ilk `rejected` cevap saklanmış olabilir (o zaman son deneme `rejected` ya da başka bir hata olabilir).
 
 #### `pcap_snapshots`: paket kaydı anlık görüntüleri
 

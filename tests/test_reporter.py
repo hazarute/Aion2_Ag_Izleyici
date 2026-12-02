@@ -455,6 +455,42 @@ class RuleStatusAndServedModelTest(ReporterTestBase):
         self.assertEqual((self.by_hour()[hour]["provider"], self.by_hour()[hour]["model"]),
                          ("ikinci", "gercek/model-z"))
 
+    def _two_providers_reply(self, *texts_and_models):
+        from aion2_ag_izleyici.ai_client import run_chain
+        replies = [AttemptResult("ok", 7, text, 1, 2, {}, model)
+                   for text, model in texts_and_models]
+        self.reporter._chain = lambda *a, **kw: run_chain(
+            *a, caller=lambda cfg, system, user: replies.pop(0), **kw)
+        self.providers = [PROVIDER, ProviderConfig("ikinci", "https://b.example.invalid/v1",
+                                                   "model-q", "baska-anahtar")]
+
+    def test_contradicting_answer_is_rejected_and_next_provider_used(self):
+        hour = self._red_router_hour(40)
+        bad = {**RESPONSE, "ozet": "Disk spikes caused freezes."}      # ana bağlantı sorunu yok
+        self._two_providers_reply((json.dumps(bad), "gercek/model-y"),
+                                  (json.dumps(RESPONSE), "gercek/model-z"))
+        self.reporter.step(NOW)
+        self.assertEqual([(a[2], a[3]) for a in self.attempts()],
+                         [("gercek/model-y", "rejected"), ("gercek/model-z", "ok")])
+        row = self.by_hour()[hour]
+        self.assertEqual((row["provider"], row["model"], row["summary"]),
+                         ("ikinci", "gercek/model-z", RESPONSE["ozet"]))
+        self.assertNotIn("icerik_sorunlari", row["response"])
+
+    def test_first_rejected_answer_is_stored_with_problems_when_none_is_clean(self):
+        hour = self._red_router_hour(40)
+        first = {**RESPONSE, "ozet": "Disk spikes caused freezes."}
+        second = {**RESPONSE, "ozet": "The disk caused stalls."}
+        self._two_providers_reply((json.dumps(first), "gercek/model-y"),
+                                  (json.dumps(second), "gercek/model-z"))
+        self.reporter.step(NOW)
+        self.assertEqual([a[3] for a in self.attempts()], ["rejected", "rejected"])
+        row = self.by_hour()[hour]
+        self.assertEqual((row["status"], row["provider"], row["model"], row["summary"]),
+                         ("done", "groq", "gercek/model-y", first["ozet"]))
+        self.assertEqual(row["response"]["icerik_sorunlari"],
+                         ["ana bağlantı sorunu yokken donma iddiası"])
+
     def test_missing_or_blank_served_model_falls_back_to_configured_model(self):
         for served in (None, ""):
             with self.subTest(served=served):

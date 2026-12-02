@@ -502,7 +502,12 @@ def _raw_spikes(raw: _Series, layer: str, target_id, metric: str, lo: int, hi: i
 
 def _trim_spread_durations(moments: list[dict], raw: _Series) -> None:
     """Router/internet titreme ve kayıp anlarının süresini asıl sıçramaların süresine indirir
-    (anın başlangıcı değişmez, süre yalnız kısalır). Ham sıçrama bulunamazsa dokunmaz."""
+    (anın başlangıcı değişmez, süre yalnız kısalır). Ham sıçrama bulunamazsa dokunmaz.
+
+    Bilerek internet tek hedef ayrımından ÖNCE çalışır: diğer hedeflere anın asıl süresinin
+    ±5 sn penceresinde bakılır. Şişmiş süreyle pencere uzar, diğer hedefin kısa sıçraması %20
+    payının altında kalır ve birlikte bozulan hedefler "tek hedef" sanılırdı (2026-11-28 17:36
+    gerçek örneği)."""
     for m in moments:
         if (m["katman"] not in ("router", "internet") or m["metrik"] not in ("jitter_ms", "loss_pct")
                 or m.get("_target_id") is None):
@@ -514,7 +519,8 @@ def _trim_spread_durations(moments: list[dict], raw: _Series) -> None:
         if not spikes:
             continue
         real_s = math.ceil((max(spikes) + PROBE_INTERVAL_MS - start) / 1000)
-        m["sure_sn"] = max(0, min(m["sure_sn"], real_s))
+        # Sıçrama anın başlangıcından önce kalsa da süre en az 1 sn (anın kendisi vardı).
+        m["sure_sn"] = min(m["sure_sn"], max(1, real_s))
 
 
 def _window(series: _Series, anchor_ms: int, span_s: int = WINDOW_SPAN_S) -> list[dict]:

@@ -1076,3 +1076,35 @@ class RealReportCheckTest(unittest.TestCase):
         for text in cases:
             self.assertIn("ana bağlantı sorunu yokken donma iddiası",
                           ai_client.content_problems(_resp(text), OPEN_PAYLOAD), text)
+
+
+class ContentProblemsFalsePositiveTest(unittest.TestCase):
+    """Denetim incelemesinde (2026-12-02) bulunan, doğru cevabı reddeden ifadeler."""
+
+    def test_correct_sentences_pass(self):
+        for text in ("A tcp_stall_udp_ok diagnosis was seen while WARP was connected.",
+                     "Install packet capture to see more.",
+                     "Freezes: none recorded.", "The hour was freeze-free.",
+                     "Zero freezes were measured.",
+                     "If freezes were felt, the cause is unknown."):
+            self.assertEqual(ai_client.content_problems(_resp(text), OPEN_PAYLOAD), [], text)
+        r = _resp("x", [("a1", "Not isolated: other internet targets were affected too.")])
+        self.assertEqual(ai_client.content_problems(r, OPEN_PAYLOAD), [])
+        for text in ("The main finding is a route warning.",
+                     "The game wasn't running, so the main connection data is unavailable."):
+            self.assertEqual(ai_client.content_problems(_resp(text), CLOSED_PAYLOAD), [], text)
+
+    def test_contrast_word_cancels_earlier_negation(self):
+        for text in ("Router had no loss, but disk spikes caused freezes.",
+                     "Any freezes this hour came from the disk."):
+            self.assertEqual(ai_client.content_problems(_resp(text), OPEN_PAYLOAD),
+                             ["ana bağlantı sorunu yokken donma iddiası"], text)
+
+    def test_threshold_proposal_numbers_are_not_checked(self):
+        r = _resp()
+        r["gelistirme_notlari"] = [{"tur": "sinir_onerisi",
+                                    "metin": "Raise the disk yellow threshold to 30%."}]
+        self.assertEqual(ai_client.content_problems(r, OPEN_PAYLOAD), [])
+        r["gelistirme_notlari"][0]["tur"] = "diger"
+        self.assertEqual(ai_client.content_problems(r, OPEN_PAYLOAD),
+                         ["içerikte olmayan sayılar: 30"])
