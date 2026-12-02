@@ -1031,6 +1031,16 @@ class RaporCommandTest(CliTestBase):
         _code, out, _err = run_cli("rapor", "--son", "1")
         self.assertNotIn("Doğrulanamayan", out)
 
+    def test_rapor_shows_content_warning_only_when_present(self):
+        self.add_done(HOUR_14_LOCAL_MS, extra={"icerik_sorunlari": [
+            "oyun kapalıyken ana bağlantı anlatılıyor", "içerikte olmayan sayılar: 44"]})
+        _code, out, _err = run_cli("rapor")
+        self.assertIn("İçerik uyarısı (yapay zekâ metni verilerle çelişiyor): oyun kapalıyken "
+                      "ana bağlantı anlatılıyor; içerikte olmayan sayılar: 44", out)
+        self.add_done(HOUR_14_LOCAL_MS + 3_600_000)
+        _code, out, _err = run_cli("rapor", "--son", "1")
+        self.assertNotIn("İçerik uyarısı", out)
+
     def test_rapor_shows_app_corrections_only_when_present(self):
         self.add_done(HOUR_14_LOCAL_MS, moments=[
             {"an_id": "a1", "sebep": "belirsiz", "guven": "dusuk", "kanit": "Disk meşguldü.",

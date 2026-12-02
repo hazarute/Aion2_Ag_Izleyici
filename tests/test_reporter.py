@@ -35,10 +35,10 @@ class FakeChain:
         self.calls = []
 
     def __call__(self, providers, system_prompt, user_content, valid_ids, on_attempt,
-                 prepare=None):
+                 prepare=None, check=None):
         self.calls.append({"providers": providers, "system_prompt": system_prompt,
                            "user_content": user_content, "valid_ids": valid_ids,
-                           "prepare": prepare})
+                           "prepare": prepare, "check": check})
         attempts, result = self.outcomes.pop(0) if self.outcomes else (["ok"], RESPONSE)
         for outcome in attempts:
             on_attempt(PROVIDER, attempt(outcome))
@@ -139,7 +139,11 @@ class QuietAndSendTest(ReporterTestBase):
                          ("done", "groq", "model-x"))
         self.assertEqual((row["overall"], row["summary"]),
                          ("dikkat", "Kısa bir kesinti oldu."))
-        self.assertEqual(row["response"], RESPONSE)
+        # cevap a1'e sebep yazmadı: uygulama "belirsiz" sebepli notlu bir an ekler
+        self.assertEqual(row["response"], {**RESPONSE, "anlar": [
+            {"an_id": "a1", "sebep": "belirsiz", "guven": "dusuk",
+             "kanit": "The AI gave no cause for this moment.",
+             "duzeltme": ["yapay zekâ bu ana sebep yazmadı"]}]})
         self.assertEqual(len(self.chain.calls), 1)
         call = self.chain.calls[0]
         self.assertEqual(call["system_prompt"], SYSTEM_PROMPT)
@@ -283,7 +287,8 @@ class QuietAndSendTest(ReporterTestBase):
         self.providers = [p1, p2]
         seen = []
 
-        def chain(providers, system_prompt, user_content, valid_ids, on_attempt, prepare=None):
+        def chain(providers, system_prompt, user_content, valid_ids, on_attempt, prepare=None,
+                  check=None):
             seen.append([p.name for p in providers])
             for cfg in providers:
                 if cfg.name == "p1":
@@ -422,7 +427,8 @@ class RuleStatusAndServedModelTest(ReporterTestBase):
     def test_served_model_is_recorded_for_attempts_and_report(self):
         hour = self._red_router_hour(40)
 
-        def chain(providers, system_prompt, user_content, valid_ids, on_attempt, prepare=None):
+        def chain(providers, system_prompt, user_content, valid_ids, on_attempt, prepare=None,
+                  check=None):
             on_attempt(PROVIDER, AttemptResult("quota", 5, None, None, None, {}))
             on_attempt(PROVIDER, AttemptResult("ok", 7, "{}", 1, 2, {}, "gercek/model-y"))
             return PROVIDER, RESPONSE
@@ -457,7 +463,7 @@ class RuleStatusAndServedModelTest(ReporterTestBase):
                 self.db.conn.commit()
                 hour = self._red_router_hour(40)
                 self.reporter._chain = (
-                    lambda providers, sp, uc, ids, on_attempt, prepare=None, s=served:
+                    lambda providers, sp, uc, ids, on_attempt, prepare=None, check=None, s=served:
                     (on_attempt(PROVIDER, AttemptResult("ok", 7, "{}", 1, 2, {}, s)),
                      (PROVIDER, RESPONSE))[1])
                 self.reporter.step(NOW)

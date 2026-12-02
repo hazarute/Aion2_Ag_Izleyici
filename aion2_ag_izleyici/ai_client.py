@@ -72,7 +72,8 @@ SYSTEM_PROMPT = (
     "the main connection's data flow. \"tani\" are the app's pattern diagnoses.\n"
     "- Units: \"_ms\" is milliseconds, \"_pct\" percent, \"_bps\" bits per second, \"_c\" "
     "degrees Celsius. \"silence_ms\" is the time since data last arrived on the main "
-    "connection; a large value means the game froze. The first seconds after a "
+    "connection; a large value means the game froze. Milliseconds are not seconds: 44 ms is "
+    "0.044 seconds, never write it as 44 s. The first seconds after a "
     "\"main_reconnect\" (character or server switch) are left out of the \"main\" layer's "
     "numbers. \"_psi\" metrics are the percentage of "
     "time tasks spent waiting; \"disk_busy_pct\" is the percentage of time the disk was busy.\n"
@@ -83,7 +84,11 @@ SYSTEM_PROMPT = (
     "(\"main_reconnect\"); this also happens when the player switches characters or servers "
     "and is not a problem by itself. Renewals are not listed in \"anlar\".\n"
     "- \"uyku\": periods when the computer was asleep and nothing was measured; they are not "
-    "a network fault, so never give them as a cause.\n"
+    "a network fault, so never give them as a cause. Moments that ended when the computer "
+    "went to sleep are left out and only counted in \"uykuya_gecis_anlari\".\n"
+    "- \"oyun_kapali\" / \"oyun_acik_dk\" 0: the game was not running, so the main "
+    "connection was not measured. Say that, and do not describe the main connection's state "
+    "or give numbers for it.\n"
     "- WARP: the \"durum\" and \"degisimler\" fields of the \"warp\" object give the state of "
     "Cloudflare WARP (\"connected\", \"disconnected\", \"connecting\", \"unknown\"). While "
     "\"connected\", the computer's internet traffic goes through the WARP tunnel; then, if the "
@@ -111,7 +116,11 @@ SYSTEM_PROMPT = (
     "the other reference targets were also degraded (\"etkilendi\") or not measured "
     "(\"olcum_yok\"); in single-line moments it is the \"diger_hedef=\" suffix. Blame the "
     "internet provider only when several internet targets degraded "
-    "together while the router stayed normal.\n"
+    "together while the router stayed normal. An internet moment with \"diger_hedefler\" "
+    "\"etkilendi\" is never isolated or single-target: several targets degraded together.\n"
+    "- For \"jitter_ms\" and \"loss_pct\" moments on router and internet targets, "
+    "\"sure_sn\" is how long the underlying latency jumps or failed probes lasted; the "
+    "rolling jitter/loss value itself stays high for longer.\n"
     "- \"genel_durum\": if present in the input, the app computed this value with a fixed rule "
     "(the rule is in the \"genel_durum_kurali\" field). Put this value in the response's "
     "\"genel_durum\" field and make the summary consistent with it. If it is absent, assess "
@@ -125,7 +134,9 @@ SYSTEM_PROMPT = (
     "confidence.\n"
     "4. A yellow or short moment on the computer, network card or route trace (\"host\", "
     "\"nic\", \"route\") is not a cause of lag by itself; never claim it caused freezes unless "
-    "the main connection was degraded at the same time.\n"
+    "the main connection was degraded at the same time. If there is no \"main\" moment and no "
+    "secondary moment with \"ana_baglanti\" \"etkilendi\", no freeze was measured: never "
+    "say that freezes happened or name a cause of freezes.\n"
     "5. Route traces go to reference sites, not to the game server; never use "
     "\"oyun_sunucusu_yolu\" for \"route\" moments.\n"
     "6. Write development notes only of these types: \"eksik_olcum\" (a missing measurement), "
@@ -695,6 +706,127 @@ def _check_moment(moment: dict, info: dict[str, MomentInfo], complete: bool = Tr
     return moment
 
 
+MISSING_MOMENT_TEXT = "The AI gave no cause for this moment."
+MISSING_MOMENT_NOTE = "yapay zekâ bu ana sebep yazmadı"
+
+
+def _moment_order(an_id) -> tuple:
+    match = re.fullmatch(r"a(\d+)", an_id) if isinstance(an_id, str) else None
+    return (0, int(match.group(1)), "") if match else (1, 0, str(an_id))
+
+
+def fill_missing_moments(response: dict, payload) -> dict:
+    """Cevabın sebep yazmadığı her an için "belirsiz / dusuk" sebepli, `duzeltme` notlu bir an
+    ekler; anlar kimlik sırasına dizilir. Girdiyi değiştirmez. Kimlikler içeriktendir."""
+    ids = set(_moment_info(payload))
+    moments = [m for m in response.get("anlar") or [] if isinstance(m, dict)]
+    answered = {m.get("an_id") for m in moments}
+    missing = sorted(ids - answered, key=_moment_order)
+    if not missing:
+        return response
+    moments = moments + [{"an_id": an_id, "sebep": "belirsiz", "guven": "dusuk",
+                          "kanit": MISSING_MOMENT_TEXT, "duzeltme": [MISSING_MOMENT_NOTE]}
+                         for an_id in missing]
+    moments.sort(key=lambda m: _moment_order(m.get("an_id")))
+    return {**response, "anlar": moments}
+
+
+def _response_texts(response: dict) -> list:
+    texts = [response.get("ozet")]
+    texts += [m.get("kanit") for m in response.get("anlar") or [] if isinstance(m, dict)]
+    texts += [n.get("metin") for n in response.get("gelistirme_notlari") or []
+              if isinstance(n, dict)]
+    return texts
+
+
+def unverified_numbers(response: dict, payload) -> list:
+    """Özet, kanıt ve not metinlerinde içerikte karşılığı bulunmayan sayılar (sırasıyla, tekil).
+    Ardında birim olan sayı yalnız o birimin havuzuyla karşılaştırılır."""
+    pools = _pools(_payload_numbers(_measured_part(payload), []))
+    unverified: list = []
+    for text in _response_texts(response):
+        for number, unit in _numbers_with_units(text):
+            value = _plain_number(number)
+            if value not in unverified and not _verified(number, pools[unit]):
+                unverified.append(value)
+    return unverified
+
+
+# İçerikle çelişki denetimleri (gerçek 94 raporda denendi, 2026-12-02: doğru raporların hiçbirini
+# reddetmedi). Cümle . ; ! ? ile, yan cümle virgül/noktalı virgül/iki nokta/parantez ve bağlaçla
+# bölünür. Olumsuzluk sözcüğü cümlede donma sözcüğünden önce ya da kendi yan cümlesinde geçerse
+# iddia olumsuzdur ("no freeze", "did not cause freezes").
+_SENTENCE_RE = re.compile(r"(?<=[.;!?])\s+")
+_CLAUSE_RE = re.compile(r"[,;:\u2014()]|\s(?:so|but|and|while|because|which)\s")
+_MAIN_RE = re.compile(r"\bmain\b|game connection|game server connection|game link", re.I)
+_MAIN_UNMEASURED_RE = re.compile(
+    r"not (?:been )?(?:measured|running|open|active|captured|available)|\bno main\b|was closed|"
+    r"unmeasured|\b0 min|without (?:a |the )?(?:game|main)|no game", re.I)
+_FREEZE_RE = re.compile(r"freez|stall", re.I)
+_NEGATION_RE = re.compile(r"\b(?:no|not|without|never|none|nor|cannot|unknown|any)\b|n't", re.I)
+_ISOLATED_RE = re.compile(
+    r"other (?:internet |reference )?targets? (?:\w+ ){0,2}normal|isolated|single[- ]target|"
+    r"only one (?:internet )?target|target-specific", re.I)
+
+
+def _sentences(text) -> list[str]:
+    return [s for s in _SENTENCE_RE.split(text) if s.strip()] if isinstance(text, str) else []
+
+
+def _main_issue_in(payload: dict) -> bool:
+    """İçerikte ana bağlantı sorunu (ana bağlantı anı ya da onu etkileyen yan an) var mı."""
+    for moment in payload.get("anlar") or []:
+        if isinstance(moment, dict) and (moment.get("katman") == "main"
+                                         or moment.get("ana_baglanti") == "etkilendi"):
+            return True
+    for line in payload.get("tek_satir_anlar") or []:
+        parts = line.split() if isinstance(line, str) else []
+        if len(parts) > 2 and (parts[2] == "main" or "ana=etkilendi" in parts):
+            return True
+    return False
+
+
+def _affected_internet_ids(payload: dict) -> set[str]:
+    ids = {str(m["an_id"]) for m in payload.get("anlar") or []
+           if isinstance(m, dict) and m.get("an_id") and m.get("diger_hedefler") == "etkilendi"}
+    ids |= {line.split()[0] for line in payload.get("tek_satir_anlar") or []
+            if isinstance(line, str) and "diger_hedef=etkilendi" in line.split()}
+    return ids
+
+
+def content_problems(response: dict, payload) -> list[str]:
+    """Cevabın içerikle çeliştiği yerler (Türkçe kısa açıklamalar); boş liste = temiz.
+
+    - İçerikte karşılığı olmayan sayı (bkz. unverified_numbers).
+    - Oyun kapalıyken (oyun_acik_dk 0) ana bağlantının durumunu anlatan cümle.
+    - Ana bağlantı sorunu yokken olumsuzlanmamış donma iddiası.
+    - Diğer hedeflerin de bozulduğu internet anına "tek hedef / yalıtılmış" diyen kanıt."""
+    if not isinstance(payload, dict):
+        return []
+    problems: list[str] = []
+    numbers = unverified_numbers(response, payload)
+    if numbers:
+        problems.append("içerikte olmayan sayılar: " + ", ".join(str(n) for n in numbers))
+    texts = _response_texts(response)
+    if payload.get("oyun_acik_dk") == 0 and any(
+            _MAIN_RE.search(s) and not _MAIN_UNMEASURED_RE.search(s)
+            for t in texts for s in _sentences(t)):
+        problems.append("oyun kapalıyken ana bağlantı anlatılıyor")
+    if not _main_issue_in(payload):
+        for sentence in (s for t in texts for s in _sentences(t)):
+            if any(not _NEGATION_RE.search(sentence[:m.start()])
+                   and not _NEGATION_RE.search(_CLAUSE_RE.split(sentence[m.start():])[0])
+                   for m in _FREEZE_RE.finditer(sentence)):
+                problems.append("ana bağlantı sorunu yokken donma iddiası")
+                break
+    affected = _affected_internet_ids(payload)
+    for moment in response.get("anlar") or []:
+        if (isinstance(moment, dict) and moment.get("an_id") in affected
+                and _ISOLATED_RE.search(moment.get("kanit") or "")):
+            problems.append(f"{moment['an_id']}: diğer hedefler de bozulmuşken tek hedef deniyor")
+    return problems
+
+
 def apply_payload_checks(response: dict, payload) -> dict:
     """Doğrulanmış cevabı içerikle karşılaştırıp düzeltir; girdiyi değiştirmez.
 
@@ -718,18 +850,8 @@ def apply_payload_checks(response: dict, payload) -> dict:
     complete = total <= len(info)
     moments = [_check_moment(dict(moment), info, complete)
                for moment in response.get("anlar") or []]
+    unverified = unverified_numbers(response, payload)
     checked = {**response, "anlar": moments}
-
-    texts = [response.get("ozet")] + [m.get("kanit") for m in moments]
-    texts += [n.get("metin") for n in response.get("gelistirme_notlari") or []
-              if isinstance(n, dict)]
-    pools = _pools(_payload_numbers(_measured_part(payload), []))
-    unverified: list = []
-    for text in texts:
-        for number, unit in _numbers_with_units(text):
-            value = _plain_number(number)
-            if value not in unverified and not _verified(number, pools[unit]):
-                unverified.append(value)
     if unverified:
         checked["dogrulanmayan_sayilar"] = unverified
     else:
@@ -745,12 +867,18 @@ def run_chain(
     on_attempt: Callable[[ProviderConfig, AttemptResult], None],
     caller=call_provider,
     prepare: Callable[[ProviderConfig], tuple[str, set[str]] | None] | None = None,
+    check: Callable[[dict], list[str]] | None = None,
 ) -> tuple[ProviderConfig, dict] | None:
     """Servisleri sırayla dener; ilk geçerli cevabı döndürür, hiçbiri olmazsa None.
 
     `prepare` verilirse her servis için (içerik, geçerli an kimlikleri) ondan alınır;
     böylece girdi sınırı küçük servise kısaltılmış içerik gider. None dönerse ya da
-    hata atarsa o servis denenmeden sıradakine geçilir."""
+    hata atarsa o servis denenmeden sıradakine geçilir.
+
+    `check` verilirse şemaya uyan cevap ona da sorulur; içerikle çelişki listesi dönerse deneme
+    "rejected" kaydedilir ve sıradaki servis denenir. Hiçbir servis temiz cevap vermezse ilk
+    reddedilen cevap, çelişkileri `icerik_sorunlari` alanında, döner."""
+    fallback: tuple[ProviderConfig, dict] | None = None
     for cfg in providers:
         if prepare:
             try:
@@ -773,7 +901,26 @@ def run_chain(
                 result = replace(result, outcome="invalid")
                 on_attempt(cfg, result)
                 continue
+            problems = _safe_check(check, report, cfg)
+            if problems:
+                log.warning("Yapay zekâ servisi %s: cevap içerikle çelişiyor (%s).", cfg.name,
+                            "; ".join(problems))
+                on_attempt(cfg, replace(result, outcome="rejected"))
+                if fallback is None:
+                    fallback = (cfg, {**report, "icerik_sorunlari": problems})
+                continue
             on_attempt(cfg, result)
             return cfg, report
         on_attempt(cfg, result)
-    return None
+    return fallback
+
+
+def _safe_check(check, report: dict, cfg: ProviderConfig) -> list[str]:
+    if check is None:
+        return []
+    try:
+        return list(check(report))
+    except Exception:
+        log.warning("Yapay zekâ servisi %s cevabı denetlenemedi; kabul edildi.", cfg.name,
+                    exc_info=True)
+        return []

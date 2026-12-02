@@ -930,3 +930,149 @@ class PayloadChecksTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --- içerikle çelişki denetimi ve eksik an doldurma (2026-12-02 rapor incelemesi) -----------
+
+CLOSED_PAYLOAD = {
+    "saat": "2026-11-30T02:00:00+03:00", "oyun_acik_dk": 0,
+    "anlar": [{"an_id": "a1", "katman": "route", "seviye": "sari", "metrik": "hop_increase_ms",
+               "baslangic": "2026-11-30T02:14:39+03:00", "sure_sn": 303, "en_kotu": 39.1}],
+    "tek_satir_anlar": [],
+    "ozet": {"router": {"latency_ms": {"ortanca": 0.4}}},
+    "son_24_saat": {"katman_ortancalari": {}, "onceki_raporlar": []},
+}
+
+OPEN_PAYLOAD = {
+    "saat": "2026-11-28T17:00:00+03:00", "oyun_acik_dk": 58,
+    "anlar": [{"an_id": "a1", "katman": "internet", "seviye": "kirmizi", "metrik": "latency_ms",
+               "baslangic": "2026-11-28T17:36:53+03:00", "sure_sn": 2, "en_kotu": 1873.9,
+               "diger_hedefler": "etkilendi"},
+              {"an_id": "a2", "katman": "host", "seviye": "sari", "metrik": "disk_busy_pct",
+               "baslangic": "2026-11-28T17:40:00+03:00", "sure_sn": 12, "en_kotu": 87.5}],
+    "tek_satir_anlar": ["a3 uyari internet internet_1 latency_ms kirmizi 17:36:53 2sn "
+                        "en_kotu=1332.1 diger_hedef=etkilendi"],
+    "ozet": {"main": {"silence_ms": {"en_kotu": 73.0, "p95": 50.0}}},
+    "son_24_saat": {"katman_ortancalari": {}, "onceki_raporlar": []},
+}
+
+
+def _resp(ozet="Overall good.", moments=(), notes=()):
+    return {"genel_durum": "iyi", "ozet": ozet,
+            "anlar": [dict(an_id=i, sebep="belirsiz", guven="dusuk", kanit=k) for i, k in moments],
+            "gelistirme_notlari": [{"tur": "diger", "metin": t} for t in notes]}
+
+
+class ContentProblemsTest(unittest.TestCase):
+    def test_clean_response_has_no_problems(self):
+        r = _resp("Main connection stable, no freezes were recorded; disk spike did not cause "
+                  "freezes.", [("a1", "Discord and Cloudflare degraded together.")])
+        self.assertEqual(ai_client.content_problems(r, OPEN_PAYLOAD), [])
+
+    def test_unit_confusion_number_is_a_problem(self):
+        r = _resp("Main silence reached 50 s.")
+        self.assertEqual(ai_client.content_problems(r, OPEN_PAYLOAD),
+                         ["içerikte olmayan sayılar: 50"])
+
+    def test_freeze_claim_without_main_issue_is_a_problem(self):
+        r = _resp("Occasional disk-busy spikes on the computer cause brief freezes.")
+        self.assertEqual(ai_client.content_problems(r, OPEN_PAYLOAD),
+                         ["ana bağlantı sorunu yokken donma iddiası"])
+
+    def test_negated_freeze_mentions_pass(self):
+        for text in ("No evidence points to home network, ISP or computer issues causing freezes.",
+                     "No freeze-causing moments were recorded.",
+                     "The cause of perceived freezes cannot be identified."):
+            self.assertEqual(ai_client.content_problems(_resp(text), OPEN_PAYLOAD), [], text)
+
+    def test_freeze_claim_allowed_when_main_was_degraded(self):
+        payload = {**OPEN_PAYLOAD, "tek_satir_anlar": OPEN_PAYLOAD["tek_satir_anlar"] + [
+            "a4 uyari main ana silence_ms kirmizi 17:36:53 4sn en_kotu=3200.0"]}
+        r = _resp("The game froze for 4 s while internet targets degraded.")
+        self.assertEqual(ai_client.content_problems(r, payload), [])
+
+    def test_main_described_while_game_closed_is_a_problem(self):
+        r = _resp("Main connection stable with zero loss; router normal.")
+        self.assertEqual(ai_client.content_problems(r, CLOSED_PAYLOAD),
+                         ["oyun kapalıyken ana bağlantı anlatılıyor"])
+
+    def test_saying_main_was_not_measured_passes(self):
+        r = _resp("The game was not running, so the main connection was not measured.")
+        self.assertEqual(ai_client.content_problems(r, CLOSED_PAYLOAD), [])
+
+    def test_isolated_claim_on_affected_internet_moment_is_a_problem(self):
+        r = _resp("A short internet spike.",
+                  [("a1", "Latency spike on internet_3 with other internet targets normal."),
+                   ("a3", "Isolated target issue.")])
+        self.assertEqual(ai_client.content_problems(r, OPEN_PAYLOAD), [
+            "a1: diğer hedefler de bozulmuşken tek hedef deniyor",
+            "a3: diğer hedefler de bozulmuşken tek hedef deniyor"])
+
+
+class FillMissingMomentsTest(unittest.TestCase):
+    def test_missing_moments_are_added_as_unknown_in_id_order(self):
+        r = _resp(moments=[("a2", "Disk was busy.")])
+        out = ai_client.fill_missing_moments(r, OPEN_PAYLOAD)
+        self.assertEqual([m["an_id"] for m in out["anlar"]], ["a1", "a2", "a3"])
+        self.assertEqual(out["anlar"][0], {"an_id": "a1", "sebep": "belirsiz", "guven": "dusuk",
+                                           "kanit": ai_client.MISSING_MOMENT_TEXT,
+                                           "duzeltme": [ai_client.MISSING_MOMENT_NOTE]})
+        self.assertEqual(out["anlar"][1]["kanit"], "Disk was busy.")
+        self.assertEqual(len(r["anlar"]), 1)                 # girdi değişmez
+
+    def test_complete_response_is_returned_unchanged(self):
+        r = _resp(moments=[("a1", "x"), ("a2", "y"), ("a3", "z")])
+        self.assertIs(ai_client.fill_missing_moments(r, OPEN_PAYLOAD), r)
+
+
+class ChainCheckTest(unittest.TestCase):
+    def _caller(self, texts):
+        def caller(cfg, system, user, opener=None):
+            return AttemptResult("ok", 5, texts[cfg.name], 1, 2, {})
+        return caller
+
+    def test_rejected_answer_moves_to_next_provider(self):
+        bad, good = _good_report(ozet="bad"), _good_report(ozet="good")
+        seen = []
+        out = run_chain([_cfg("a"), _cfg("b")], "S", "U", {"a1"},
+                        lambda c, r: seen.append((c.name, r.outcome)),
+                        caller=self._caller({"a": json.dumps(bad), "b": json.dumps(good)}),
+                        check=lambda rep: ["çelişki"] if rep["ozet"] == "bad" else [])
+        self.assertEqual(seen, [("a", "rejected"), ("b", "ok")])
+        self.assertEqual(out[0].name, "b")
+        self.assertNotIn("icerik_sorunlari", out[1])
+
+    def test_first_rejected_answer_is_kept_when_none_is_clean(self):
+        seen = []
+        out = run_chain([_cfg("a"), _cfg("b")], "S", "U", {"a1"},
+                        lambda c, r: seen.append((c.name, r.outcome)),
+                        caller=self._caller({"a": json.dumps(_good_report(ozet="one")),
+                                             "b": json.dumps(_good_report(ozet="two"))}),
+                        check=lambda rep: ["çelişki " + rep["ozet"]])
+        self.assertEqual(seen, [("a", "rejected"), ("b", "rejected")])
+        cfg, report = out
+        self.assertEqual((cfg.name, report["ozet"], report["icerik_sorunlari"]),
+                         ("a", "one", ["çelişki one"]))
+
+    def test_failing_check_accepts_the_answer(self):
+        def boom(rep):
+            raise RuntimeError("x")
+        with self.assertLogs("aion2_ag_izleyici", level="WARNING"):
+            out = run_chain([_cfg("a")], "S", "U", {"a1"}, lambda c, r: None,
+                            caller=self._caller({"a": json.dumps(_good_report())}), check=boom)
+        self.assertNotIn("icerik_sorunlari", out[1])
+
+
+class RealReportCheckTest(unittest.TestCase):
+    """Kalıplar gerçek raporlardan alınmış metinlerle (2026-11-24..12-02)."""
+
+    def test_real_false_claims_are_caught(self):
+        cases = [
+            "High disk_busy_pct (up to 87.5%) aligns with main connection silence indicating "
+            "computer pressure; occasional disk-busy spikes coincide with freezes.",
+            "Overall connection appears stable; main freeze episodes occurred but were not "
+            "accompanied by network degradation.",
+        ]
+        for text in cases:
+            self.assertIn("ana bağlantı sorunu yokken donma iddiası",
+                          ai_client.content_problems(_resp(text), OPEN_PAYLOAD), text)

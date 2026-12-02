@@ -700,6 +700,10 @@ def _format_report(report: dict) -> list[str]:
     if isinstance(unverified, list) and unverified:
         lines.append("Doğrulanamayan sayılar: "
                      + ", ".join(_plain(str(n)) for n in unverified))
+    problems = response.get("icerik_sorunlari")
+    if isinstance(problems, list) and problems:     # hiçbir servis temiz cevap vermedi
+        lines.append("İçerik uyarısı (yapay zekâ metni verilerle çelişiyor): "
+                     + "; ".join(_plain(str(p)) for p in problems))
     layers = _layer_by_moment(report["payload"])
     moments = [m for m in response.get("anlar") or [] if isinstance(m, dict)]
     if moments:

@@ -47,6 +47,17 @@ RECONNECT_AFTER_SILENCE_MS = 10_000
 STATUS_DURATION_S = 60
 STATUS_RED_COUNT = 5            # kırmızı bölüm sayısı (birleştirilmiş aralıklar)
 STATUS_MERGE_GAP_MS = 5000      # bu kadar ya da daha az boşluklu anlar tek bölüm sayılır
+# Uykuya geçiş: bilgisayar uyurken ağ kartı kapatılır; uykunun başlangıcından en çok bu kadar
+# önce başlayıp uykuyla (±SLEEP_EDGE_MS) biten anlar ve bu aralıktaki ölçümler ağ arızası değildir.
+PRE_SLEEP_MS = 10_000
+SLEEP_EDGE_MS = 2000
+# Router/internet titreme ve kayıp anlarında asıl sıçramanın süresi: titreme son JITTER_WINDOW,
+# kayıp son LOSS_WINDOW denemeden hesaplandığı için tek bir sıçrama göstergeyi çok daha uzun
+# süre yüksek tutar. Asıl süre, anın başlangıcından en çok RAW_LOOKBACK_PROBES deneme önce ile
+# anın sonu arasındaki ham sıçramalardan (ardışık gecikme farkı sarı titreme eşiğini aşan
+# örnekler / yanıtsız denemeler) bulunur.
+RAW_LOOKBACK_PROBES = 2
+PROBE_INTERVAL_MS = 2000
 
 # --- adres kalıpları ---------------------------------------------------------------------
 
@@ -349,6 +360,7 @@ def _collect_series(measurements, host_rows, targets_by_id, flow_rows=()) -> tup
     series = _Series()
     per_target = _Series()              # (hedef kimliği, ölçüm): internet tek hedef ayrımı için
     grace = _Series()                   # ana soket geçiş satırlarının zamanları (yan anlar için)
+    raw = _Series()                     # router/internet hedefi başına ham gecikme ve yanıtsızlık
     game_minutes: set[int] = set()
     warp_rows: list[tuple[int, str]] = []
     for row in measurements:
@@ -367,6 +379,9 @@ def _collect_series(measurements, host_rows, targets_by_id, flow_rows=()) -> tup
             series.add("main", "silence_ms", ts, row["lastrcv_ms"])
         elif layer not in ("router", "internet") or target["source"] != "default":
             continue
+        if layer in ("router", "internet"):
+            raw.add(row["target_id"], "fail", ts, 0 if row["ok"] else 1)
+            raw.add(row["target_id"], "rtt", ts, row["rtt_ms"])
         if row["idle"]:
             continue
         series.add(layer, "latency_ms", ts, row["rtt_ms"])
@@ -380,6 +395,7 @@ def _collect_series(measurements, host_rows, targets_by_id, flow_rows=()) -> tup
         target = targets_by_id.get(row["target_id"])
         if target is None or _layer_of(target) != "main":
             continue
+        game_minutes.add(row["ts_ms"] // 60_000)      # ana soketin akışı varsa oyun açıktır
         for metric in _FLOW_METRICS:
             series.add("akis", metric, row["ts_ms"], row[metric])
     previous_ts = None
@@ -397,7 +413,8 @@ def _collect_series(measurements, host_rows, targets_by_id, flow_rows=()) -> tup
     series.finish()
     per_target.finish()
     grace.finish()
-    return series, game_minutes, warp_rows, per_target, grace
+    raw.finish()
+    return series, game_minutes, warp_rows, per_target, grace, raw
 
 
 def _warp_summary(warp_rows, hour_start: int, hour_end: int) -> dict:
@@ -427,6 +444,77 @@ def _sleep_summary(db, hour_start: int, hour_end: int) -> dict:
         total_ms += hi - lo
         periods.append({"baslangic": _iso(lo), "bitis": _iso(hi), "sure_sn": int((hi - lo) / 1000)})
     return {"sure_dk": round(total_ms / 60_000, 1), "donemler": periods, "aciklama": SLEEP_NOTE}
+
+
+GAME_CLOSED_NOTE = ("The game was not running this hour, so the main connection was not measured; "
+                    "do not describe its state or give numbers for it.")
+
+SLEEP_EDGE_NOTE = ("Moments that ended when the computer went to sleep are left out and only "
+                   "counted in 'uykuya_gecis_anlari': the network card is switched off at that "
+                   "moment, so they are not a network fault.")
+
+
+def _sleep_starts(db, from_ms: int, to_ms: int) -> list[int]:
+    """[from_ms, to_ms] aralığında başlayan bilgisayar uykularının başlangıçları."""
+    return sorted(d["start_ms"] for d in db.diagnostics_between(from_ms, to_ms)
+                  if d["code"] == CODE_HOST_SLEEP and from_ms <= d["start_ms"] <= to_ms)
+
+
+def _before_sleep(ts_ms: int, sleep_starts: list[int]) -> bool:
+    """Ölçüm zamanı bir uykunun başlangıcından en çok PRE_SLEEP_MS önce mi (uykuya geçiş)."""
+    return any(start - PRE_SLEEP_MS <= ts_ms <= start for start in sleep_starts)
+
+
+def _drop_pre_sleep(moments: list[dict], sleep_starts: list[int]) -> tuple[list[dict], int]:
+    """Uykunun başlangıcından en çok PRE_SLEEP_MS önce başlayıp uykuyla (±SLEEP_EDGE_MS) biten
+    anları ayıklar (yol takibi hariç: o ölçüm ayrı ve seyrek); (kalanlar, ayıklanan sayısı).
+    Anlar `_start` ve `_end` (ham bitiş, None = sürüyor) taşır."""
+    kept, dropped = [], 0
+    for m in moments:
+        start, end = m["_start"], m.get("_end")
+        if m["katman"] != "route" and any(
+                s - PRE_SLEEP_MS <= start <= s
+                and (end is None or abs(end - s) <= SLEEP_EDGE_MS)
+                for s in sleep_starts):
+            dropped += 1
+            continue
+        kept.append(m)
+    return kept, dropped
+
+
+def _raw_spikes(raw: _Series, layer: str, target_id, metric: str, lo: int, hi: int) -> list[int]:
+    """[lo, hi] aralığında asıl sıçramaların zamanları: kayıpta yanıtsız denemeler, titremede
+    bir önceki gecikmeye göre farkı sarı titreme eşiğini aşan örnekler."""
+    if metric == "loss_pct":
+        key = (target_id, "fail")
+        if key not in raw.keys():
+            return []
+        times, values = raw.times_values_between(key, lo, hi + 1)
+        return [t for t, v in zip(times, values) if v]
+    key = (target_id, "rtt")
+    if key not in raw.keys():
+        return []
+    times, values = raw.times_values_between(key, lo - PROBE_INTERVAL_MS * 3, hi + 1)
+    limit = LAYER_THRESHOLDS[(layer, "jitter_ms")][0]
+    return [t for (_, a), (t, b) in zip(zip(times, values), zip(times[1:], values[1:]))
+            if t >= lo and abs(b - a) >= limit]
+
+
+def _trim_spread_durations(moments: list[dict], raw: _Series) -> None:
+    """Router/internet titreme ve kayıp anlarının süresini asıl sıçramaların süresine indirir
+    (anın başlangıcı değişmez, süre yalnız kısalır). Ham sıçrama bulunamazsa dokunmaz."""
+    for m in moments:
+        if (m["katman"] not in ("router", "internet") or m["metrik"] not in ("jitter_ms", "loss_pct")
+                or m.get("_target_id") is None):
+            continue
+        start = m["_start"]
+        end = start + m["sure_sn"] * 1000
+        spikes = _raw_spikes(raw, m["katman"], m["_target_id"], m["metrik"],
+                             start - RAW_LOOKBACK_PROBES * PROBE_INTERVAL_MS, end)
+        if not spikes:
+            continue
+        real_s = math.ceil((max(spikes) + PROBE_INTERVAL_MS - start) / 1000)
+        m["sure_sn"] = max(0, min(m["sure_sn"], real_s))
 
 
 def _window(series: _Series, anchor_ms: int, span_s: int = WINDOW_SPAN_S) -> list[dict]:
@@ -514,7 +602,7 @@ def _moments(db, hour_start: int, hour_end: int, targets: list[dict],
                   "seviye": m["seviye"], "baslangic": _iso(m["start"]),
                   "sure_sn": duration(m["start"], m["end"]), "en_kotu": m["en_kotu"],
                   "_anchor": min(max(m["start"], hour_start), hour_end), "_start": m["start"],
-                  "_target_id": m.get("_target_id")}
+                  "_end": m["end"], "_target_id": m.get("_target_id")}
         for optional in ("hedef", "ayrinti", "kanit"):
             if m.get(optional) is not None:
                 moment[optional] = _cut(masker.scrub(m[optional])) if optional == "ayrinti" else m[optional]
@@ -888,8 +976,11 @@ def build_payload(db, hour_start_ms: int, hour_end_ms: int, pcap_installed: bool
 
     margin = WINDOW_SPAN_S * 1000
     from_ms = hour_start_ms - DAY_MS - margin   # 24 saatlik normal saatin başındaki an için de tam
-    series, game_minutes, warp_rows, per_target, grace = _collect_series(
-        db.measurements_between(from_ms, hour_end_ms + margin),
+    # Uykuya geçişteki ölçümler (ağ kartı kapanırken görülen kayıp) hiçbir seriye girmez.
+    sleep_starts = _sleep_starts(db, from_ms, hour_end_ms + margin)
+    series, game_minutes, warp_rows, per_target, grace, raw = _collect_series(
+        (row for row in db.measurements_between(from_ms, hour_end_ms + margin)
+         if not _before_sleep(row["ts_ms"], sleep_starts)),
         db.host_samples_between(from_ms, hour_end_ms + margin), by_id,
         db.game_flow_between(from_ms, hour_end_ms + margin))
 
@@ -905,6 +996,8 @@ def build_payload(db, hour_start_ms: int, hour_end_ms: int, pcap_installed: bool
             day.setdefault(layer, {})[metric] = _num(statistics.median(values))
 
     all_moments = _moments(db, hour_start_ms, hour_end_ms, targets, labels, masker)
+    all_moments, sleep_edge = _drop_pre_sleep(all_moments, sleep_starts)
+    _trim_spread_durations(all_moments, raw)
     # Bilgi anları (ana bağlantı yenilenmesi, ana soketin kapanması) sorun değildir; modele
     # tek tek sınıflandırılacak an olarak gitmez, yalnız yenilenme sayısı yazılır. Genel durum
     # hesabı bunları zaten saymadığı için hüküm değişmez. Önceki saatte başlayıp bu saate taşan
@@ -926,6 +1019,7 @@ def build_payload(db, hour_start_ms: int, hour_end_ms: int, pcap_installed: bool
     for index, moment in enumerate(moments, 1):
         anchor = moment.pop("_anchor")
         moment.pop("_start", None)
+        moment.pop("_end", None)
         moment.pop("_target_id", None)
         moment["an_id"] = f"a{index}"
         if index <= MAX_WINDOWED_MOMENTS:
@@ -937,14 +1031,21 @@ def build_payload(db, hour_start_ms: int, hour_end_ms: int, pcap_installed: bool
             lines.append(_line(moment))
 
     # "none" satırı kaydın OLMADIĞINI söyler; yalnız gerçek (tam/kısmi) kayıt "kurulu" sayılır.
+    game_minutes_in_hour = sum(1 for m in game_minutes if hour_start_ms <= m * 60_000 < hour_end_ms)
+    sleep = _sleep_summary(db, hour_start_ms, hour_end_ms)
+    if sleep_edge:
+        sleep = {**sleep, "uykuya_gecis_anlari": sleep_edge, "gecis_aciklamasi": SLEEP_EDGE_NOTE}
+    if game_minutes_in_hour == 0:
+        # Oyun kapalıyken ana bağlantı ölçülmez; günün ana bağlantı ortancaları bu saatin
+        # değeriymiş gibi anlatılmasın diye içerikte yer almaz.
+        day = {layer: values for layer, values in day.items() if layer not in ("main", "akis")}
     recent_pcap = pcap_installed or any(
         s["status"] != "none" for s in db.pcap_snapshots_between(hour_end_ms - DAY_MS, hour_end_ms))
     payload = {
         "saat": _iso(hour_start_ms),
-        "oyun_acik_dk": sum(1 for m in game_minutes
-                            if hour_start_ms <= m * 60_000 < hour_end_ms),
+        "oyun_acik_dk": game_minutes_in_hour,
         "warp": _warp_summary(warp_rows, hour_start_ms, hour_end_ms),
-        "uyku": _sleep_summary(db, hour_start_ms, hour_end_ms),
+        "uyku": sleep,
         "ozet": summary,
         "anlar": windowed,
         "tek_satir_anlar": lines,
@@ -959,6 +1060,8 @@ def build_payload(db, hour_start_ms: int, hour_end_ms: int, pcap_installed: bool
         "sinirlar": _limits_table(),
         "paket_kaydi": "kurulu" if recent_pcap else "yok",
     }
+    if game_minutes_in_hour == 0:
+        payload["oyun_kapali"] = GAME_CLOSED_NOTE
     return masker.scrub_obj(payload)
 
 
@@ -1038,7 +1141,7 @@ def fit_payload(payload: dict, limit: int = DEFAULT_TOKEN_LIMIT) -> dict:
     lines = [_line(m) for m in p["anlar"]] + p["tek_satir_anlar"]
     short = {"saat": p["saat"], "oyun_acik_dk": p["oyun_acik_dk"], "kisaltildi": True,
              "ozet": p["ozet"], "tek_satir_anlar": lines}
-    for key in ("yan_sicramalar", "genel_durum", "genel_durum_kurali", "uyku",
+    for key in ("yan_sicramalar", "genel_durum", "genel_durum_kurali", "uyku", "oyun_kapali",
                 "ana_baglanti_degisimi", "toplam_an"):
         # kurallı hüküm, yan özet, uyku, yenilenme sayısı ve toplam an sayısı kalır; toplam_an
         # olmazsa satırlar atıldıktan sonra zaman kuralı listeyi tam sanır

@@ -1564,3 +1564,92 @@ class QuietTest(PayloadTestBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PreSleepTest(SleepTest):
+    """Uykuya geçerken ağ kartı kapanır: uykuyla biten kayıp anları ve ölçümler ağ arızası değil
+    (2026-11-29 16:48:57 ve 18:34:34 gerçek örnekleri)."""
+
+    def test_moments_ending_at_sleep_start_are_dropped_and_counted(self):
+        sleep_at = HOUR + 1_000_000
+        self._sleep(sleep_at, sleep_at + 600_000)
+        for key in ("Ev router'ı", "Discord"):
+            alert = self.db.open_alert("router" if key == "Ev router'ı" else "internet",
+                                       "loss_pct", key, "red", sleep_at - 4000, 15.8, 10.0)
+            self.db.close_alert(alert, sleep_at)
+        diag = self.db.open_diagnostic("lan_down", sleep_at - 4000, "disconnected", "Ev ağı",
+                                       {}, None)
+        self.db.close_diagnostic(diag, sleep_at)
+        self.db.insert_measurements([
+            self.meas(sleep_at - 2000, self.router, ok=False, rtt_ms=None, loss_pct=15.8),
+            self.meas(sleep_at - 30_000, self.router, rtt_ms=0.4, loss_pct=0.0)])
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual((payload["anlar"], payload["tek_satir_anlar"], payload["toplam_an"]),
+                         ([], [], 0))
+        self.assertEqual(payload["genel_durum"], "iyi")
+        self.assertEqual(payload["uyku"]["uykuya_gecis_anlari"], 3)
+        self.assertEqual(payload["uyku"]["gecis_aciklamasi"], rp.SLEEP_EDGE_NOTE)
+        self.assertEqual(payload["ozet"]["router"]["loss_pct"]["en_kotu"], 0.0)
+
+    def test_moment_that_started_well_before_sleep_is_kept(self):
+        sleep_at = HOUR + 1_000_000
+        self._sleep(sleep_at, sleep_at + 600_000)
+        alert = self.db.open_alert("router", "loss_pct", "Ev router'ı", "red",
+                                   sleep_at - 60_000, 50.0, 10.0)
+        self.db.close_alert(alert, sleep_at)
+        alert = self.db.open_alert("router", "loss_pct", "Ev router'ı", "red",
+                                   sleep_at - 4000, 50.0, 10.0)
+        self.db.close_alert(alert, sleep_at - 3000)          # uykudan önce bitti: gerçek
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual(payload["toplam_an"], 2)
+        self.assertNotIn("uykuya_gecis_anlari", payload["uyku"])
+
+
+class SpreadDurationTest(PayloadTestBase):
+    """Titreme/kayıp göstergesi tek sıçramada uzun süre yüksek kalır; an süresi asıl sıçramanın
+    süresidir (2026-12-01 20:39 gerçek örneği: gecikme 2 sn, titreme anı 20 sn)."""
+
+    def test_jitter_moment_duration_is_the_latency_jump(self):
+        start = HOUR + 600_000
+        rows = [self.meas(start - 20_000 + i * 2000, self.discord, rtt_ms=10.0) for i in range(10)]
+        rows += [self.meas(start, self.discord, rtt_ms=1066.6, jitter_ms=117.8)]
+        rows += [self.meas(start + 2000 + i * 2000, self.discord, rtt_ms=11.0, jitter_ms=235.0)
+                 for i in range(10)]
+        self.db.insert_measurements(rows)
+        alert = self.db.open_alert("internet", "jitter_ms", "Discord", "red", start, 235.0, 50.0)
+        self.db.close_alert(alert, start + 20_000)
+        moment = build_payload(self.db, HOUR, END)["anlar"][0]
+        self.assertEqual((moment["metrik"], moment["sure_sn"]), ("jitter_ms", 4))
+
+    def test_loss_moment_duration_is_the_failed_probes(self):
+        start = HOUR + 600_000
+        rows = [self.meas(start + i * 2000, self.discord, ok=(i != 0),
+                          rtt_ms=None if i == 0 else 10.0, loss_pct=5.0) for i in range(20)]
+        self.db.insert_measurements(rows)
+        alert = self.db.open_alert("internet", "loss_pct", "Discord", "yellow", start, 5.0, 1.0)
+        self.db.close_alert(alert, start + 40_000)
+        moment = build_payload(self.db, HOUR, END)["anlar"][0]
+        self.assertEqual(moment["sure_sn"], 2)
+
+    def test_without_raw_spikes_duration_is_unchanged(self):
+        alert = self.db.open_alert("internet", "jitter_ms", "Discord", "red", HOUR + 1000, 60.0, 50.0)
+        self.db.close_alert(alert, HOUR + 21_000)
+        self.assertEqual(build_payload(self.db, HOUR, END)["anlar"][0]["sure_sn"], 20)
+
+
+class GameClosedTest(PayloadTestBase):
+    def test_closed_game_hour_has_note_and_no_day_main_medians(self):
+        self.db.insert_measurements([self.meas(HOUR - 3_600_000, self.main, rtt_ms=30.0),
+                                     self.meas(HOUR + 5000, self.router, rtt_ms=0.4)])
+        payload = build_payload(self.db, HOUR, END)
+        self.assertEqual(payload["oyun_acik_dk"], 0)
+        self.assertEqual(payload["oyun_kapali"], rp.GAME_CLOSED_NOTE)
+        self.assertNotIn("main", payload["son_24_saat"]["katman_ortancalari"])
+        self.assertIn("router", payload["son_24_saat"]["katman_ortancalari"])
+        self.assertEqual(fit_payload(payload, limit=300)["oyun_kapali"], rp.GAME_CLOSED_NOTE)
+
+    def test_open_game_hour_has_no_note(self):
+        self.db.insert_measurements([self.meas(HOUR + 5000, self.main, rtt_ms=30.0)])
+        payload = build_payload(self.db, HOUR, END)
+        self.assertNotIn("oyun_kapali", payload)
+        self.assertIn("main", payload["son_24_saat"]["katman_ortancalari"])

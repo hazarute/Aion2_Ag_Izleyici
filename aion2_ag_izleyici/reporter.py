@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from .ai_client import (GENEL_DURUM, SYSTEM_PROMPT, ProviderConfig, apply_payload_checks,
+                        content_problems, fill_missing_moments,
                         load_providers, run_chain)
 from .report_payload import build_payload, estimate_tokens, find_leaks, fit_payload, is_quiet
 
@@ -196,7 +197,7 @@ class Reporter:
             if result.outcome == "quota":
                 self._cooldown[cfg.name] = now_ms + QUOTA_COOLDOWN_MS
             served = getattr(result, "served_model", None) or cfg.model
-            if result.outcome == "ok":
+            if result.outcome in ("ok", "rejected"):    # reddedilen cevap yedek olarak dönebilir
                 served_models[cfg.name] = served
             try:
                 self._db.insert_ai_attempt(
@@ -216,8 +217,12 @@ class Reporter:
                     return None
             return json.dumps(body, ensure_ascii=False), _moment_ids(body)
 
+        def check(response: dict) -> list[str]:
+            """İçerikle çelişen cevap reddedilir, sıradaki servis denenir (bkz. run_chain)."""
+            return content_problems(response, payload)
+
         outcome = self._chain(providers, SYSTEM_PROMPT, json.dumps(payload, ensure_ascii=False),
-                              _moment_ids(payload), on_attempt, prepare=prepare)
+                              _moment_ids(payload), on_attempt, prepare=prepare, check=check)
         if outcome is None:
             count = self._failures.get(report_id, (0, 0))[0] + 1
             delay = RETRY_BACKOFF_MS[min(count, len(RETRY_BACKOFF_MS)) - 1]
@@ -233,6 +238,8 @@ class Reporter:
             response = {**response, "genel_durum": rule_status}
         # Katman/seviyeye göre güven ve sebep düzeltmeleri, içerikte karşılığı olmayan sayılar
         response = apply_payload_checks(response, payload)
+        # Yapay zekânın sebep yazmadığı anlar "belirsiz" olarak eklenir; rapor her anı gösterir.
+        response = fill_missing_moments(response, payload)
         self._db.complete_report(report_id, cfg.name, served_models.get(cfg.name) or cfg.model,
                                  response, response["genel_durum"], response["ozet"])
         return True
