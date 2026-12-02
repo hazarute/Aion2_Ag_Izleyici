@@ -1108,3 +1108,26 @@ class ContentProblemsFalsePositiveTest(unittest.TestCase):
         r["gelistirme_notlari"][0]["tur"] = "diger"
         self.assertEqual(ai_client.content_problems(r, OPEN_PAYLOAD),
                          ["içerikte olmayan sayılar: 30"])
+
+
+class ContentProblemsComparisonTest(unittest.TestCase):
+    """İkinci denetim (2026-12-02): "ağ değil, bilgisayar" kalıbı olumsuzluk sayılmaz."""
+
+    def test_comparison_does_not_negate_the_claim(self):
+        for text in (
+                "Main connection silence up to 51 ms and occasional disk busy (62% busy) and CPU "
+                "pressure coincide with freezes, indicating the player's computer, not the "
+                "network, is the likely cause.",                         # gerçek rapor #103
+                "Disk activity caused freezes, not the network.",
+                "The computer, not the network, caused the freezes.",
+                "Freezes happened while router had no loss.",
+                "Disk spikes caused freezes whether or not WARP was on."):
+            self.assertIn("ana bağlantı sorunu yokken donma iddiası",
+                          ai_client.content_problems(_resp(text), OPEN_PAYLOAD), text)
+        r = _resp("x", [("a1", "Isolated target issue, not a general problem.")])
+        self.assertEqual(ai_client.content_problems(r, OPEN_PAYLOAD),
+                         ["a1: diğer hedefler de bozulmuşken tek hedef deniyor"])
+
+    def test_unlikely_negates(self):
+        self.assertEqual(ai_client.content_problems(
+            _resp("The disk spike is unlikely to have caused freezes."), OPEN_PAYLOAD), [])

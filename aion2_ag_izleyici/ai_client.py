@@ -767,7 +767,15 @@ _MAIN_UNMEASURED_RE = re.compile(
 # "tcp_stall_udp_ok" tanı adı ve "install" donma sayılmaz.
 _FREEZE_RE = re.compile(r"\bfreez\w*|\bstall(?:s|ed|ing)?\b", re.I)
 _NEGATION_RE = re.compile(
-    r"\b(?:no|not|without|never|none|nor|cannot|unknown|zero|if|whether)\b|n't|-free", re.I)
+    r"\b(?:no|not|without|never|none|nor|cannot|unknown|unlikely|zero|if|whether)\b|n't|-free",
+    re.I)
+# Karşılaştırma ("the computer, not the network", "whether or not WARP was on") iddiayı
+# olumsuzlamaz; olumsuzluk aranmadan önce silinir.
+_COMPARISON_RE = re.compile(
+    r"\b(?:rather than|whether or not|not (?:the |a |an )?(?:\w+[- ])?(?:network|internet|"
+    r"connection|router|provider|isp|warp|wi-?fi|general|home|server|path|layer)\w*)", re.I)
+# Sonek olumsuzluğu iddianın kendi yan cümlesinde aranır.
+_SUFFIX_END_RE = re.compile(r"[,;(\u2014]|\b(?:while|because|whereas|when)\b", re.I)
 # Karşıtlık sözcüğü olumsuzluğun etkisini keser: "no loss, but disk spikes caused freezes".
 _CONTRAST_RE = re.compile(r"\b(?:but|however|yet|although|though|whereas)\b", re.I)
 _ISOLATED_RE = re.compile(
@@ -777,9 +785,12 @@ _ISOLATED_RE = re.compile(
 
 def _negated(sentence: str, at: int) -> bool:
     """Cümlede `at` konumundaki iddia olumsuz mu: olumsuzluk sözcüğü, önündeki son karşıtlık
-    sözcüğünden sonra ya da arkasında ilk karşıtlık sözcüğüne kadar geçiyorsa."""
-    before = _CONTRAST_RE.split(sentence[:at])[-1]
-    after = _CONTRAST_RE.split(sentence[at:])[0]
+    sözcüğünden sonra ya da arkasında, kendi yan cümlesi içinde (ilk karşıtlık sözcüğü, virgül,
+    noktalı virgül ya da while/because/when'e kadar) geçiyorsa. Karşılaştırma kalıpları
+    ("not the network") sayılmaz."""
+    text = _COMPARISON_RE.sub(lambda m: " " * len(m.group(0)), sentence)   # konumlar korunur
+    before = _CONTRAST_RE.split(text[:at])[-1]
+    after = _SUFFIX_END_RE.split(_CONTRAST_RE.split(text[at:])[0])[0]
     return bool(_NEGATION_RE.search(before) or _NEGATION_RE.search(after))
 
 
