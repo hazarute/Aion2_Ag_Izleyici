@@ -19,7 +19,7 @@ UNIT_LINES = (
     "Description=Aion 2 Ağ İzleyici paket başlığı kaydı (yalnız başlık, bellekte dönen 20x10 MB)",
     "After=network-online.target",
     "StartLimitIntervalSec=300",   # sürekli çöken servis sonsuz yeniden başlatma döngüsü yapmasın
-    "StartLimitBurst=5",
+    "StartLimitBurst=20",   # Durdur/Başlat da sayılır; 10 sn arayla çöken servis yine durdurulur
     "[Service]",
     "ExecStartPre=+/usr/bin/install -d -o ${KULLANICI} -g ${GRUP} -m 0700 ${RING_DIR}",
     EXECSTART,

@@ -76,7 +76,7 @@ cat > "$UNIT_FILE" <<UNIT
 Description=Aion 2 Ağ İzleyici paket başlığı kaydı (yalnız başlık, bellekte dönen 20x10 MB)
 After=network-online.target
 StartLimitIntervalSec=300
-StartLimitBurst=5
+StartLimitBurst=20
 [Service]
 ExecStartPre=+/usr/bin/install -d -o ${KULLANICI} -g ${GRUP} -m 0700 ${RING_DIR}
 ExecStart=/usr/bin/tcpdump -i any -n -p -s 96 -U -Z ${KULLANICI} -C 10 -W 20 -w ${RING_DIR}/kayit.pcap "tcp port 13328 or (udp and not port 53 and not port 443 and not port 123 and not port 5353 and not port 2408)"
