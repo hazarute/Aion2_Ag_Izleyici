@@ -1,6 +1,8 @@
 """Paket kaydı kurma/kaldırma betikleri: metin olarak ve `bash -n` ile denetlenir, ÇALIŞTIRILMAZ
 (betikler root ister, systemd'ye ve /etc'ye yazar)."""
+import json
 import re
+import shutil
 import subprocess
 import unittest
 from pathlib import Path
@@ -26,9 +28,8 @@ UNIT_LINES = (
     "ProtectSystem=strict",
     "ReadWritePaths=-${RING_DIR}",
     "PrivateTmp=yes",
-    "[Install]",
-    "WantedBy=multi-user.target",
 )
+RULE_PATH = "/etc/polkit-1/rules.d/50-aion2-paket-kaydi.rules"
 
 
 def text_of(path):
@@ -106,15 +107,54 @@ class InstallScriptTest(unittest.TestCase):
         self.assertIn('runuser -u "$KULLANICI" -- rm -rf -- "$OLD_RING_DIR"', text)
         self.assertNotRegex(text, r"(?m)^\s*rm -rf")
         # eski klasör, servis yeni yere geçtikten SONRA silinir
-        self.assertLess(text.index("systemctl enable --now"), text.index('rm -rf -- "$OLD_RING_DIR"'))
+        self.assertLess(text.index('--no-ask-password start "$UNIT_NAME"'),
+                        text.index('rm -rf -- "$OLD_RING_DIR"'))
 
-    def test_enables_service_and_reports_success(self):
+    def test_service_is_not_started_at_boot(self):
         text = self.text
+        self.assertNotRegex(text, r"(?m)^\[Install\]|^WantedBy=")
+        self.assertNotRegex(text, r"systemctl enable")
+        # eski kurulumun açılış bağı, [Install] bölümü kaybolmadan ÖNCE kaldırılır
+        self.assertLess(text.index('systemctl disable "$UNIT_NAME"'), text.index('cat > "$UNIT_FILE"'))
+
+    def test_permission_is_tried_as_the_user_and_the_service_is_left_stopped(self):
+        text = self.text
+        start = 'runuser -u "$KULLANICI" -- systemctl --no-ask-password start "$UNIT_NAME"'
+        stop = 'runuser -u "$KULLANICI" -- systemctl --no-ask-password stop "$UNIT_NAME"'
         self.assertIn("systemctl daemon-reload", text)
-        self.assertIn("systemctl enable --now aion2-paket-kaydi.service", text)
-        self.assertIn("sleep 5", text)
+        self.assertIn(start, text)
+        self.assertIn(stop, text)
+        self.assertLess(text.index(start), text.index("sleep 5"))
+        self.assertLess(text.index("sleep 5"), text.rindex(stop))
         self.assertIn("systemctl is-active --quiet aion2-paket-kaydi.service", text)
-        self.assertIn("Paket kaydı kuruldu ve çalışıyor.", text)
+        self.assertIn("Paket kaydı kuruldu.", text)
+
+    def test_unusable_user_name_is_rejected_before_any_change(self):
+        text = self.text
+        check = '[[ ! "$KULLANICI" =~ ^[A-Za-z0-9_.-]+$ ]]'
+        self.assertIn(check, text)
+        self.assertLess(text.index(check), text.index("cat > "))
+
+    @unittest.skipUnless(shutil.which("node"), "node yok")
+    def test_rule_allows_only_this_user_this_unit_start_and_stop(self):
+        self.assertIn(f'RULE_FILE="{RULE_PATH}"', self.text)
+        rule = self.text.split('cat > "$RULE_FILE" <<RULE\n', 1)[1].split("\nRULE\n", 1)[0]
+        rule = rule.replace("${KULLANICI}", "ali").replace("${UNIT_NAME}", "aion2-paket-kaydi.service")
+        harness = """
+        let fn; const polkit = {addRule: f => { fn = f; }, Result: {YES: "yes"}};
+        %s
+        const ask = (id, unit, verb, user) =>
+          fn({id, lookup: k => ({unit, verb})[k]}, {user}) === "yes";
+        const M = "org.freedesktop.systemd1.manage-units", U = "aion2-paket-kaydi.service";
+        console.log(JSON.stringify([
+          ask(M, U, "start", "ali"), ask(M, U, "stop", "ali"),
+          ask(M, U, "restart", "ali"), ask(M, "sshd.service", "start", "ali"),
+          ask(M, U, "start", "veli"),
+          ask("org.freedesktop.systemd1.manage-unit-files", U, "start", "ali")]));
+        """ % rule
+        result = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [True, True, False, False, False, False])
 
     def test_scripts_do_not_touch_network_config(self):
         for path in (INSTALL, UNINSTALL):
@@ -122,9 +162,9 @@ class InstallScriptTest(unittest.TestCase):
             for forbidden in ("warp-cli", "ip route", "resolvectl", "nft", "iptables",
                               "setcap", "tcpdump -i any -n -p -s 96 -w /tmp"):
                 self.assertNotIn(forbidden, text, f"{path.name}: {forbidden}")
-            # yalnız kendi birim dosyasına yazar
+            # yalnız kendi birim ve yetki kuralı dosyalarına yazar
             self.assertEqual(set(re.findall(r"/etc/[\w./-]+", text)),
-                             {"/etc/systemd/system/aion2-paket-kaydi.service"}, path.name)
+                             {"/etc/systemd/system/aion2-paket-kaydi.service", RULE_PATH}, path.name)
 
 
 class UninstallScriptTest(unittest.TestCase):
@@ -138,6 +178,8 @@ class UninstallScriptTest(unittest.TestCase):
         self.assertIn("systemctl disable --now aion2-paket-kaydi.service", text)
         self.assertIn("rm -f /etc/systemd/system/aion2-paket-kaydi.service", text)
         self.assertIn("systemctl daemon-reload", text)
+        self.assertIn("systemctl stop aion2-paket-kaydi.service", text)
+        self.assertIn(f"rm -f {RULE_PATH}", text)
         self.assertIn('rm -rf -- "$RING_DIR"', text)
         # yalnız ring klasörü silinir; saklanan anlık görüntüler korunur ve bu söylenir
         self.assertNotRegex(text, r"rm -rf[^\n]*saved")
@@ -178,7 +220,7 @@ class ReadmeSectionTest(unittest.TestCase):
         for phrase in ("sudo bash scripts/paket-kaydi-kur.sh", "sudo bash scripts/paket-kaydi-kaldir.sh",
                        "paketlerin **başlıklarını**", "port 13328", "200 MB", "300 MB",
                        "**7 gün**", "1 GB", "**silinmez**", "oyun açıkken kurulum yapılmaz",
-                       "Paket kaydı kuruldu ve çalışıyor."):
+                       "Paket kaydı kuruldu.", "kendiliğinden başlamaz"):
             self.assertIn(phrase, section)
         for path in ("scripts/paket-kaydi-kur.sh", "scripts/paket-kaydi-kaldir.sh"):
             self.assertTrue((PROJECT_ROOT / path).is_file(), path)

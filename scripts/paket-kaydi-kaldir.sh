@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Paket kaydı servisini kaldırır. Şu komutla, yönetici izniyle çalıştırılır:
 #   sudo bash scripts/paket-kaydi-kaldir.sh
-# Servisi durdurur, servis dosyasını ve dönen arabelleği (bellekte) siler. Kırmızı anlardan
+# Servisi durdurur, servis dosyasını, yetki kuralını ve dönen arabelleği (bellekte) siler. Kırmızı anlardan
 # saklanan anlık görüntüler ("saved" klasörü) silinmez. Tekrar çalıştırmak güvenlidir.
 set -euo pipefail
 
@@ -28,8 +28,10 @@ WAS_INSTALLED=0
 if [ -f "$UNIT_FILE" ]; then
   WAS_INSTALLED=1
   systemctl disable --now aion2-paket-kaydi.service || true
+  systemctl stop aion2-paket-kaydi.service || true
 fi
 rm -f /etc/systemd/system/aion2-paket-kaydi.service
+rm -f /etc/polkit-1/rules.d/50-aion2-paket-kaydi.rules
 systemctl daemon-reload
 systemctl reset-failed "$UNIT_NAME" 2>/dev/null || true
 echo "Paket kaydı servisi durduruldu ve kaldırıldı."

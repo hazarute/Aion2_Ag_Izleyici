@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Paket kaydı servisini kurar: tcpdump'ı yalnızca paket BAŞLIKLARINI kaydeden, dönen (20 x 10 MB)
-# bir sistem servisi olarak çalıştırır. Dönen kayıt bellekte durur (SSD'ye yazılmaz). Şu komutla, yönetici izniyle çalıştırılır:
+# bir sistem servisi olarak kurar. Servis açılışta kendiliğinden başlamaz: Ağ İzleyici ölçüm yaparken
+# açar, kapanınca durdurur; bunun için kullanıcıya yalnız bu servisi başlatıp durdurma izni yazılır.
+# Dönen kayıt bellekte durur (SSD'ye yazılmaz). Şu komutla, yönetici izniyle çalıştırılır:
 #   sudo bash scripts/paket-kaydi-kur.sh
 # Servis yalnızca dinler ve dosyaya yazar. Ağ ayarlarına, güvenlik duvarına ve DNS'e dokunmaz,
 # tcpdump'a kalıcı yetki vermez. Tekrar çalıştırmak güvenlidir.
@@ -8,6 +10,7 @@ set -euo pipefail
 
 UNIT_NAME="aion2-paket-kaydi.service"
 UNIT_FILE="/etc/systemd/system/aion2-paket-kaydi.service"
+RULE_FILE="/etc/polkit-1/rules.d/50-aion2-paket-kaydi.rules"
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "Bu betik yönetici izniyle çalışmalı. Şunu dene: sudo bash scripts/paket-kaydi-kur.sh" >&2
@@ -21,6 +24,11 @@ if [ -z "${SUDO_USER:-}" ] || [ "$SUDO_USER" = "root" ]; then
   exit 1
 fi
 KULLANICI="$SUDO_USER"
+# Ad, yetki kuralına metin olarak yazılır; kuralı bozabilecek karakter kabul edilmez.
+if [[ ! "$KULLANICI" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+  echo "Kullanıcı adında beklenmeyen karakter var; kurulum yapılmadı." >&2
+  exit 1
+fi
 
 if [ "$(ps -eo args | grep -c '[W]in64/AION2.exe' || true)" -gt 0 ]; then
   echo "Oyun açıkken kurulum yapılmaz. Oyunu kapat ve betiği yeniden çalıştır." >&2
@@ -29,6 +37,11 @@ fi
 
 if [ ! -x /usr/bin/tcpdump ]; then
   echo "tcpdump bulunamadı (/usr/bin/tcpdump). Bu betik onu kurmaz; önce sistemin paket yöneticisiyle kur, sonra yeniden çalıştır." >&2
+  exit 1
+fi
+
+if [ ! -d "$(dirname "$RULE_FILE")" ]; then
+  echo "Yetki kuralı klasörü yok (polkit kurulu değil gibi görünüyor); kurulum yapılamıyor." >&2
   exit 1
 fi
 
@@ -53,6 +66,11 @@ RING_DIR="/run/aion2-paket-kaydi"
 GRUP="$(id -gn "$KULLANICI")"
 OLD_RING_DIR="$HOME_DIR/.local/state/aion2-ag-izleyici/pcap/ring"
 
+# Eski sürüm servisi açılışta başlatıyordu; o bağ, birim dosyası yeniden yazılmadan önce kaldırılır.
+if [ -f "$UNIT_FILE" ]; then
+  systemctl disable "$UNIT_NAME" 2>/dev/null || true
+fi
+
 cat > "$UNIT_FILE" <<UNIT
 [Unit]
 Description=Aion 2 Ağ İzleyici paket başlığı kaydı (yalnız başlık, bellekte dönen 20x10 MB)
@@ -67,20 +85,31 @@ RestartSec=10
 ProtectSystem=strict
 ReadWritePaths=-${RING_DIR}
 PrivateTmp=yes
-[Install]
-WantedBy=multi-user.target
 UNIT
 chmod 644 "$UNIT_FILE"
 
-WAS_ACTIVE=0
-if systemctl is-active --quiet "$UNIT_NAME"; then
-  WAS_ACTIVE=1
-fi
+cat > "$RULE_FILE" <<RULE
+// Aion 2 Ağ İzleyici: ${KULLANICI} yalnız paket kaydı servisini şifresiz başlatıp durdurabilir.
+polkit.addRule(function(action, subject) {
+    var verb = action.lookup("verb");
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        action.lookup("unit") == "${UNIT_NAME}" &&
+        (verb == "start" || verb == "stop") &&
+        subject.user == "${KULLANICI}") {
+        return polkit.Result.YES;
+    }
+});
+RULE
+chmod 644 "$RULE_FILE"
 
 systemctl daemon-reload
-systemctl enable --now aion2-paket-kaydi.service
-if [ "$WAS_ACTIVE" -eq 1 ]; then
-  systemctl restart "$UNIT_NAME"   # servis zaten çalışıyordu: yeni ayar için yeniden başlat
+systemctl stop "$UNIT_NAME" 2>/dev/null || true   # çalışıyorsa yeni ayarla baştan başlasın
+sleep 2   # yetki kuralı okunsun
+
+# Deneme, uygulamanın yapacağı gibi kullanıcının kendisi olarak yapılır.
+if ! runuser -u "$KULLANICI" -- systemctl --no-ask-password start "$UNIT_NAME"; then
+  echo "Servis kuruldu ama '$KULLANICI' onu başlatamadı (yetki kuralı işlemedi)." >&2
+  exit 1
 fi
 
 # Önceki sürümün SSD'deki kayıt klasörü artık kullanılmaz; kullanıcının kendisi olarak silinir
@@ -91,9 +120,16 @@ if [ -d "$OLD_RING_DIR" ] && [ ! -L "$OLD_RING_DIR" ]; then
 fi
 
 sleep 5
+DENEME_TAMAM=0
 if systemctl is-active --quiet aion2-paket-kaydi.service \
     && [ -n "$(runuser -u "$KULLANICI" -- find "$RING_DIR" -maxdepth 1 -name 'kayit.pcap*' -print -quit 2>/dev/null)" ]; then
-  echo "Paket kaydı kuruldu ve çalışıyor."
+  DENEME_TAMAM=1
+fi
+runuser -u "$KULLANICI" -- systemctl --no-ask-password stop "$UNIT_NAME" || systemctl stop "$UNIT_NAME"
+
+if [ "$DENEME_TAMAM" -eq 1 ]; then
+  echo "Paket kaydı kuruldu."
+  echo "Kendiliğinden başlamaz: Ağ İzleyici açılınca başlar, kapanınca durur. Uygulama açıksa kapatıp yeniden aç."
   echo "Kayıt klasörü: $RING_DIR (bellekte, en çok 200 MB, yalnız paket başlıkları; SSD'ye yazılmaz)."
   echo "Kaldırmak için: sudo bash scripts/paket-kaydi-kaldir.sh"
 else
