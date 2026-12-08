@@ -44,8 +44,8 @@ class PcapService:
         return self._systemctl("start")
 
     def stop(self) -> bool:
-        if not self.is_active():
-            return True
+        """Komut her zaman gider: yeniden başlamayı bekleyen birim "aktif" görünmez ama biraz sonra
+        açılır. Zaten kapalı birimde `stop` zararsızdır."""
         return self._systemctl("stop")
 
     def _systemctl(self, verb: str) -> bool:
@@ -78,8 +78,9 @@ def follow(service: PcapService, wanted: Callable[[], bool], stop_event: threadi
                     next_check = clock() + CHECK_EVERY_S
                 else:
                     if not failing:
-                        log.warning("Paket kaydı başlatılamadı; 'sudo bash scripts/paket-kaydi-kur.sh' "
-                                    "ile yeniden kurmak gerekebilir")
+                        log.warning("Paket kaydı başlatılamadı; %d sn sonra yeniden denenecek. Sürekli "
+                                    "oluyorsa 'sudo bash scripts/paket-kaydi-kur.sh' ile yeniden kur",
+                                    RETRY_AFTER_S)
                     failing = True
                     next_check = clock() + RETRY_AFTER_S
             stop_event.wait(POLL_S)

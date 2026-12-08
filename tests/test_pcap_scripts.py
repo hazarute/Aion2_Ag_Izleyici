@@ -16,7 +16,7 @@ EXECSTART = ('ExecStart=/usr/bin/tcpdump -i any -n -p -s 96 -U -Z ${KULLANICI} -
              'and not port 123 and not port 5353 and not port 2408)"')
 UNIT_LINES = (
     "[Unit]",
-    "Description=Aion 2 Ağ İzleyici paket başlığı kaydı (yalnız başlık, bellekte dönen 20x10 MB)",
+    "Description=Aion 2 Ağ İzleyici paket başlığı kaydı (paket başına ilk 96 bayt, bellekte dönen 20x10 MB)",
     "After=network-online.target",
     "StartLimitIntervalSec=300",   # sürekli çöken servis sonsuz yeniden başlatma döngüsü yapmasın
     "StartLimitBurst=20",   # Durdur/Başlat da sayılır; 10 sn arayla çöken servis yine durdurulur
@@ -180,6 +180,7 @@ class UninstallScriptTest(unittest.TestCase):
         self.assertIn("systemctl daemon-reload", text)
         self.assertIn("systemctl stop aion2-paket-kaydi.service", text)
         self.assertIn(f"rm -f {RULE_PATH}", text)
+        self.assertLess(text.index(f"rm -f {RULE_PATH}"), text.index("systemctl disable --now"))
         self.assertIn('rm -rf -- "$RING_DIR"', text)
         # yalnız ring klasörü silinir; saklanan anlık görüntüler korunur ve bu söylenir
         self.assertNotRegex(text, r"rm -rf[^\n]*saved")

@@ -24,6 +24,8 @@ if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
   fi
 fi
 
+# Yetki kuralı önce silinir: açık kalan uygulama kaldırma sürerken servisi yeniden başlatamasın.
+rm -f /etc/polkit-1/rules.d/50-aion2-paket-kaydi.rules
 WAS_INSTALLED=0
 if [ -f "$UNIT_FILE" ]; then
   WAS_INSTALLED=1
@@ -31,7 +33,6 @@ if [ -f "$UNIT_FILE" ]; then
   systemctl stop aion2-paket-kaydi.service || true
 fi
 rm -f /etc/systemd/system/aion2-paket-kaydi.service
-rm -f /etc/polkit-1/rules.d/50-aion2-paket-kaydi.rules
 systemctl daemon-reload
 systemctl reset-failed "$UNIT_NAME" 2>/dev/null || true
 echo "Paket kaydı servisi durduruldu ve kaldırıldı."

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Paket kaydı servisini kurar: tcpdump'ı yalnızca paket BAŞLIKLARINI kaydeden, dönen (20 x 10 MB)
+# Paket kaydı servisini kurar: tcpdump'ı her paketin yalnız ilk 96 baytını kaydeden, dönen (20 x 10 MB)
 # bir sistem servisi olarak kurar. Servis açılışta kendiliğinden başlamaz: Ağ İzleyici ölçüm yaparken
 # açar, kapanınca durdurur; bunun için kullanıcıya yalnız bu servisi başlatıp durdurma izni yazılır.
 # Dönen kayıt bellekte durur (SSD'ye yazılmaz). Şu komutla, yönetici izniyle çalıştırılır:
@@ -73,7 +73,7 @@ fi
 
 cat > "$UNIT_FILE" <<UNIT
 [Unit]
-Description=Aion 2 Ağ İzleyici paket başlığı kaydı (yalnız başlık, bellekte dönen 20x10 MB)
+Description=Aion 2 Ağ İzleyici paket başlığı kaydı (paket başına ilk 96 bayt, bellekte dönen 20x10 MB)
 After=network-online.target
 StartLimitIntervalSec=300
 StartLimitBurst=20
@@ -130,7 +130,7 @@ runuser -u "$KULLANICI" -- systemctl --no-ask-password stop "$UNIT_NAME" || syst
 if [ "$DENEME_TAMAM" -eq 1 ]; then
   echo "Paket kaydı kuruldu."
   echo "Kendiliğinden başlamaz: Ağ İzleyici açılınca başlar, kapanınca durur. Uygulama açıksa kapatıp yeniden aç."
-  echo "Kayıt klasörü: $RING_DIR (bellekte, en çok 200 MB, yalnız paket başlıkları; SSD'ye yazılmaz)."
+  echo "Kayıt klasörü: $RING_DIR (bellekte, en çok 200 MB, paket başına ilk 96 bayt; SSD'ye yazılmaz)."
   echo "Kaldırmak için: sudo bash scripts/paket-kaydi-kaldir.sh"
 else
   echo "Servis kuruldu ama çalıştığı ya da kayıtların senin hesabınla okunabildiği doğrulanamadı." >&2

@@ -65,17 +65,19 @@ class ServiceCommandTest(unittest.TestCase):
         for verb in ("start", "stop"):
             self.assertIn(["systemctl", "--no-ask-password", verb, ps.UNIT_NAME], fake.commands)
 
-    def test_stop_of_an_inactive_service_sends_no_stop_command(self):
+    def test_stop_is_sent_even_when_the_service_does_not_look_active(self):
+        # Yeniden başlamayı bekleyen ("activating") birim aktif görünmez ama biraz sonra açılır.
         fake = FakeSystemctl(active=False)
         self.assertTrue(ps.PcapService(runner=fake).stop())
-        self.assertEqual(fake.verbs(), [])
+        self.assertEqual(fake.commands,
+                         [["systemctl", "--no-ask-password", "stop", ps.UNIT_NAME]])
 
     def test_missing_or_hanging_systemctl_is_not_an_error(self):
         for error in (FileNotFoundError(), subprocess.TimeoutExpired("systemctl", 5)):
             service = ps.PcapService(runner=mock.Mock(side_effect=error))
             self.assertFalse(service.start())
             self.assertFalse(service.is_active())
-            self.assertTrue(service.stop())   # aktif olduğu görülemeyen servise komut gitmez
+            self.assertFalse(service.stop())
 
     def test_every_command_has_a_timeout(self):
         runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
@@ -104,10 +106,20 @@ class FollowTest(unittest.TestCase):
         ])
         self.assertEqual(fake.verbs(), ["start", "stop", "start", "stop"])
 
+    def test_pause_and_exit_stop_a_service_that_is_waiting_to_restart(self):
+        fake, wanted = FakeSystemctl(), [True]
+
+        def crash_then_pause():
+            fake.active = False
+            wanted[0] = False
+
+        self.run_follow(fake, wanted, [(1, crash_then_pause), (1, None)])
+        self.assertEqual(fake.verbs(), ["start", "stop", "stop"])
+
     def test_leftover_service_is_stopped_when_not_measuring(self):
         fake = FakeSystemctl(active=True)
         self.run_follow(fake, [False], [(1, None)])
-        self.assertEqual(fake.verbs(), ["stop"])
+        self.assertEqual(fake.verbs(), ["stop", "stop"])
 
     def test_externally_stopped_service_comes_back_within_check_interval(self):
         fake = FakeSystemctl()
@@ -125,7 +137,7 @@ class FollowTest(unittest.TestCase):
                 (ps.RETRY_AFTER_S, None),     # yeniden denenir
                 (1, None),
             ])
-        self.assertEqual(fake.verbs(), ["start", "start"])
+        self.assertEqual(fake.verbs(), ["start", "start", "stop"])
         self.assertEqual(len(logs.records), 1)
 
 
