@@ -29,7 +29,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Optional
 
-from . import APP_ID, autostart
+from . import APP_ID, autostart, pcap_service
 from .db import Database, DatabaseVersionError
 from .host_readers import HostSampler
 from .monitor import Monitor
@@ -126,6 +126,31 @@ def start_background_threads(app: "_App", monitor: Monitor, db: Database) -> Non
         app.start_background("ag-izleyici-rapor", reporter.run_forever)
     except Exception:
         log.exception("Saatlik değerlendirme başlatılamadı; diğer arka plan işleri sürüyor")
+
+
+def start_capture_control(app: "_App", monitor: Monitor, port: int,
+                          service: Optional[pcap_service.PcapService] = None,
+                          spawn: Callable = pcap_service.spawn_guard) -> None:
+    """Paket kaydı servisini ölçümle birlikte açıp kapatır (`ag-izleyici-paket-servisi`).
+    Yalnız varsayılan porttaki kopya yönetir: ikinci bir kopya kapanırken ötekinin kaydını kesmesin."""
+    if port != DEFAULT_PORT:
+        return
+    service = service if service is not None else pcap_service.PcapService()
+    if not service.installed():
+        return
+    try:
+        guard = spawn()
+    except Exception:
+        log.exception("Paket kaydı bekçisi başlatılamadı; kayıt açılmayacak")
+        return
+
+    def run(stop_event: threading.Event) -> None:
+        try:
+            pcap_service.follow(service, monitor.is_running, stop_event)
+        finally:
+            pcap_service.close_guard(guard)
+
+    app.start_background("ag-izleyici-paket-servisi", run)
 
 
 def _port_is_free(port: int) -> bool:
@@ -291,6 +316,10 @@ def _run(port: int, open_browser: bool, pid_path: Path) -> int:
             start_background_threads(app, monitor, db)
         except Exception:
             log.exception("Arka plan iş parçacıkları başlatılamadı; ölçüm yine de sürüyor")
+        try:
+            start_capture_control(app, monitor, bound_port)
+        except Exception:
+            log.exception("Paket kaydı yönetimi başlatılamadı; ölçüm yine de sürüyor")
         log.info("Ağ İzleyici başladı: http://127.0.0.1:%d (pid %d)", bound_port, os.getpid())
         if open_browser:
             threading.Thread(target=_open_browser, args=(f"http://127.0.0.1:{bound_port}",),
